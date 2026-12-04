@@ -259,6 +259,7 @@ _REDACTION_MENTIONS = {
     "README.md": False,
     "SECURITY.md": False,
     "MCP_VS_SKILLS.md": False,
+    "CONTRIBUTING.md": False,
     "architecture/server.md": False,
     "docker_mcp/server.py": False,
     "DOCKERHUB.md": True,

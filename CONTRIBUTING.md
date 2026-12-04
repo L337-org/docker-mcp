@@ -19,9 +19,15 @@ The practical mental model for finding your way around:
 ├── docker_mcp/            # the package - `python -m docker_mcp` runs the server
 │   ├── __init__.py        # defines `main()`; side-effect-imports `server` and `tools`
 │   ├── __main__.py        # calls `main()` so `python -m docker_mcp` works
-│   ├── server.py          # creates the FastMCP singleton (`mcp`) shared by every tool module
+│   ├── server.py          # the `MCPServer` singleton and the `@tool()`, `@resource()` and `@prompt()` registration decorators
+│   ├── _env.py            # environment-variable lookup with alias support (private)
+│   ├── _hosts.py          # DOCKER_MCP_SERVER_HOSTS registry: label -> pinned daemon URL (private)
+│   ├── exceptions.py      # the project's exception types
+│   ├── redaction/         # opt-in credential redaction of what the server returns; not access control (see REDACTION.md)
 │   └── tools/             # one file per Docker SDK domain or CLI/registry feature
 │       ├── _cli.py        # cross-platform subprocess helper for docker CLI shell-outs (private)
+│       ├── _labels.py     # provenance labels stamped on the objects the server creates (private)
+│       ├── _ssh_proxy.py  # paramiko SSH plumbing shared by the CLI-backed tools (private)
 │       ├── _utils.py      # shared helpers (drop_none, join_bounded, MAX_PAYLOAD_BYTES) (private)
 │       ├── system.py      # DockerClient connection + lazy `_get_client()` helper
 │       ├── containers.py
@@ -41,7 +47,7 @@ The practical mental model for finding your way around:
 │       ├── scout.py       # `docker scout` CLI plugin (shells out via _cli.py)
 │       ├── registry.py    # OCI v2 registries + Docker Hub HTTPS APIs (no daemon)
 │       ├── prompts.py     # @prompt(...) templates for common docker workflows
-│       └── resources.py   # @mcp.resource() endpoints exposing SDK + CLI + registry docs
+│       └── resources.py   # @resource(...) endpoints exposing SDK + CLI + registry docs
 ├── tests/                 # pytest suite, mirrors `docker_mcp/tools/` one-to-one
 │   └── integration/       # tests that hit a real Docker daemon or docker.io
 ├── assets/                # bundle assets (e.g. the .mcpb icon) packed into the Desktop Extension
@@ -63,16 +69,26 @@ from docker_mcp.server import tool
 
 @tool()
 def mcp_example(name: str):
-    """
-    Say hello to someone by name.
+    """Say hello to someone by name.
 
-    args: name - The name to say hello to
-    returns: str - The greeting
+    Use it for a single greeting; use `mcp_example_bulk` to greet many names in one call.
+    Read-only, no side effects.
+
+    Args:
+        name: The name to say hello to (any non-empty string)
+
+    Returns:
+        str: The greeting
     """
     return f"Hello, {name}!"
 ```
 
-- Tool modules import `tool` from `docker_mcp.server`; prompt modules import `prompt` from `docker_mcp.server`. Only resource modules (`@mcp.resource(...)`) import `mcp` directly - never import `mcp` directly in a tool or prompt module, that creates a circular import.
+(`mcp_example` and `mcp_example_bulk` are illustrative only.) Google style, with `Args:` and
+`Returns:` capitalised; an `Args:` entry never repeats the parameter's type, which the client
+already receives in `inputSchema`. [architecture/tool-descriptions.md](architecture/tool-descriptions.md)
+is the full format and quality standard - read it before writing or changing a tool docstring.
+
+- Tool modules import `tool` from `docker_mcp.server`, prompt modules import `prompt`, and resource modules import `resource`. No module imports `mcp` to register with: a bare `@mcp.tool()`, `@mcp.resource()` or `@mcp.prompt()` skips the project's wrappers, and `tests/test_server.py` fails on it.
 - Every tool needs a `TOOL_CATEGORIES` entry in `docker_mcp/server.py` (`READ_ONLY` / `MUTATING` / `DESTRUCTIVE`); the central map drives the tool's `ToolAnnotations` and the read-only env switches, and `tests/test_server.py` fails if it drifts from the registered set. A tool's *domain* (for `DOCKER_MCP_SERVER_DISABLE` and the tool catalog) is derived automatically from its module name, so putting a tool in the right `docker_mcp/tools/<domain>.py` file is all that's needed.
 - Tool names follow `<management-command>_<verb>`, anchored to the docker CLI's own management-command structure (`docker container ls` -> `container_list`), with long-form verbs (`list`/`remove`/`inspect`, never `ls`/`rm`/`get`). `tests/test_naming.py` enforces this - a new tool with a short-form verb or an unapproved prefix fails CI. See the "Conventions" section of `AGENTS.md` for the full rule, including identifier parameter naming (`id_or_name`, `name`/`names`, `repository`).
 - Line length is 120 characters (enforced by ruff).
@@ -155,7 +171,7 @@ When you add a new `docker_mcp/tools/<domain>.py` (especially for a CLI feature 
 update **all** of these. Several fail CI if missed, but not all of them do:
 
 1. **`docker_mcp/tools/__init__.py`** - star-import the module (private helpers prefixed with `_` are excluded).
-2. **`docker_mcp/server.py`** - a `TOOL_CATEGORIES` entry for every new tool (`READ_ONLY` / `MUTATING` / `DESTRUCTIVE`), or `tests/test_server.py` fails. Tool names must follow the naming convention (`tests/test_naming.py` fails otherwise; a new domain also adds its prefix to that test's approved list). A new module is a new **domain**, so it also needs a `_DOMAIN_BLURBS` entry - a one-line router blurb - or the `instructions` router silently omits it.
+2. **`docker_mcp/server.py`** - a `TOOL_CATEGORIES` entry for every new tool (`READ_ONLY` / `MUTATING` / `DESTRUCTIVE`), or `tests/test_server.py` fails. Tool names must follow the naming convention (`tests/test_naming.py` fails otherwise; a new domain also adds its prefix to that test's approved list). A new module is a new **domain**, so it also needs a `_DOMAIN_BLURBS` entry - a one-line router blurb - or the `instructions` router omits it; `tests/test_server.py` fails and names the missing domain.
 3. **`tests/test_<domain>.py`** - unit tests using mocks (no real daemon).
 4. **`tests/integration/test_<domain>.py`** - at least one happy-path test against a real daemon (or override the `skip_if_no_daemon` fixture if the module doesn't need one).
 5. **`docker_mcp/tools/prompts.py`** - at least one `@prompt(...)` template that exercises the new tools end-to-end.
