@@ -322,3 +322,37 @@ def test_no_other_shipped_document_mentions_redaction_unwarned():
         and re.search(r"\bredact", path.read_text(encoding="utf-8"), re.IGNORECASE)
     ]
     assert not unlisted, f"These mention redaction; add each to _REDACTION_MENTIONS with its warning: {unlisted}"
+
+
+def _contributing_layout_tree() -> str:
+    text = (_REPO_ROOT / "CONTRIBUTING.md").read_text(encoding="utf-8")
+    match = re.search(r"^## Project layout\n.*?^```\n(.*?)^```", text, re.MULTILINE | re.DOTALL)
+    assert match, "CONTRIBUTING.md has no fenced tree under '## Project layout'; update this test's parser"
+    return match.group(1)
+
+
+def test_contributing_layout_tree_names_every_package_module():
+    """The hand-drawn tree in CONTRIBUTING.md names every module and subpackage git would commit.
+
+    Covers `docker_mcp/` and `docker_mcp/tools/`, one level each: a subpackage such as `redaction/`
+    is named as a directory, not file by file.  Dunder modules are left out, since the tree describes
+    only the ones a contributor needs.  It once fell six entries behind the package without anything
+    failing.
+    """
+    tree = _contributing_layout_tree()
+    named = set(re.findall(r"[─ ]([A-Za-z_][\w.]*/?)", tree))
+    expected = set()
+    for path in repository_files("docker_mcp"):
+        parts = path.split("/")
+        if len(parts) >= 3 and parts[1] == "tools":
+            child, is_dir = parts[2], len(parts) > 3
+        else:
+            child, is_dir = parts[1], len(parts) > 2
+        if child.startswith("__") or (child == "tools" and is_dir):
+            continue
+        if not is_dir and not child.endswith(".py"):
+            continue
+        expected.add(child + "/" if is_dir else child)
+    assert len(expected) > 20, f"found only {sorted(expected)}; the package moved, so update this scan"
+    missing = sorted(expected - named)
+    assert not missing, f"CONTRIBUTING.md's 'Project layout' tree does not name: {missing}"
