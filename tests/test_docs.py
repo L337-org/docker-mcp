@@ -336,11 +336,12 @@ def test_contributing_layout_tree_names_every_package_module():
 
     Covers `docker_mcp/` and `docker_mcp/tools/`, one level each: a subpackage such as `redaction/`
     is named as a directory, not file by file.  Dunder modules are left out, since the tree describes
-    only the ones a contributor needs.  It once fell six entries behind the package without anything
-    failing.
+    only the ones a contributor needs.
     """
     tree = _contributing_layout_tree()
-    named = set(re.findall(r"[─ ]([A-Za-z_][\w.]*/?)", tree))
+    # Anchored to the branch glyph so a name a comment mentions (`# shells out via _cli.py`) cannot
+    # stand in for its own missing entry.
+    named = set(re.findall(r"[├└]── (\S+)", tree))
     expected = set()
     for path in repository_files("docker_mcp"):
         parts = path.split("/")
