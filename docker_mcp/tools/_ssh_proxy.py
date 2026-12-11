@@ -31,7 +31,7 @@ import tempfile
 import threading
 import time
 import urllib.parse
-from collections.abc import Callable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Generator, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from types import TracebackType
@@ -441,7 +441,7 @@ def _pump_duplex(conn: socket.socket, stream: BidirectionalStream) -> None:
 
 
 @contextlib.contextmanager
-def ssh_proxy_for_docker_host(docker_host: str, *, timeout: float | None = None) -> Iterator[SshDialStdioProxy]:
+def ssh_proxy_for_docker_host(docker_host: str, *, timeout: float | None = None) -> Generator[SshDialStdioProxy]:
     """Connect to an ssh:// DOCKER_HOST and run a local TCP proxy for the `with` block.
 
     Uses paramiko for the connection and starts the proxy per call.
@@ -457,10 +457,10 @@ def ssh_proxy_for_docker_host(docker_host: str, *, timeout: float | None = None)
                  phases; see that function's docstring
 
     Returns:
-        Iterator[SshDialStdioProxy]: yields the started proxy; read `proxy.port` for the URL
+        Generator[SshDialStdioProxy]: yields the started proxy; read `proxy.port` for the URL
 
     Yields:
-        str: a ``tcp://127.0.0.1:<port>`` DOCKER_HOST pointing at the local proxy
+        SshDialStdioProxy: the started proxy; ``proxy.port`` gives the ``tcp://127.0.0.1:<port>`` DOCKER_HOST
     """
     ssh_client = connect_ssh_client(docker_host, timeout=timeout)
     try:
@@ -2083,7 +2083,7 @@ def _remove_stage_root(
 @contextlib.contextmanager
 def remote_staging_session(  # noqa: DOC502
     docker_host: str, *, timeout: float | None = None
-) -> Iterator[RemoteStagingSession]:
+) -> Generator[RemoteStagingSession]:
     """Open a staging session against an ssh:// host: one connection, one temp dir, guaranteed teardown.
 
     Use it for a command that reads local files (Compose files, a bake file, a build context); use
@@ -2101,7 +2101,7 @@ def remote_staging_session(  # noqa: DOC502
                   bookkeeping commands use their own bounds, and each `exec` takes its own timeout
 
     Returns:
-        Iterator[RemoteStagingSession]: the session, valid inside the `with` block only
+        Generator[RemoteStagingSession]: the session, valid inside the `with` block only
 
     Yields:
         RemoteStagingSession: the session, torn down when the block exits
