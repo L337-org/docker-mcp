@@ -13,7 +13,7 @@ import subprocess
 import sys
 import threading
 import time
-from collections.abc import Iterator, Sequence
+from collections.abc import Generator, Sequence
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
@@ -672,7 +672,7 @@ def remote_stage_and_exec(  # noqa: DOC503
 
 
 @contextlib.contextmanager
-def remote_cli_session(host: str | None, *, timeout: float) -> Iterator[RemoteStagingSession]:  # noqa: DOC502
+def remote_cli_session(host: str | None, *, timeout: float) -> Generator[RemoteStagingSession]:  # noqa: DOC502
     """Open a staging session for a tool whose inputs need bespoke handling, and run it yourself.
 
     `remote_stage_and_exec` covers the common shape: a working directory plus whole-token path
@@ -686,7 +686,7 @@ def remote_cli_session(host: str | None, *, timeout: float) -> Iterator[RemoteSt
         timeout: bound on the SSH handshake and dialect probe
 
     Returns:
-        Iterator[RemoteStagingSession]: the session, valid inside the `with` block only
+        Generator[RemoteStagingSession]: the session, valid inside the `with` block only
 
     Yields:
         RemoteStagingSession: the session, for the caller to stage into and run
