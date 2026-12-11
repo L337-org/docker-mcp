@@ -159,6 +159,9 @@ include = ["docker_mcp", "tests"]
 pythonVersion = "3.14"
 typeCheckingMode = "standard"
 reportMissingTypeStubs = false
+# Off in standard mode, where a deprecated API shows only as an editor hint that CI never sees.  An
+# error here makes a deprecation fail CI when it first appears, rather than accumulating until removal.
+reportDeprecated = "error"
 
 [tool.pytest.ini_options]
 markers = [

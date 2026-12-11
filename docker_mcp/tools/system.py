@@ -15,7 +15,7 @@ import sys
 import threading
 import urllib.parse
 from pathlib import Path
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Generator
 from typing import Any, Literal
 
 import docker
@@ -221,7 +221,7 @@ class _FamilyFallbackSSHAdapter(SSHHTTPAdapter):
 
 
 @contextlib.contextmanager
-def _ssh_with_family_fallback() -> Iterator[None]:
+def _ssh_with_family_fallback() -> Generator[None]:
     """Make the docker-py clients built inside this block use `_FamilyFallbackSSHAdapter` for `ssh://`.
 
     docker-py's `APIClient` builds its SSH adapter itself, from the name its module imported, and connects
