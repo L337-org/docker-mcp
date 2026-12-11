@@ -1,6 +1,6 @@
 [project]
 name = "docker-mcp-server"
-version = "2.3.0"
+version = "2.3.1"
 description = "MCP server for managing Docker resources via the Docker SDK for Python"
 readme = "README.md"
 license = "MIT"
@@ -157,7 +157,7 @@ native-mode-noqa-location = "definition"
 [tool.pyright]
 include = ["docker_mcp", "tests"]
 pythonVersion = "3.14"
-typeCheckingMode = "basic"
+typeCheckingMode = "standard"
 reportMissingTypeStubs = false
 
 [tool.pytest.ini_options]
