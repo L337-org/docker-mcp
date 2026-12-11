@@ -1,4 +1,5 @@
 import types
+from collections.abc import Iterator
 from pathlib import Path
 
 import pytest
@@ -117,7 +118,7 @@ class _FakeDockerStream:
     def __init__(self) -> None:
         self.closed = False
 
-    def __iter__(self):
+    def __iter__(self) -> Iterator[bytes]:
         while True:
             yield b"x" * 1000
 

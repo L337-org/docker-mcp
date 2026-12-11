@@ -13,6 +13,7 @@ is only legitimate for a cause we can name and recognise.
 """
 
 from pathlib import Path
+from typing import NoReturn
 
 import pytest
 from docker.errors import DockerException
@@ -77,7 +78,7 @@ def fail_unless_environmental(*, returncode: int, stderr: str = "", stdout: str 
     )
 
 
-def fail_unless_environmental_error(exc: BaseException, *, what: str) -> None:
+def fail_unless_environmental_error(exc: BaseException, *, what: str) -> NoReturn:
     """Exception-shaped counterpart to `fail_unless_environmental`, for SDK-backed setup calls.
 
     A fixture that skips on any exception hides a product defect just as effectively as one that

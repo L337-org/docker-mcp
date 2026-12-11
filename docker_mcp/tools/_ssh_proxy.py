@@ -2114,6 +2114,7 @@ def remote_staging_session(  # noqa: DOC502
     ssh_client = connect_ssh_client(docker_host, timeout=timeout)
     sftp: paramiko.SFTPClient | None = None
     root: str | None = None
+    dialect_kind: RemoteDialectKind | None = None
     try:
         dialect_kind = detect_remote_dialect(ssh_client, docker_host, timeout=timeout)
         # Refuse a non-POSIX remote here, before anything is created or uploaded, rather than letting
@@ -2130,7 +2131,9 @@ def remote_staging_session(  # noqa: DOC502
             root=root,
         )
     finally:
-        if root is not None:
+        # `root` is only ever set after `dialect_kind`, so the second test never changes the outcome;
+        # it is there so the type checker sees `dialect_kind` bound.
+        if root is not None and dialect_kind is not None:
             _remove_stage_root(ssh_client, dialect_kind, root, docker_host)
         if sftp is not None:
             with contextlib.suppress(Exception):  # teardown must never mask the body's outcome

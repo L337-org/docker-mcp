@@ -206,6 +206,11 @@ class ValueStore:
         key = (host_index, value)
         # One lock block both checks for the value and stores it: a gap between the two lets a concurrent
         # call store the same value a second time.
+        # Bound up front because each is set on only one side of the `existing` test below, and read
+        # after the lock under the same test, which a type checker cannot connect.
+        result: Entry | None = None
+        pending: threading.Event | None = None
+        stored: tuple[Entry, dict[str, int], threading.Event] | None = None
         with self._lock:
             existing = self._by_key.get(key)
             if existing is not None:
