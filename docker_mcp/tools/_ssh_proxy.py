@@ -460,7 +460,7 @@ def ssh_proxy_for_docker_host(docker_host: str, *, timeout: float | None = None)
         Generator[SshDialStdioProxy]: yields the started proxy; read `proxy.port` for the URL
 
     Yields:
-        str: a ``tcp://127.0.0.1:<port>`` DOCKER_HOST pointing at the local proxy
+        SshDialStdioProxy: the started proxy; ``proxy.port`` gives the ``tcp://127.0.0.1:<port>`` DOCKER_HOST
     """
     ssh_client = connect_ssh_client(docker_host, timeout=timeout)
     try:
