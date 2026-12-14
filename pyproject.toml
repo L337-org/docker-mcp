@@ -146,7 +146,7 @@ ignore-decorators = [
 style = "google"
 # Defaults to true, which would skip exactly the sectionless docstrings this is here to catch.
 skip-checking-short-docstrings = false
-# Fully annotated here, so types belong in the signature - the opposite of send-to-influx.
+# Fully annotated here, so types belong in the signature.
 arg-type-hints-in-signature = true
 arg-type-hints-in-docstring = false
 check-return-types = false
