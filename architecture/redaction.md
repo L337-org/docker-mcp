@@ -44,8 +44,9 @@ module per concern:
   not the server's.  A result naming an ID
   the snapshot has not seen prompts one more comparison, once per ID, since network and plugin IDs look
   the same.  Each image's history is read once.  A container or image removed mid-harvest is skipped.
-- **`wire.py`** - `wrap`, applied by `server.tool()` and `server.resource()` outermost, outside the
-  failure translation, and `REDACTOR`, the process's one `Redactor`.  It also holds `NO_DAEMON_TOOLS`,
+- **`wire.py`** - `wrap`, applied by `server.tool()` and `server.resource()` outside the failure
+  translation (outermost for a resource; for a tool only the compact rendering of its result sits
+  outside it), and `REDACTOR`, the process's one `Redactor`.  It also holds `NO_DAEMON_TOOLS`,
   `BYTE_TOOLS`, `FILE_TOOLS`, the Compose `.env` harvest and `disable_core_dumps` (called from `main()`).
   A harvest that fails with a library failure refuses the call, with the error translated as
   `_LIBRARY_FAILURES` does it: output that might hold a value the harvest could not read is not

@@ -62,6 +62,35 @@ def test_compact_json_has_no_layout_whitespace_and_keeps_whitespace_inside_value
     assert json.loads(text) == value
 
 
+def test_compact_json_renders_exactly_as_the_sdks_encoder_does_without_the_indentation():
+    """The docstring's claim, held: every value parses to the data the SDK's own rendering gave.
+
+    The SDK renders with `pydantic_core.to_json(result, fallback=str, indent=2)`
+    (`mcp/server/mcpserver/utilities/func_metadata.py:_convert_to_content`, mcp 2.3.0).  pydantic's own
+    default would write NaN and Infinity as `null`, so the floats are what this guards.
+    """
+    import datetime
+    import math
+
+    import pydantic_core
+
+    class Odd:
+        def __str__(self) -> str:
+            return "odd"
+
+    value = {
+        "nan": math.nan,
+        "inf": math.inf,
+        "neg_inf": -math.inf,
+        "when": datetime.datetime(2026, 1, 2, 3, 4, 5),
+        "raw": b"bytes",
+        "name": "caf\u00e9",
+        "odd": Odd(),
+        "nested": [1, 2.5, None, True],
+    }
+    assert compact_json(value) == pydantic_core.to_json(value, fallback=str).decode()
+
+
 def test_compact_json_writes_non_ascii_as_itself_and_unknown_types_as_their_str():
     class Odd:
         def __str__(self) -> str:
@@ -85,6 +114,20 @@ def test_every_registered_tool_renders_its_results_through_its_own_conversion():
         if conversion is None or conversion.get("convert") != registered.fn_metadata.convert_result:
             missing.append(name)
     assert not missing, f"tools {sorted(missing)} would reach the client as indented JSON"
+
+
+def test_without_its_conversion_a_tool_result_is_handed_to_the_sdk_unchanged():
+    """The degrade path the registration comment promises: if the SDK internals the conversion comes
+    from move, results go out indented rather than the call failing."""
+    from docker_mcp.server import _compact_results
+
+    value = {"a": [1, 2]}
+    assert _compact_results(lambda: value, {})() is value
+
+    async def async_tool():
+        return value
+
+    assert anyio.run(_compact_results(async_tool, {})) is value
 
 
 def test_a_dict_result_is_one_compact_block_with_the_same_data():

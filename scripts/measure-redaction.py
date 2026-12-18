@@ -459,7 +459,10 @@ async def _surface(session, initialised, configuration: str) -> list[tuple[str, 
     """
     tools = {tool.name for tool in (await session.list_tools()).tools}
     listed = await session.call_tool("host_list", {})
-    host = json.loads(getattr(listed.content[0], "text", "{}")) if listed.content else {}
+    # host_list returns a list of hosts; read the first from the structured content, which the server
+    # builds the same way whatever layout its text takes.
+    hosts = (listed.structured_content or {}).get("result") or []
+    host = hosts[0] if hosts else {}
     notes = " ".join((host.get("redaction") or {}).get("notes") or [])
     read_only = configuration.endswith("-ro")
     is_global = configuration.startswith("global")

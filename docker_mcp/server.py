@@ -1422,8 +1422,7 @@ def _is_content(result: Any) -> bool:
     """Whether a tool result is content the SDK renders as itself rather than data it renders as JSON.
 
     A string, an `Image`/`Audio`, or any MCP type (a content block, a whole `CallToolResult`), alone or in
-    a list.  No tool here returns any of these but a string today; the rest are passed through untouched
-    so one that starts to keeps the SDK's handling.
+    a list.  These are passed through untouched, so the SDK keeps handling them.
 
     Args:
         result: the value a tool returned
@@ -1609,8 +1608,9 @@ def tool[F: Callable[..., Any]](**kwargs: Any) -> Callable[[F], F]:
             registered_tool = mcp._tool_manager.get_tool(kwargs.get("name") or name)
         except AttributeError, KeyError:
             registered_tool = None
-        if registered_tool is not None:
-            conversion["convert"] = registered_tool.fn_metadata.convert_result
+        convert = getattr(getattr(registered_tool, "fn_metadata", None), "convert_result", None)
+        if convert is not None:
+            conversion["convert"] = convert
         parameters = registered_tool.parameters if registered_tool is not None else None
         if isinstance(parameters, dict):
             _slim_schema(parameters)

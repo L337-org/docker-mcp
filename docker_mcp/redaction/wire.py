@@ -1,8 +1,9 @@
 """The wire: applying redaction to every tool result, resource body and error a redacted host produces.
 
-`server.tool()` and `server.resource()` wrap each registered callable with `wrap`, outermost, outside the
-failure translation, because that is where an error becomes the text a client sees.  The function the
-decorators return is the unwrapped one, so the server never acts on a redacted value itself.
+`server.tool()` and `server.resource()` wrap each registered callable with `wrap`, outside the failure
+translation, because that is where an error becomes the text a client sees.  For a tool the compact
+rendering of its result sits outside `wrap` in turn, so data becomes text only once it is redacted.  The
+function the decorators return is the unwrapped one, so the server never acts on a redacted value itself.
 
 Each call is judged by the host it reaches: a tool by its `host` argument, or the default host when it
 names none; a resource by the host in its URI, or the default host for the forms without one.  A call to
