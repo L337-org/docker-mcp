@@ -240,6 +240,10 @@ Each is a single table, so adding a case is a one-line change plus its test.
    `tests/test_redaction_wire.py`.
 3. A resource passes `scope=` to `@resource()`: `HOST_ARGUMENT` for `{host}` in the URI, `DEFAULT_HOST`
    for daemon data with no host in the URI, `NO_DAEMON` otherwise.
+4. A tool that filters or pages its own output does it through `_results.keep_matching` and
+   `_results.first_page`, which judge a redacted copy (`redact_for_host`) and return the original.  Never
+   return the copy: the redactor treats a marker in its input as text to redact, so the wire's pass would
+   replace the copy's markers with markers of markers.
 
 ### Adding an argument to a write tool
 

@@ -80,6 +80,11 @@ none; a resource by the host in its URI, or the default host for the forms witho
   and `image_save` require `dest_path`.  On a host marked `redact`, the same calls are refused.  The
   files that `container_archive_get_to_file`, `container_export` and `image_save` write are not
   redacted, and they are written on the machine running the server, even when the daemon is remote.
+- **Search filters match the redacted text.**  The filters on `scout_sbom`, `scout_cves` and
+  `scout_compare` compare their text with each item as the client would receive it, redacted, so a filter
+  cannot be used to find out a redacted value by guessing at it.  Those tools keep a result between pages
+  in the server's memory, unredacted, as they do every result while it is being built; each page is
+  redacted on its way out like any other result.
 
 The server reads the values to redact from the redacted host's daemon: values under a credential name
 in container, image and service environments, in build arguments recorded in image history, and in a
