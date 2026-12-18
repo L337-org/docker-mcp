@@ -47,9 +47,9 @@ file: the post says a run failed, the issue is the deduplicated record of a fail
 add a workflow triggered by `schedule`, `push`, `release` or `pull_request`, give it a `name:`
 and add that name to the `workflows:` list in `report-failures.yaml`, exactly as written, since
 GitHub matches on it; the shared hygiene check enforces the list.  A run whose only unfinished
-jobs got no hosted runner is started again, as many times as
-`report-failures.yaml` allows, before it is posted, through the shared
-re-run workflow, whose README says which runs that covers.
+jobs got no hosted runner is started again, as many times as `report-failures.yaml` allows,
+before it is posted, through the shared re-run workflow, whose README says which runs that
+covers.
 
 **A pull request that needs action is posted to Slack** by `announce-pull-requests.yaml`,
 through the shared announcer, whose README says which.  `SLACK_BOT_TOKEN` must also be a
