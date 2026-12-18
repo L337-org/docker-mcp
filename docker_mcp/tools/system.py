@@ -541,7 +541,7 @@ def system_df(verbose: bool = False, host: str | None = None) -> dict:  # noqa: 
     Use it to find what to reclaim before `image_prune` / `container_prune` / `volume_prune` /
     `buildx_prune`; use `system_info` for daemon config and counts rather than sizes. To see which
     objects take the space, pass verbose=True, or list one category with `image_list`, `volume_list`
-    or `buildx_du`. Figures match the CLI's on every daemon version.
+    or `buildx_du(verbose=True)`. Figures match the CLI's on every daemon version.
 
     Args:
         verbose: Also return every object in each category under "Items", as `docker system df -v` lists them;

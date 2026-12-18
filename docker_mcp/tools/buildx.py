@@ -19,11 +19,13 @@ instances and their history.
 # `_refuse_flags_that_resolve_on_the_wrong_host`).
 
 import os
+import re
 from pathlib import Path
 
-from docker_mcp.exceptions import CapabilityError, ToolInputError
+from docker_mcp.exceptions import CapabilityError, ToolInputError, ToolRefusalError
 from docker_mcp.server import tool
 from docker_mcp.tools._cli import (
+    MAX_CLI_OUTPUT_BYTES,
     CliResult,
     cli_variables,
     filter_args,
@@ -861,28 +863,92 @@ def buildx_inspect(  # noqa: DOC101,DOC103
     return _run_buildx(args, timeout=_TIMEOUT_QUERY, host=host).to_dict()
 
 
-@tool()
-def buildx_du(builder: str | None = None, host: str | None = None) -> list:  # noqa: DOC101,DOC103
-    """
-    Report BuildKit cache disk usage as a list of records.
+# The lines `docker buildx du` prints under its default table, totalling the records listed above them.  It
+# prints them for that table only, never with a --format, and adds them up from exact byte counts that no
+# --format exposes (each record's Size arrives already rounded), so reading them is the only way to report the
+# CLI's own figures.  Shared and Private appear only when some cache is shared.  Source: buildx
+# commands/diskusage.go, runDiskUsage and printSummary (v0.39.0).
+_DU_SUMMARY_LINE = re.compile(r"^(Shared|Private|Reclaimable|Total):\s+(\S+)$")
+_DU_SUMMARY_ORDER = ("Total", "Reclaimable", "Shared", "Private")
 
-    A large cache can easily generate more output than MAX_CLI_OUTPUT_BYTES; if that happens the
-    captured stdout is truncated and this tool drops the final (partial) record before parsing.
-    For an exhaustive accounting on a busy builder, run `docker buildx du --format '{{json .}}'`
-    on the host directly. Reclaim the cache with `buildx_prune`. `system_df`'s `BuildCache` reports
-    the same records for a `docker`-driver builder without needing buildx; a builder on another
-    driver keeps its own cache, which only this tool reports.
-    Raises RemoteFailureError if the CLI call fails.
+
+def _du_summary(builder: str | None, host: str | None) -> dict:
+    """Run `docker buildx du` with its default table and read the CLI's own totals from beneath it.
+
+    Args:
+        builder: the builder to report on, or None for the current one
+        host: configured host label, or None for the default host
 
     Returns:
-        list: One dict per cache record (parsed from `--format '{{json .}}'`)
+        dict: the CLI's totals as it prints them ("Total", "Reclaimable", and "Shared" and "Private" when
+            some cache is shared), and "Records", the number of rows in its table
+
+    Raises:
+        ToolRefusalError: the output reached this server's CLI output cap, which cuts off the totals
+        RuntimeError: the output is not a table followed by the totals, so the CLI's format has changed
     """
+    args: list[str] = ["du"]
+    if builder is not None:
+        args.extend(["--builder", builder])
+    result = _run_buildx(args, timeout=_TIMEOUT_QUERY, host=host)
+    raise_on_cli_failure(result, "buildx du")
+    target = f"builder {builder!r}" if builder is not None else "the current builder"
+    if result.truncated:
+        raise ToolRefusalError(
+            f"`docker buildx du` for {target} printed more than this server reads ({MAX_CLI_OUTPUT_BYTES} "
+            "bytes), which cut off the totals it prints last; run `docker buildx du` on the host to see them"
+        )
+    lines = [line for line in result.stdout.splitlines() if line.strip()]
+    summary: dict[str, str] = {}
+    records = 0
+    for line in lines[1:]:
+        if match := _DU_SUMMARY_LINE.match(line.strip()):
+            summary[match.group(1)] = match.group(2)
+        elif summary:
+            break  # a row after the totals: not the layout read here
+        else:
+            records += 1
+    else:
+        if lines and lines[0].startswith("ID") and {"Reclaimable", "Total"} <= summary.keys():
+            return {key: summary[key] for key in _DU_SUMMARY_ORDER if key in summary} | {"Records": records}
+    raise RuntimeError(
+        f"Could not read the totals from `docker buildx du` for {target}: expected a table headed ID followed "
+        f"by Reclaimable: and Total: lines. Snippet: {result.stdout[-300:]!r}"
+    )
+
+
+@tool()
+def buildx_du(  # noqa: DOC101,DOC103
+    verbose: bool = False, builder: str | None = None, host: str | None = None
+) -> dict:
+    """
+    Summarise BuildKit build cache disk usage: how much there is and how much `buildx_prune` could reclaim.
+
+    Returns the totals `docker buildx du` prints, as it prints them, so the figures match the CLI's. Pass
+    verbose=True for every cache record as well; that runs the CLI a second time, so on a builder in use
+    the two halves can differ slightly, and a cache too large for the output cap returns all the records
+    that fit. Reclaim the cache with `buildx_prune`. `system_df`'s `BuildCache` covers a `docker`-driver
+    builder without buildx; a builder on another driver keeps its own cache, which only this tool reports.
+    Raises RemoteFailureError if the CLI call fails.
+
+    Args:
+        verbose: Also return every cache record under "Items", as `--format '{{json .}}'` lists them
+        builder: Builder instance to report on; the current builder when omitted
+
+    Returns:
+        dict: {"Total", "Reclaimable"} and, when some cache is shared, {"Shared", "Private"}, each a size
+            string as the CLI prints it (e.g. "6.306GB"), plus "Records", the number of cache records; with
+            verbose=True also "Items", one dict per record
+    """
+    summary = _du_summary(builder, host)
+    if not verbose:
+        return summary
     args: list[str] = ["du", "--format", "{{json .}}"]
     if builder is not None:
         args.extend(["--builder", builder])
     result = _run_buildx(args, timeout=_TIMEOUT_QUERY, host=host)
     raise_on_cli_failure(result, "buildx du")
-    return parse_ndjson(result.stdout, truncated=result.truncated, what="buildx du output")
+    return summary | {"Items": parse_ndjson(result.stdout, truncated=result.truncated, what="buildx du output")}
 
 
 @tool()

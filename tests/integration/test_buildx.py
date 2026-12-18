@@ -46,10 +46,13 @@ def test_buildx_ls_lists_at_least_one_builder():
     assert all("Name" in b for b in builders)
 
 
-def test_buildx_du_returns_records():
-    records = buildx_du()
-    # An empty cache is allowed but the call must succeed and return a list.
-    assert isinstance(records, list)
+def test_buildx_du_summarises_and_lists_records_on_request():
+    # An empty cache is allowed, but the CLI always prints Reclaimable and Total, so both must be read.
+    summary = buildx_du()
+    assert {"Total", "Reclaimable", "Records"} <= summary.keys()
+    assert "Items" not in summary
+    detailed = buildx_du(verbose=True)
+    assert isinstance(detailed["Items"], list)
 
 
 def test_buildx_build_scratch_context_succeeds(build_context: Path):

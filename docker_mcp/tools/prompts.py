@@ -841,7 +841,7 @@ def investigate_disk_usage() -> str:
         "2. If Images dominate: call `image_list` and sort by size. For the largest, call "
         "`image_history` to see which layers are heavy (a fat `COPY`, an un-cleaned package cache) and "
         "whether several images share base layers (so the on-disk cost is less than the sum of sizes).\n"
-        "3. If Build Cache dominates: call `buildx_du` for the cache breakdown. This is invisible to "
+        "3. If Build Cache dominates: call `buildx_du(verbose=True)` for the cache breakdown. This is invisible to "
         "`image_prune` alone and is reclaimable with `buildx_prune`, or `image_prune(build_cache=True)`.\n"
         "4. If Local Volumes dominate: call `volume_list` and cross-reference with `container_list"
         "(all=True)` to spot dangling volumes no container references - but do NOT assume a dangling "
