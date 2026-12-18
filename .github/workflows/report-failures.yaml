@@ -22,8 +22,24 @@ permissions:
   contents: read
 
 jobs:
+  # A job cancelled because no hosted runner took it is started again, up to twice, rather than
+  # posted; the shared workflow's README says which runs that covers.  Its permissions are this
+  # job's alone, so the reporter keeps only the read access above.
+  rerun:
+    name: Re-run jobs that got no runner
+    uses: L337-org/github-workflows/.github/workflows/rerun-without-runner.yaml@v2
+    permissions:
+      actions: write
+      checks: read
+    with:
+      attempts: 2
+
   slack:
     name: Report to Slack
+    # Waits for the re-run, and posts nothing for a run being tried again.  !cancelled() keeps it
+    # posting when the re-run job fails or is skipped.
+    needs: rerun
+    if: ${{ !cancelled() && needs.rerun.outputs.started != 'true' }}
     uses: L337-org/github-workflows/.github/workflows/slack-on-failure.yaml@v2
     with:
       channel: '#docker-mcp'
