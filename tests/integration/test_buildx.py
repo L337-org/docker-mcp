@@ -6,10 +6,9 @@ from pathlib import Path
 import pytest
 
 from docker_mcp._json_text import compact_json
-from docker_mcp.tools._results import PAGE_BUDGET_CHARS
-
 from docker_mcp.exceptions import RemoteFailureError
 from docker_mcp.tools._cli import has_plugin
+from docker_mcp.tools._results import PAGE_BUDGET_CHARS
 from tests.integration.conftest import fail_unless_environmental
 from docker_mcp.tools.buildx import (
     buildx_build,

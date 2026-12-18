@@ -6,8 +6,8 @@ from unittest.mock import patch
 
 import pytest
 
-from docker_mcp.exceptions import CapabilityError, RemoteFailureError, ToolInputError, ToolRefusalError
 from docker_mcp._json_text import compact_json
+from docker_mcp.exceptions import CapabilityError, RemoteFailureError, ToolInputError, ToolRefusalError
 from docker_mcp.tools import _results
 from docker_mcp.tools._cli import CliResult
 from docker_mcp.tools._results import PAGE_BUDGET_CHARS
