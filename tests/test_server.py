@@ -1866,6 +1866,8 @@ DELIBERATE_CRASHES = {
     ("tools/_ssh_proxy.py", "_validate_env_names"): 2,
     # The docker CLI emitted something this server cannot parse - our bug or a format change.
     ("tools/_cli.py", "parse_ndjson"): 1,
+    # `docker buildx du` printed its table without the totals beneath it: a buildx format change.
+    ("tools/buildx.py", "_du_summary"): 1,
     # Empty argv, negative max_output_bytes: internal misuse of the helper.
     ("tools/_ssh_proxy.py", "_validate_exec_args"): 2,
     # "SSH transport is not connected" in three places: a torn-down session or a missing connect.

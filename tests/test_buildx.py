@@ -5,7 +5,7 @@ from unittest.mock import patch
 
 import pytest
 
-from docker_mcp.exceptions import CapabilityError, RemoteFailureError, ToolInputError
+from docker_mcp.exceptions import CapabilityError, RemoteFailureError, ToolInputError, ToolRefusalError
 from docker_mcp.tools._cli import CliResult
 from docker_mcp.tools.buildx import (
     buildx_bake,
@@ -314,14 +314,105 @@ def test_buildx_ls_drops_partial_record_when_truncated():
     assert result == [{"Name": "default", "Current": True}]
 
 
-def test_buildx_du_parses_ndjson():
-    body = '{"ID":"abc","Size":"1MB"}\n{"ID":"def","Size":"2MB"}\n'
-    with patch("docker_mcp.tools.buildx.run_docker", return_value=_ok(body)) as run:
+# `docker buildx du`'s default table, recorded from buildx v0.39.0 against Docker Desktop and cut to three of
+# its 200 rows; the totals are the ones it printed for all 200.  Tabs and spacing are as the CLI wrote them.
+_DU_TABLE = (
+    "ID                           RECLAIMABLE   SIZE       LAST ACCESSED\n"
+    "0qmzs3hzu3pyniqyuscqgnmxw    true          0B*        2 months ago\n"
+    "18clxa60hz3gl25vr221qx167    true          0B*        6 weeks ago\n"
+    "yq2vf0oindgr1m5ujtqgv0a7n    true          856.8MB*   2 months ago\n"
+    "Shared:\t\t3.831GB\n"
+    "Private:\t2.475GB\n"
+    "Reclaimable:\t6.306GB\n"
+    "Total:\t\t6.306GB\n"
+)
+# With nothing shared the CLI prints only the last two totals (buildx commands/diskusage.go, printSummary).
+_DU_TABLE_UNSHARED = (
+    "ID                           RECLAIMABLE   SIZE       LAST ACCESSED\n"
+    "k3sq0b7x2m9yd1ruc4qv8hwzn*   true          12.29MB    3 days ago\n"
+    "Reclaimable:\t12.29MB\n"
+    "Total:\t\t12.29MB\n"
+)
+
+
+def test_buildx_du_returns_the_clis_own_totals_by_default():
+    with patch("docker_mcp.tools.buildx.run_docker", return_value=_ok(_DU_TABLE)) as run:
         result = buildx_du(builder="builder-x")
-    args = run.call_args.args[0]
-    assert args[:4] == ["buildx", "du", "--format", "{{json .}}"]
-    assert args[args.index("--builder") + 1] == "builder-x"
-    assert result == [{"ID": "abc", "Size": "1MB"}, {"ID": "def", "Size": "2MB"}]
+    assert run.call_count == 1
+    assert run.call_args.args[0] == ["buildx", "du", "--builder", "builder-x"]
+    assert result == {
+        "Total": "6.306GB",
+        "Reclaimable": "6.306GB",
+        "Shared": "3.831GB",
+        "Private": "2.475GB",
+        "Records": 3,
+    }
+
+
+def test_buildx_du_reports_only_the_totals_the_cli_prints_when_nothing_is_shared():
+    with patch("docker_mcp.tools.buildx.run_docker", return_value=_ok(_DU_TABLE_UNSHARED)):
+        assert buildx_du() == {"Total": "12.29MB", "Reclaimable": "12.29MB", "Records": 1}
+
+
+def test_buildx_du_on_an_empty_cache_reports_zero_records():
+    table = "ID    RECLAIMABLE    SIZE    LAST ACCESSED\nReclaimable:\t0B\nTotal:\t\t0B\n"
+    with patch("docker_mcp.tools.buildx.run_docker", return_value=_ok(table)):
+        assert buildx_du() == {"Total": "0B", "Reclaimable": "0B", "Records": 0}
+
+
+def test_buildx_du_verbose_adds_every_record_in_one_call():
+    records = '{"ID":"abc","Size":"1MB"}\n{"ID":"def","Size":"2MB"}\n'
+    with patch("docker_mcp.tools.buildx.run_docker", side_effect=[_ok(_DU_TABLE), _ok(records)]) as run:
+        result = buildx_du(verbose=True, builder="builder-x")
+    assert [call.args[0] for call in run.call_args_list] == [
+        ["buildx", "du", "--builder", "builder-x"],
+        ["buildx", "du", "--format", "{{json .}}", "--builder", "builder-x"],
+    ]
+    assert result["Total"] == "6.306GB" and result["Records"] == 3
+    assert result["Items"] == [{"ID": "abc", "Size": "1MB"}, {"ID": "def", "Size": "2MB"}]
+
+
+def test_buildx_du_verbose_drops_a_record_cut_off_by_the_output_cap():
+    cut = CliResult(returncode=0, stdout='{"ID":"abc"}\n{"ID":"de', stderr="", truncated=True)
+    with patch("docker_mcp.tools.buildx.run_docker", side_effect=[_ok(_DU_TABLE), cut]):
+        assert buildx_du(verbose=True)["Items"] == [{"ID": "abc"}]
+
+
+@pytest.mark.parametrize("verbose", [False, True])
+def test_buildx_du_raises_the_clis_error_when_it_fails(verbose):
+    with patch("docker_mcp.tools.buildx.run_docker", return_value=_fail("no builder found")):
+        with pytest.raises(RemoteFailureError, match="buildx du.*no builder found"):
+            buildx_du(verbose=verbose)
+
+
+def test_buildx_du_verbose_raises_when_the_record_listing_fails():
+    with patch("docker_mcp.tools.buildx.run_docker", side_effect=[_ok(_DU_TABLE), _fail("builder went away")]):
+        with pytest.raises(RemoteFailureError, match="builder went away"):
+            buildx_du(verbose=True)
+
+
+def test_buildx_du_refuses_when_the_output_cap_cut_off_the_totals():
+    cut = CliResult(returncode=0, stdout=_DU_TABLE.split("Shared:")[0], stderr="", truncated=True)
+    with patch("docker_mcp.tools.buildx.run_docker", return_value=cut):
+        with pytest.raises(ToolRefusalError) as caught:
+            buildx_du(builder="busy")
+    message = str(caught.value)
+    assert "builder 'busy'" in message and "cut off the totals" in message and "on the host" in message
+
+
+@pytest.mark.parametrize(
+    "stdout",
+    [
+        "abc  1B\nReclaimable:\t1B\nTotal:\t1B\n",  # no table header above complete totals
+        "ID  SIZE\nabc  1B\n",  # no totals
+        "ID  SIZE\nTotal:\t1B\n",  # Reclaimable missing
+        "ID  SIZE\nReclaimable:\t1B\nTotal:\t1B\nabc  1B\n",  # a row after the totals
+    ],
+)
+def test_buildx_du_fails_loudly_when_the_clis_layout_changes(stdout):
+    with patch("docker_mcp.tools.buildx.run_docker", return_value=_ok(stdout)):
+        with pytest.raises(RuntimeError, match="Could not read the totals from `docker buildx du` for the current"):
+            buildx_du()
 
 
 def test_buildx_inspect_with_bootstrap():
@@ -649,16 +740,16 @@ def _argv(session) -> list[str]:
 
 
 def test_buildx_queries_run_remotely_without_staging_anything():
-    for call, expected_head in (
-        (lambda: buildx_list(host="prod"), ["buildx", "ls"]),
-        (lambda: buildx_inspect(host="prod"), ["buildx", "inspect"]),
-        (lambda: buildx_du(host="prod"), ["buildx", "du"]),
-        (lambda: buildx_imagetools_inspect("alpine:3.19", host="prod"), ["buildx", "imagetools", "inspect"]),
+    for call, expected_head, stdout in (
+        (lambda: buildx_list(host="prod"), ["buildx", "ls"], "{}"),
+        (lambda: buildx_inspect(host="prod"), ["buildx", "inspect"], "{}"),
+        (lambda: buildx_du(host="prod"), ["buildx", "du"], _DU_TABLE),
+        (lambda: buildx_imagetools_inspect("alpine:3.19", host="prod"), ["buildx", "imagetools", "inspect"], "{}"),
     ):
         with (
             patch("docker_mcp.tools.buildx.should_remote_exec", return_value=True),
             patch("docker_mcp.tools.buildx.remote_stage_and_exec") as staged,
-            patch("docker_mcp.tools.buildx.remote_exec_cli", return_value=_ok("{}")) as remote,
+            patch("docker_mcp.tools.buildx.remote_exec_cli", return_value=_ok(stdout)) as remote,
         ):
             call()
         staged.assert_not_called()
