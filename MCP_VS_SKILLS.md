@@ -398,9 +398,9 @@ workflow file at once; in practice a task touches one or two.
   `(ro)`/`(nd)`, self-termination protection.
 - Output has hard caps, which set a `truncated` flag, and default arguments limit how many log
   lines and list entries come back. Those limits count items rather than size, though, so a default
-  call can still return a lot: `hub_tags` with its default of 100 tags can return more than a whole
-  128k context window for a repository that publishes many platforms per tag, as `library/alpine`
-  did when this was measured.
+  call can still return a lot: `hub_tags` returns every platform's image details for each of its
+  default 100 tags, which for a repository that publishes many platforms per tag can be more than a
+  whole 128k context window.
 - No action tool waits for a container or service to converge, and the one wait tool takes a
   timeout, so a container that never exits or a service that never converges cannot hang the
   session.
