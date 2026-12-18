@@ -44,9 +44,11 @@ or a review asked for by comment, is left out on purpose, because whoever starte
 watching.  The post goes to the channel in the workflow's `with:`, through the bot token in
 `SLACK_BOT_TOKEN`.  This is in addition to the `ci-failure` issues the canary and the release
 file: the post says a run failed, the issue is the deduplicated record of a failure stream.  To
-add a workflow triggered by `schedule`, `push`, `release` or `pull_request`, give it a `name:`
-and add that name to the `workflows:` list in `report-failures.yaml`, exactly as written, since
-GitHub matches on it; the shared hygiene check enforces the list.
+add a workflow triggered by `schedule`, `push`, `release` or `pull_request`, give it a `name:` and
+add that name to the `workflows:` list in `report-failures.yaml`, exactly as written, since GitHub
+matches on it; the shared hygiene check enforces the list.  A run whose only unfinished jobs got no
+hosted runner is started again, as many times as `attempts:` in `report-failures.yaml` allows,
+before it is posted, through the shared re-run workflow, whose README says which runs that covers.
 
 **A pull request that needs action is posted to Slack** by `announce-pull-requests.yaml`,
 through the shared announcer, whose README says which.  `SLACK_BOT_TOKEN` must also be a
