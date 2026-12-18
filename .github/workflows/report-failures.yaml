@@ -22,9 +22,9 @@ permissions:
   contents: read
 
 jobs:
-  # A job cancelled because no hosted runner took it is started again, up to twice, rather than
-  # posted; the shared workflow's README says which runs that covers.  Its permissions are this
-  # job's alone, so the reporter keeps only the read access above.
+  # A job cancelled because no hosted runner took it is started again rather than posted; the
+  # shared workflow's README says which runs that covers.  Its permissions are this job's alone,
+  # so the reporter keeps only the read access above.
   rerun:
     name: Re-run jobs that got no runner
     uses: L337-org/github-workflows/.github/workflows/rerun-without-runner.yaml@v2
