@@ -15,6 +15,7 @@ the filesystem rather than a copy of either, so adding a tool or a reference fil
 the skill is updated to match. Daemon-backed behaviour lives in `tests/integration/test_skill.py`.
 """
 
+import asyncio
 import re
 import shutil
 import subprocess
@@ -22,7 +23,7 @@ from pathlib import Path
 
 import pytest
 
-from docker_mcp.server import tool_catalog
+from docker_mcp.server import mcp, tool_catalog
 
 _REPO_ROOT = Path(__file__).resolve().parent.parent
 _SKILL_DIR = _REPO_ROOT / "skills" / "l337-docker"
@@ -453,3 +454,20 @@ def test_every_task_composition_names_real_tools_and_files(figures_script):
         assert not missing, f"task {label!r} names tools that are not registered: {missing}"
         for relative in composition["skill_files"]:
             assert (_SKILL_DIR / relative).is_file(), f"task {label!r} names a missing skill file: {relative}"
+
+
+def test_every_task_call_uses_only_the_tools_its_set_up_cost_counts(figures_script):
+    """A task's work figures are added to the cost of fetching its `tools`, so a call to anything else
+    would be work whose definition was never paid for, and the total would read cheaper than it is.
+    The schema check catches a renamed or misspelt argument, which the server ignores rather than
+    rejects, so a typo would otherwise measure the call with that argument at its default.
+    """
+    schemas = {tool.name: tool.input_schema for tool in asyncio.run(mcp.list_tools())}
+    for label, composition in figures_script._TASKS.items():
+        assert composition["server_calls"], f"task {label!r} makes no server calls"
+        assert composition["skill_commands"], f"task {label!r} runs no skill commands"
+        for name, arguments in composition["server_calls"]:
+            assert name in composition["tools"], f"task {label!r} calls {name!r} without counting its definition"
+            accepted = set(schemas[name].get("properties", {}))
+            unknown = set(arguments) - accepted
+            assert not unknown, f"task {label!r} passes {name!r} arguments it does not take: {sorted(unknown)}"
