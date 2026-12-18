@@ -1,7 +1,6 @@
-# Not rendered anywhere now.  L337-org/homebrew-tap writes its formulae itself, from one template
-# for a ready-built archive, and this formula needs two archives and a Python environment.  It is
-# kept as what a tap template for docker-mcp-server would start from; architecture/distribution.md
-# ("Homebrew tap") says what a return would take.  The ${...} placeholders were filled by sed.
+# The formula for docker-mcp-server, installing from the wheelhouses publish-homebrew.yaml attaches
+# to a release.  Nothing here renders it into L337-org/homebrew-tap; architecture/distribution.md
+# ("Homebrew tap") says why the channel is paused and what a return would take.
 class DockerMcpServer < Formula
   desc "MCP server for managing Docker via the Docker SDK for Python"
   homepage "https://github.com/L337-org/docker-mcp"

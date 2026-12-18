@@ -2,10 +2,9 @@ name: 'Build Homebrew wheelhouses'
 
 # Downloads pre-built macOS wheels for arm64 and x86_64 from PyPI (using the frozen lockfile so
 # versions are pinned), packages each set into a wheelhouse tarball, and attaches both to the
-# release.  Nothing here writes to L337-org/homebrew-tap: the tap now writes its formulae itself
-# from each project's releases, and docker-mcp is not one of its projects.  These wheelhouses are
-# what a formula would install from if it returns; architecture/distribution.md ("Homebrew tap")
-# says what that would take.
+# release.  Nothing here writes to L337-org/homebrew-tap.  These wheelhouses are what the formula
+# in scripts/docker-mcp-server.rb.tpl installs from; architecture/distribution.md ("Homebrew tap")
+# says why the channel is paused and what a return would take.
 #
 # Runs on ubuntu-latest. Both wheelhouses are built via cross-platform pip downloads:
 #   arm64:   --platform macosx_<floor>_arm64  +  --platform macosx_<floor>_universal2
