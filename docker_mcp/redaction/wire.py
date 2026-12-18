@@ -25,6 +25,7 @@ from pathlib import Path
 from typing import Any, cast
 
 from docker_mcp import _hosts
+from docker_mcp._json_text import compact_json
 from docker_mcp.exceptions import DockerMcpError
 from docker_mcp.redaction import disk, settings, swap
 from docker_mcp.redaction.harvest import HostHarvest, credential_values
@@ -215,7 +216,7 @@ def _redact_result(result: Any, label: str, json_text: bool) -> Any:
             parsed = json.loads(result)
         except ValueError:
             return REDACTOR.redact(result, label)
-        return json.dumps(REDACTOR.redact(parsed, label), indent=2)
+        return compact_json(REDACTOR.redact(parsed, label))
     return REDACTOR.redact(result, label)
 
 

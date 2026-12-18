@@ -25,10 +25,13 @@ import httpx
 import paramiko
 from mcp.server.mcpserver import MCPServer
 from mcp.server.mcpserver.exceptions import ResourceError, ToolError
-from mcp.types import ToolAnnotations
+from mcp.server.mcpserver.utilities.types import Audio, Image
+from mcp.types import CallToolResult, TextContent, ToolAnnotations
+from pydantic import BaseModel
 
 import docker_mcp._hosts as _hosts
 from docker_mcp._env import env_flag, read_env
+from docker_mcp._json_text import compact_json
 from docker_mcp.redaction import settings as redaction_settings
 from docker_mcp.redaction import wire as redaction_wire
 from docker_mcp.exceptions import DockerMcpError, HostGuardError, RemoteFailureError, ToolInputError
@@ -1409,6 +1412,80 @@ def _translate_failures[F: Callable[..., Any]](func: F, error_cls: type[ToolErro
     return cast(F, wrapper)  # see the note on the async branch
 
 
+# Set on every wrapper `_compact_results` builds, holding the conversion it was given.  tests/test_json_text.py
+# walks the built server and fails any registered tool without it, or whose conversion was never filled in,
+# which is how a bypass of `@tool()` or a change in the SDK internals the conversion comes from shows up.
+COMPACTS_RESULTS = "docker_mcp_compacts_results"
+
+
+def _is_content(result: Any) -> bool:
+    """Whether a tool result is content the SDK renders as itself rather than data it renders as JSON.
+
+    A string, an `Image`/`Audio`, or any MCP type (a content block, a whole `CallToolResult`), alone or in
+    a list.  No tool here returns any of these but a string today; the rest are passed through untouched
+    so one that starts to keeps the SDK's handling.
+
+    Args:
+        result: the value a tool returned
+
+    Returns:
+        bool: True when the SDK's own conversion should handle the value unchanged
+    """
+    items = result if isinstance(result, list | tuple) else (result,)
+    return result is None or any(isinstance(item, str | BaseModel | Image | Audio) for item in items)
+
+
+def _compact_results[F: Callable[..., Any]](func: F, conversion: dict[str, Callable[[Any], Any]]) -> F:
+    """Return a tool's data as one compact JSON text block, keeping the SDK's structured content.
+
+    The SDK renders a returned value as indented JSON text, and a list as one text block per item, so a
+    client reading the text pays for the indentation and gets an empty list as no block at all.  Here
+    the SDK's own conversion still builds the result, structured content and its output-schema
+    validation included, and only the text is replaced: the whole value as compact JSON in one block.
+    The SDK passes a returned `CallToolResult` through, checking its structured content against the
+    output schema again.
+
+    `conversion` is filled in once the tool is registered, because the conversion belongs to the
+    registered tool; until then, or if it cannot be found, the value goes to the SDK unchanged.
+
+    Preserves the signature and the sync/async-ness for the same reasons `_translate_failures` does.
+
+    Args:
+        func: the tool function, already wrapped by the redaction wire
+        conversion: holds the registered tool's `convert_result` under "convert"
+
+    Returns:
+        F: the function wrapped so its data reaches the client as compact JSON
+    """
+
+    def finish(result: Any) -> Any:
+        convert = conversion.get("convert")
+        if convert is None or _is_content(result):
+            return result
+        converted = convert(result)
+        if not isinstance(converted, CallToolResult):
+            return converted
+        return converted.model_copy(update={"content": [TextContent(type="text", text=compact_json(result))]})
+
+    if inspect.iscoroutinefunction(func):
+
+        @functools.wraps(func)
+        async def async_wrapper(*args: Any, **kwargs: Any) -> Any:
+            return finish(await func(*args, **kwargs))
+
+        async_wrapper.__signature__ = inspect.signature(func)  # pyright: ignore[reportAttributeAccessIssue]
+        setattr(async_wrapper, COMPACTS_RESULTS, conversion)
+        return cast(F, async_wrapper)  # see the note in _translate_failures
+
+    @functools.wraps(func)
+    def wrapper(*args: Any, **kwargs: Any) -> Any:
+        return finish(func(*args, **kwargs))
+
+    wrapper.__signature__ = inspect.signature(func)  # pyright: ignore[reportAttributeAccessIssue]
+    setattr(wrapper, COMPACTS_RESULTS, conversion)
+    return cast(F, wrapper)
+
+
 def _bytes_only_in_band_under_global_redaction(name: str) -> bool:
     """Whether a tool returns only raw bytes and redaction is on for every host, so it is not registered.
 
@@ -1492,40 +1569,48 @@ def tool[F: Callable[..., Any]](**kwargs: Any) -> Callable[[F], F]:
         # branch on. `mcp.tool()` returns its argument unchanged, so registering one callable and
         # returning the other is the whole of the difference. Translating outermost carries a
         # host-guard refusal across as well as one raised by the tool body.
-        # Redaction outermost, outside the translation, because that is where a failure becomes the text a
-        # client sees; it judges each call by the host it reaches.
+        # Redaction outside the translation, because that is where a failure becomes the text a client
+        # sees; it judges each call by the host it reaches.
         scope = (
             redaction_wire.Scope.NO_DAEMON
             if name in redaction_wire.NO_DAEMON_TOOLS
             else redaction_wire.Scope.HOST_ARGUMENT
         )
+        # Outermost of all, the compact rendering: data becomes text only once redaction has finished with it.
+        conversion: dict[str, Callable[[Any], Any]] = {}
         mcp.tool(annotations=_annotations_for(name, category), **kwargs)(
-            redaction_wire.wrap(
-                _translate_failures(target, ToolError),
-                name,
-                scope,
-                ToolError,
-                # A connection-control tool must work on a host whose client is wedged, which a harvest
-                # first would fail on, and returns no daemon data a harvest could add to.
-                harvest=name not in _CONNECTION_CONTROL,
-                # Every tool that is not read-only has markers in its arguments swapped back, connection
-                # control included: logging in with a credential read from the daemon is legitimate.
-                writes=category is not ToolCategory.READ_ONLY,
-                guarded=_is_host_write(name, category),
-                # A CLI-backed tool puts its arguments on the docker CLI's command line, where a credential
-                # is refused unless it reaches the CLI through its environment.
-                command_line=domain in _CLI_DOMAINS,
+            _compact_results(
+                redaction_wire.wrap(
+                    _translate_failures(target, ToolError),
+                    name,
+                    scope,
+                    ToolError,
+                    # A connection-control tool must work on a host whose client is wedged, which a harvest
+                    # first would fail on, and returns no daemon data a harvest could add to.
+                    harvest=name not in _CONNECTION_CONTROL,
+                    # Every tool that is not read-only has markers in its arguments swapped back, connection
+                    # control included: logging in with a credential read from the daemon is legitimate.
+                    writes=category is not ToolCategory.READ_ONLY,
+                    guarded=_is_host_write(name, category),
+                    # A CLI-backed tool puts its arguments on the docker CLI's command line, where a credential
+                    # is refused unless it reaches the CLI through its environment.
+                    command_line=domain in _CLI_DOMAINS,
+                ),
+                conversion,
             )
         )
         # Slim the advertised input schema (drop information-free titles, nullable-anyOf null branches,
         # and redundant `additionalProperties: true`), then apply the host-param surgery (enum + required
-        # in multi-host, or strip it in single-host). Both reach into MCPServer internals
-        # (`_tool_manager.get_tool(...).parameters`); guard it so a future MCPServer refactor degrades to
-        # "schema not slimmed" (a test catches that) rather than crashing the server at import time.
+        # in multi-host, or strip it in single-host), and hand the compact rendering the tool's own result
+        # conversion. All of it reaches into MCPServer internals (`_tool_manager.get_tool(...)`); guard it
+        # so a future MCPServer refactor degrades to "schema not slimmed" and "results indented" (tests
+        # catch both) rather than crashing the server at import time.
         try:
             registered_tool = mcp._tool_manager.get_tool(kwargs.get("name") or name)
         except AttributeError, KeyError:
             registered_tool = None
+        if registered_tool is not None:
+            conversion["convert"] = registered_tool.fn_metadata.convert_result
         parameters = registered_tool.parameters if registered_tool is not None else None
         if isinstance(parameters, dict):
             _slim_schema(parameters)

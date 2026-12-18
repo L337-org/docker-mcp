@@ -141,7 +141,7 @@ def test_a_json_resource_is_redacted_as_data_so_escaped_values_are_still_found(_
     assert awkward not in body  # escaped in the text, so only parsing finds it
     wrapped, _ = _tool(body, json_text=True)
     out = wrapped(host="prod")
-    assert awkward not in json.loads(out)["log"] and out.startswith("{\n  ")
+    assert awkward not in json.loads(out)["log"] and out.startswith('{"log":')  # written back compact
 
 
 def test_a_compose_projects_env_file_is_harvested(_setup, tmp_path):
