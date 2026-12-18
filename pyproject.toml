@@ -89,8 +89,11 @@ line-length = 120
 
 [tool.ruff.lint]
 # E/F = pycodestyle + pyflakes (ruff defaults), B = flake8-bugbear, S = flake8-bandit
-# (security; gives the S603/S310 noqas in _cli.py / resources.py teeth), UP = pyupgrade.
-select = ["E", "F", "B", "S", "UP", "D"]
+# (security; gives the S603/S310 noqas in _cli.py / resources.py teeth), UP = pyupgrade, I = isort, so
+# import order is checked rather than left to review.  Sorting moves only a module's leading import
+# block: an import placed later for its side effects (docker_mcp/__init__.py registers the tools after
+# loading the host registry) is in a block of its own and stays where it is.
+select = ["E", "F", "B", "S", "UP", "D", "I"]
 
 # No docstring rule is ignored blanket-wide: the whole of pydocstyle's Google convention applies,
 # and the two things it does not reach - tool docstrings and tests - are exempted by name below,

@@ -14,29 +14,37 @@ import re
 import sys
 import threading
 import urllib.parse
-from pathlib import Path
 from collections.abc import Callable, Generator
+from pathlib import Path
 from typing import Any, Literal
 
 import docker
 import docker.api.client as docker_api_client
 import requests.exceptions
-from docker.utils import parse_repository_tag
 from docker.errors import DockerException
 from docker.models.containers import Container
 from docker.transport.sshconn import SSHHTTPAdapter
+from docker.utils import parse_repository_tag
 
-from docker_mcp.exceptions import RemoteFailureError, ToolInputError, ToolRefusalError
 from docker_mcp._env import scrub_unresolved_env
 from docker_mcp._hosts import (
     Host,
-    default as _default_host,
-    is_multi as _is_multi,
     is_ssh_url,
-    registry as _host_registry,
-    resolve as _resolve_host,
     resolve_auto,
 )
+from docker_mcp._hosts import (
+    default as _default_host,
+)
+from docker_mcp._hosts import (
+    is_multi as _is_multi,
+)
+from docker_mcp._hosts import (
+    registry as _host_registry,
+)
+from docker_mcp._hosts import (
+    resolve as _resolve_host,
+)
+from docker_mcp.exceptions import RemoteFailureError, ToolInputError, ToolRefusalError
 from docker_mcp.redaction import settings as redaction_settings
 from docker_mcp.redaction import wire as redaction_wire
 from docker_mcp.server import READONLY, configuration_warnings, is_domain_disabled, tool, tool_usable_on

@@ -25,9 +25,9 @@ from docker_mcp.tools._utils import (
     as_byte_chunks,
     close_stream_quietly,
     drop_none,
-    open_host_read_file,
     join_bounded,
     keep_up_to,
+    open_host_read_file,
     stream_to_file,
 )
 from docker_mcp.tools.system import _MAX_WAIT_SECONDS, _get_client, guard_not_self

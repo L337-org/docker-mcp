@@ -295,3 +295,53 @@ def test_a_short_harvested_value_is_replaced_only_as_a_whole_token(redactor, tex
 def test_a_value_of_the_short_length_or_more_is_still_replaced_inside_words(redactor):
     redactor.remember("hunter22", "prod")  # eight characters: matched anywhere
     assert "hunter22" not in redactor.redact("xhunter22x", "prod")
+
+
+# ---------- markers already in the text ----------
+
+_REDACTED_TWICE = {
+    "Env": ["PASSWORD=hunter2hunter2", "TOKEN=ghp_abcdefghijklmnopqrstuvwxyz0123456789"],
+    "log": f"connected with {_SECRET}",
+    "url": "https://user:pass1234@host/x",
+    "Cmd": ["app", "--password", "wordpass"],
+}
+
+
+def test_redacting_redacted_output_changes_nothing_and_every_marker_still_swaps_back(redactor):
+    # A second pass used to replace `PASSWORD=<marker>` with a marker of the marker, leave a stray `]`
+    # after `TOKEN=`, and store every marker as a discovered value against the budget.
+    redactor.remember(_SECRET, "prod")
+    once = redactor.redact(_REDACTED_TWICE, "prod")
+    stored = redactor.report("prod")
+    assert redactor.redact(once, "prod") == once
+    assert redactor.report("prod") == stored
+    assert _swap_back(redactor, once["log"], "prod") == _REDACTED_TWICE["log"]
+    assert [_swap_back(redactor, item, "prod") for item in once["Env"]] == _REDACTED_TWICE["Env"]
+
+
+def test_a_marker_issued_for_another_host_is_left_alone_too(redactor):
+    redactor.remember(_SECRET, "local")
+    text = redactor.redact(f"PASSWORD={_SECRET}", "local")
+    assert redactor.redact(text, "prod") == text
+
+
+def test_text_beside_a_marker_is_still_redacted(redactor):
+    marker = redactor.redact(f"PASSWORD={_SECRET}", "prod").removeprefix("PASSWORD=")
+    redacted = redactor.redact(f"PASSWORD={marker}tail-secret-value", "prod")
+    assert redacted.startswith(f"PASSWORD={marker}")
+    assert "tail-secret-value" not in redacted
+    assert len(find_markers(redacted)) == 2
+
+
+def test_punctuation_beside_a_marker_is_not_stored(redactor):
+    marker = redactor.redact(f"PASSWORD={_SECRET}", "prod").removeprefix("PASSWORD=")
+    stored = redactor.report("prod")
+    assert redactor.redact(f'PASSWORD="{marker}"', "prod") == f'PASSWORD="{marker}"'
+    assert redactor.report("prod") == stored
+
+
+def test_a_marker_shaped_string_this_process_did_not_issue_is_redacted_as_text(redactor):
+    forged = "[REDACTED:" + "A" * 22 + "]"
+    redacted = redactor.redact(f"PASSWORD={forged}", "prod")
+    assert forged not in redacted
+    assert len(find_markers(redacted)) == 1

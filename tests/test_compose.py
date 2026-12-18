@@ -8,6 +8,7 @@ from docker_mcp.tools._cli import CliResult
 from docker_mcp.tools.compose import (
     _global_args,
     _split_cp_arg,
+    _wait_compose,
     compose_build,
     compose_config,
     compose_cp,
@@ -15,8 +16,8 @@ from docker_mcp.tools.compose import (
     compose_exec,
     compose_images,
     compose_kill,
-    compose_logs,
     compose_list,
+    compose_logs,
     compose_pause,
     compose_port,
     compose_ps,
@@ -28,7 +29,6 @@ from docker_mcp.tools.compose import (
     compose_top,
     compose_unpause,
     compose_up,
-    _wait_compose,
 )
 
 

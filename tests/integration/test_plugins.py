@@ -9,7 +9,6 @@ non-interactively.
 from docker.errors import DockerException
 
 from docker_mcp.tools.plugins import plugin_install, plugin_list
-
 from tests.integration.conftest import fail_unless_environmental_error
 
 # A long-standing official plugin, used read-only here purely as a reference that resolves.

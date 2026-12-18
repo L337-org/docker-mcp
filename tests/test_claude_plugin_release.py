@@ -8,8 +8,8 @@ whether a publish may go ahead, and the checks whose failure must stop it.
 import argparse
 import base64
 import http.client
-import io
 import importlib.util
+import io
 import json
 import re
 import shutil

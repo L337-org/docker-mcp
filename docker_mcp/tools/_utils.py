@@ -8,9 +8,10 @@ from importlib.metadata import version as _pkg_version
 from pathlib import Path
 from typing import IO, Any
 
+from docker_mcp._env import env_flag, read_env  # noqa: F401
+
 # Alias-aware env lookups, re-exported so tool modules can keep importing them from _utils.
 from docker_mcp.exceptions import ToolInputError
-from docker_mcp._env import env_flag, read_env  # noqa: F401
 
 # Default cap (32 MiB) for tools that buffer a daemon-side byte stream *in band* and return it
 # through the MCP protocol (where it is base64-encoded into the agent's context). Anything larger

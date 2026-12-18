@@ -56,8 +56,8 @@ median of 15 calls of each tool on each label.
 
 import argparse
 import asyncio
-import contextlib
 import base64
+import contextlib
 import io
 import json
 import os

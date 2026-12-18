@@ -6,17 +6,17 @@ from docker_mcp.exceptions import CapabilityError, RemoteFailureError, ToolInput
 from docker_mcp.tools.services import (
     _read_service_log_tail,
     _read_service_task_summary,
+    _wait_service,
     service_create,
     service_inspect,
     service_list,
+    service_logs,
+    service_ps,
     service_remove,
     service_rollback,
     service_scale,
-    service_logs,
-    service_ps,
     service_update,
 )
-from docker_mcp.tools.services import _wait_service
 
 
 def wait_service(id_or_name, until="running", replicas=None, timeout_seconds=600.0, poll_interval=2.0):

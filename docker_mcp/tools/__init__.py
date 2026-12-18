@@ -7,7 +7,6 @@ import time, so a module missing from here is a domain the server does not adver
 # library of MCP tools for managing docker
 
 from docker_mcp.tools.buildx import *
-from docker_mcp.tools.system import *
 from docker_mcp.tools.compose import *
 from docker_mcp.tools.configs import *
 from docker_mcp.tools.containers import *
@@ -24,4 +23,5 @@ from docker_mcp.tools.secrets import *
 from docker_mcp.tools.services import *
 from docker_mcp.tools.stack import *
 from docker_mcp.tools.swarm import *
+from docker_mcp.tools.system import *
 from docker_mcp.tools.volumes import *

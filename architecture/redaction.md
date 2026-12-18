@@ -98,6 +98,12 @@ that overlap form one cluster, kept as one candidate where one covers it all and
 whole as one discovered value, so no part of a credential is left in the text.  A known value found in
 another host's output is stored for that host too, so its marker can be swapped back there.
 
+A marker the current key issued is never replaced, so redacting already-redacted text changes nothing.
+Output should never hold one, since a write swaps markers back before anything reaches the daemon, but
+replacing one would leave a marker that can never swap back.  A candidate overlapping one is cut to the
+parts outside it, and a part with no letter or digit is dropped.  A marker-shaped string that does not
+read back under the current key is ordinary text.
+
 Every rule pattern that opens with a repeated class starts only where a run of that class starts and
 repeats possessively, so a long run of base64 or hex is scanned once rather than from every position.
 `test_the_rules_take_linear_time_on_long_runs` holds that.
@@ -240,6 +246,9 @@ Each is a single table, so adding a case is a one-line change plus its test.
    `tests/test_redaction_wire.py`.
 3. A resource passes `scope=` to `@resource()`: `HOST_ARGUMENT` for `{host}` in the URI, `DEFAULT_HOST`
    for daemon data with no host in the URI, `NO_DAEMON` otherwise.
+4. A tool that filters or pages its own output does it through `_results.keep_matching` and
+   `_results.first_page`, which judge a redacted copy (`redact_for_host`) and return the original, for the
+   wire to redact as it does every result.
 
 ### Adding an argument to a write tool
 

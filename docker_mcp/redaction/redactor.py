@@ -18,7 +18,13 @@ from typing import Any
 from docker_mcp import _hosts
 from docker_mcp.exceptions import RedactionBudgetError, RedactionResetError
 from docker_mcp.redaction import forms, rules
-from docker_mcp.redaction.markers import MARKER_PATTERN, CounterExhaustedError, MarkerCodec, MarkerFault
+from docker_mcp.redaction.markers import (
+    MARKER_PATTERN,
+    MARKER_PREFIX,
+    CounterExhaustedError,
+    MarkerCodec,
+    MarkerFault,
+)
 from docker_mcp.redaction.matcher import Matcher
 from docker_mcp.redaction.store import (
     BUDGET_MESSAGE,
@@ -28,7 +34,6 @@ from docker_mcp.redaction.store import (
     Tier,
     ValueStore,
 )
-
 
 _RESET_MESSAGE = (
     "redaction started a new generation partway through this call (its identifiers or marker counter ran "
@@ -207,8 +212,7 @@ class Redactor:
     def _replace_whole(self, state: _State, text: str, index: int) -> str:
         # The element after a credential-named flag in an exec-form command: the whole string is the value.
         known = state.store.get_for(text, index)
-        candidate = _Candidate(0, len(text), known, forms.RAW)
-        return self._marker_for(state, candidate, text, index)
+        return self._render(state, text, index, [_Candidate(0, len(text), known, forms.RAW)])
 
     def _redact_text(self, state: _State, text: str, index: int, *, shape_rules: bool) -> str:
         candidates = [
@@ -221,9 +225,15 @@ class Redactor:
             candidates.extend(_Candidate(span.start, span.end, None, forms.RAW) for span in rules.find(text))
         if not candidates:
             return text
+        return self._render(state, text, index, _choose(candidates))
+
+    def _render(self, state: _State, text: str, index: int, chosen: list[_Candidate]) -> str:
+        # `chosen` is non-overlapping and in order.  A marker this process issued is never replaced: doing so
+        # would make it unreadable, so a write could no longer swap it back.  Output should never hold one,
+        # since markers are swapped back before a write reaches the daemon, but redacting text twice would.
         pieces: list[str] = []
         position = 0
-        for candidate in _choose(candidates):
+        for candidate in _outside_markers(text, chosen, _own_marker_spans(state, text)):
             pieces.append(text[position : candidate.start])
             pieces.append(self._marker_for(state, candidate, text[candidate.start : candidate.end], index))
             position = candidate.end
@@ -287,6 +297,63 @@ def _stands_alone(text: str, hit: Any) -> bool:
 
 def _is_word_character(character: str) -> bool:
     return character.isalnum() or character == "_"
+
+
+def _own_marker_spans(state: _State, text: str) -> list[tuple[int, int]]:
+    """Where the markers this process's current key issued sit in a piece of text.
+
+    A marker-shaped string that does not read back - altered, from an earlier run, or planted - is not
+    one of them, and is redacted like any other text if a rule or stored value finds it.
+
+    Args:
+        state: the current generation, whose key decides which markers are its own
+        text: the text to search
+
+    Returns:
+        list: the (start, end) of each such marker, in order
+    """
+    if MARKER_PREFIX not in text:
+        return []
+    return [
+        match.span()
+        for match in MARKER_PATTERN.finditer(text)
+        if not isinstance(state.codec.read(match.group(1)), MarkerFault)
+    ]
+
+
+def _outside_markers(text: str, chosen: list[_Candidate], spans: list[tuple[int, int]]) -> list[_Candidate]:
+    """The candidates with every own marker cut out of them, so a marker is never replaced.
+
+    A candidate that overlaps no marker is kept as it is.  One that does is cut into the parts outside the
+    markers, each replaced as a discovered value in its own right: a rule that matched `KEY=<marker>tail`
+    still replaces `tail`, and a stored value's form no longer describes a part of it.  A part with no
+    letter or digit, such as the bracket closing a quoted marker, is left alone: it is no credential, and
+    storing it would redact that punctuation wherever it stands alone.
+
+    Args:
+        text: the text the candidates were found in
+        chosen: non-overlapping candidates, in order of position
+        spans: the own markers' (start, end), in order
+
+    Returns:
+        list: non-overlapping candidates, in order of position, none overlapping a marker
+    """
+    if not spans:
+        return chosen
+    kept: list[_Candidate] = []
+    for candidate in chosen:
+        overlapping = [(start, end) for start, end in spans if start < candidate.end and end > candidate.start]
+        if not overlapping:
+            kept.append(candidate)
+            continue
+        bounds = [candidate.start]
+        for start, end in overlapping:
+            bounds.extend((start, end))
+        bounds.append(candidate.end)
+        for start, end in zip(bounds[::2], bounds[1::2], strict=True):
+            if start < end and any(character.isalnum() for character in text[start:end]):
+                kept.append(_Candidate(start, end, None, forms.RAW))
+    return kept
 
 
 def find_markers(text: str) -> list[str]:

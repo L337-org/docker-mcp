@@ -17,8 +17,10 @@ from collections.abc import Generator, Sequence
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
+from docker_mcp._hosts import is_multi as _is_multi
+from docker_mcp._hosts import is_ssh_url
+from docker_mcp._hosts import resolve as _resolve_host
 from docker_mcp.exceptions import CapabilityError, RemoteFailureError, ToolInputError
-from docker_mcp._hosts import is_multi as _is_multi, is_ssh_url, resolve as _resolve_host
 from docker_mcp.tools._ssh_proxy import (
     RemoteExecResult,
     RemoteStagingSession,

@@ -16,14 +16,14 @@ from docker_mcp.tools.registry import (
     _select_platform_digest,
     _strip_tag_and_digest,
     _validate_bearer_realm,
-    hub_tags,
+    _wait_registry_tag,
     hub_rate_limit,
     hub_repo_info,
+    hub_tags,
     registry_image_config,
     registry_manifest,
     registry_tags,
 )
-from docker_mcp.tools.registry import _wait_registry_tag
 
 
 def wait_registry_tag(

@@ -7,21 +7,21 @@ from pathlib import Path
 import pytest
 
 from docker_mcp.tools._cli import has_plugin
-from tests.integration.conftest import fail_unless_environmental
 from docker_mcp.tools.compose import (
-    compose_run,
     compose_config,
     compose_down,
     compose_images,
     compose_list,
     compose_pause,
     compose_ps,
+    compose_run,
     compose_top,
     compose_unpause,
     compose_up,
 )
 from docker_mcp.tools.containers import container_logs, container_remove
 from docker_mcp.tools.system import system_wait
+from tests.integration.conftest import fail_unless_environmental
 
 # A tiny compose project: one alpine container that sleeps. Avoids pulling a large image
 # while still exercising the up/ps/down cycle.  `init: true` because `sleep` as PID 1 ignores SIGTERM,
