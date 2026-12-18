@@ -101,9 +101,8 @@ another host's output is stored for that host too, so its marker can be swapped 
 A marker the current key issued is never replaced, so redacting already-redacted text changes nothing.
 Output should never hold one, since a write swaps markers back before anything reaches the daemon, but
 replacing one would leave a marker that can never swap back.  A candidate overlapping one is cut to the
-parts outside it,
-and a part with no letter or digit is dropped.  A marker-shaped string that does not read back under the
-current key is ordinary text.
+parts outside it, and a part with no letter or digit is dropped.  A marker-shaped string that does not
+read back under the current key is ordinary text.
 
 Every rule pattern that opens with a repeated class starts only where a run of that class starts and
 repeats possessively, so a long run of base64 or hex is scanned once rather than from every position.

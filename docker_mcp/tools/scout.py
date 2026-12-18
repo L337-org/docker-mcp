@@ -640,8 +640,7 @@ def scout_compare(  # noqa: DOC101,DOC103,DOC501,DOC503
     and config (config only when `to` and `image` are both images on the host), unless `verbose=True`,
     which lists each package change with its vulnerabilities, scored by a second scan of `image`.
     Large results come in pages, kept 15 minutes after their last read, as `scout_sbom` describes.
-    When the call runs on a remote `ssh://`
-    host, a local directory or archive in `to` is refused.
+    When the call runs on a remote `ssh://` host, a local directory or archive in `to` is refused.
     Raises RemoteFailureError if the CLI call fails.
 
     Args:
