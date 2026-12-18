@@ -1,0 +1,467 @@
+"""Large results: capturing a CLI command's output through a file, then filtering, redacting and paging it.
+
+Some `docker` subcommands produce output far larger than an MCP client will accept in one result: Docker
+Scout's SBOM for node:22 is 38.5 MB of JSON, its SARIF 2.5 MB.  Captured stdout is capped at
+`MAX_CLI_OUTPUT_BYTES`, so such output arrives cut off and fails to parse.  This module holds the pieces a
+tool needs to return a result like that anyway, none of them specific to Scout:
+
+- `run_docker_to_file` runs a command that writes its output to a file, locally or over the remote-exec
+  fallback, and returns the file's bytes.  The file lives in a private temporary directory that is removed
+  before the call returns, so nothing persists on disk.
+- `redact_for_host` redacts a copy of a value the way the redaction wire will, so a tool can filter and
+  page by what the client will actually see.  Only the copy is redacted: the tool returns the original and
+  the wire redacts it on the way out, as it does every result.  Redacting the same value twice is not
+  safe, because the redactor treats a marker in its input as text to redact.
+- `matches` and `keep_matching` are the search filters: case-insensitive substring matches against one or
+  more fields of each item, judged on its redacted copy.
+- `first_page` and `next_page` page a list of items to `PAGE_BUDGET_CHARS` of serialised result.  When the
+  items do not fit one page they are kept in `RESULTS`, an in-memory store with a total size cap,
+  least-recently-used eviction and an idle expiry, and the page carries a cursor for the next one.  Every
+  page of a result therefore comes from one run of the command.
+
+Filtering and paging by the redacted copy matters: a filter then matches only the text the client could see
+anyway, so it cannot be used to probe a redacted value, and a page's size is that of what the client receives.
+"""
+
+import contextlib
+import secrets
+import tempfile
+import threading
+import time
+from collections.abc import Callable, Iterable, Sequence
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+from docker_mcp import _hosts
+from docker_mcp._json_text import compact_json
+from docker_mcp.exceptions import ToolInputError, ToolRefusalError
+from docker_mcp.tools._cli import (
+    CliResult,
+    remote_cli_session,
+    require_plugin,
+    run_docker,
+    run_in_session,
+    should_remote_exec,
+)
+
+# The largest result Claude Code shows inline is 50,000 characters: a longer text result is saved to a file
+# in place of being shown, whatever MAX_MCP_OUTPUT_TOKENS is set to.  Measured through this server on
+# 2026-12-18 (49,650 characters arrived inline, 52,200 were saved to a file).  30,000 leaves room for the
+# redaction markers the wire may still add, and stays near the 10,000-token level at which Claude Code's
+# transcript viewer warns.  Measured as compact JSON, which is how a tool result reaches the client.
+PAGE_BUDGET_CHARS = 30_000
+
+# The stored results' total size, measured as their serialised JSON.  node:22's whole SBOM, the largest
+# result measured, is about 100 KB serialised, so this holds hundreds of results that size.  Python's own
+# objects take about twice the serialised size (0.21 MB for those items, measured with tracemalloc).
+STORE_CAP_CHARS = 64 * 1024 * 1024
+
+# How long a stored result outlives its last read.  Paging normally happens within minutes; an expired
+# cursor costs one run of the command again.
+IDLE_EXPIRY_SECONDS = 15 * 60
+
+# The largest output file `run_docker_to_file` reads.  Parsing JSON takes several times the file's size
+# in memory, and the largest file measured (Scout's SBOM JSON for node:22) is 38.5 MB.
+MAX_OUTPUT_FILE_BYTES = 128 * 1024 * 1024
+
+# Stands in for the output file's path in the argv given to `run_docker_to_file`, which replaces it with
+# a real path on whichever host runs the command.  A NUL cannot occur in a real argument.
+OUTPUT_PATH = "\0output-path\0"
+
+
+# --- capturing output through a file ----------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class FileCapture:
+    """The outcome of a command that wrote its output to a file.
+
+    Attributes:
+        result: the command's exit status and its captured stdout and stderr
+        content: the output file's bytes, or None when the command failed or wrote no file
+    """
+
+    result: CliResult
+    content: bytes | None
+
+
+def _with_output_path(args: Sequence[str], path: str) -> list[str]:
+    if args.count(OUTPUT_PATH) != 1:
+        raise ValueError("run_docker_to_file needs OUTPUT_PATH exactly once in its argv")
+    return [path if arg == OUTPUT_PATH else arg for arg in args]
+
+
+def _read_output(path: Path, args: Sequence[str]) -> bytes | None:
+    """Read the output file a command wrote, refusing one too large to parse safely.
+
+    Args:
+        path: the local file
+        args: the command's argv, for the error message
+
+    Returns:
+        bytes | None: the file's bytes, or None when the command wrote no file
+
+    Raises:
+        ToolRefusalError: the file is larger than `MAX_OUTPUT_FILE_BYTES`
+    """
+    try:
+        size = path.stat().st_size
+    except FileNotFoundError:
+        return None
+    if size > MAX_OUTPUT_FILE_BYTES:
+        raise ToolRefusalError(
+            f"`docker {' '.join(a for a in args if a != OUTPUT_PATH)}` wrote {size // (1024 * 1024)} MiB of output, "
+            f"past this server's limit of {MAX_OUTPUT_FILE_BYTES // (1024 * 1024)} MiB for parsing it; narrow "
+            "the request (a platform, for example) or run the command with the docker CLI directly."
+        )
+    return path.read_bytes()
+
+
+def run_docker_to_file(  # noqa: DOC502
+    args: Sequence[str],
+    *,
+    timeout: float,
+    host: str | None = None,
+    plugin: str | None = None,
+) -> FileCapture:
+    """Run `docker <args...>` with its output written to a temporary file, and return the file's bytes.
+
+    For a subcommand whose output is too large for captured stdout (`MAX_CLI_OUTPUT_BYTES`) but which can
+    write it to a file, such as `docker scout sbom -o FILE`.  `OUTPUT_PATH` marks where the file's path
+    goes in `args`.  The file is written to a private temporary directory, read, and removed before this
+    returns, whether or not the command succeeded.  Like `run_docker`, this does not raise on a non-zero
+    exit: check `result.returncode`.
+
+    The command runs where `run_docker` would run it, or with no usable local CLI (or `plugin`) on the
+    `ssh://` host itself, as `should_remote_exec` decides; the file is then written there and copied
+    back, subject to the staging limit.
+
+    Args:
+        args: the docker argv without the binary, holding `OUTPUT_PATH` exactly once
+        timeout: seconds allowed for the command (also bounds the SSH handshake on the remote path)
+        host: configured host label, or None for the default host
+        plugin: the CLI plugin the command needs, such as "scout", or None
+
+    Returns:
+        FileCapture: the command's result and the file's bytes, which are None when it wrote no file
+
+    Raises:
+        ToolRefusalError: the file is larger than `MAX_OUTPUT_FILE_BYTES`
+        CapabilityError: the CLI or plugin is missing and there is no remote host to run it on
+    """
+    with tempfile.TemporaryDirectory(prefix="docker-mcp-server-") as scratch:
+        local_file = Path(scratch) / "output"
+        if should_remote_exec(host, plugin=plugin):
+            with remote_cli_session(host, timeout=timeout) as session:
+                remote_file = session.reserve_path()
+                result = run_in_session(session, _with_output_path(args, remote_file), timeout=timeout)
+                if result.returncode == 0:
+                    # The remote file is removed with the session's private directory.
+                    with contextlib.suppress(FileNotFoundError):
+                        session.fetch_path(remote_file, local_file)
+        else:
+            if plugin is not None:
+                require_plugin(plugin)
+            result = run_docker(_with_output_path(args, str(local_file)), timeout=timeout, host=host)
+        content = _read_output(local_file, args) if result.returncode == 0 else None
+    return FileCapture(result=result, content=content)
+
+
+# --- redaction --------------------------------------------------------------------------------------
+
+
+def redact_for_host(value: Any, host: str | None) -> Any:
+    """A redacted copy of a value, as the redaction wire will redact it for a result from this host.
+
+    For a tool that filters or pages its output: doing either by the unredacted value would let a filter
+    match text the client never sees, and size pages by text the wire then changes.  The wire has already
+    refreshed the host's harvest before the tool runs, so this uses the same values it will.  Return the
+    original, not this copy: the wire redacts the result again on its way out, and a marker passed through
+    the redactor a second time is itself replaced.
+
+    Args:
+        value: the data to redact: a string, dict or list, nested to any depth
+        host: the host label the call targets, or None for the default host
+
+    Returns:
+        Any: a copy with credentials replaced by markers on a redacted host, else the value itself
+    """
+    # Imported here: docker_mcp.redaction.wire imports the tools package through the server.
+    from docker_mcp.redaction import settings
+    from docker_mcp.redaction.wire import REDACTOR
+
+    label = _hosts.resolve(host).label
+    if not settings.host_redacted(label):
+        return value
+    return REDACTOR.redact(value, label)
+
+
+# --- search filters ---------------------------------------------------------------------------------
+
+
+def matches(needle: str | None, values: Iterable[str | None]) -> bool:
+    """Whether a filter matches: `needle` occurs in any of `values`, ignoring case.
+
+    Args:
+        needle: the filter's text, or None for no filter, which matches everything
+        values: the item's values the filter searches; a None among them is skipped
+
+    Returns:
+        bool: True when there is no filter or any value contains it
+    """
+    if needle is None:
+        return True
+    folded = needle.casefold()
+    return any(value is not None and folded in value.casefold() for value in values)
+
+
+type Filter[T] = tuple[str | None, Callable[[T], Iterable[str | None]]]
+
+
+def keep_matching[T](items: Sequence[T], filters: Sequence[Filter[T]], *, host: str | None) -> list[T]:
+    """The items every filter matches, judged on their redacted copies, in their original order.
+
+    Args:
+        items: the items to search
+        filters: (needle, values) pairs, where `values` returns the values of an item's redacted copy that the
+            filter searches, and a None needle is no filter
+        host: the host label the call targets, or None for the default host
+
+    Returns:
+        list: the matching items themselves, not their redacted copies
+    """
+    active = [(needle, values) for needle, values in filters if needle is not None]
+    if not active:
+        return list(items)
+    seen = redact_for_host(list(items), host)
+    return [
+        item for item, copy in zip(items, seen, strict=True) if all(matches(n, values(copy)) for n, values in active)
+    ]
+
+
+# --- stored results and paging -----------------------------------------------------------------------
+
+
+@dataclass
+class _Stored:
+    call: str
+    header: dict[str, Any]
+    reserve: int
+    items: list[Any]
+    lengths: list[int]
+    size: int
+    last_read: float = field(default=0.0)
+
+
+class ResultStore:
+    """Results kept in memory so later pages come from the same run.  Thread-safe.
+
+    Bounded by the total serialised size of what it holds: storing past the cap evicts the least
+    recently read results first, and a result idle for longer than the expiry is dropped.
+    """
+
+    def __init__(
+        self,
+        *,
+        cap_chars: int = STORE_CAP_CHARS,
+        idle_seconds: float = IDLE_EXPIRY_SECONDS,
+        clock: Callable[[], float] = time.monotonic,
+    ) -> None:
+        """Start empty.
+
+        Args:
+            cap_chars: the most serialised characters held across every result
+            idle_seconds: how long a result outlives its last read
+            clock: the time source, in seconds
+        """
+        self._lock = threading.Lock()
+        self._results: dict[str, _Stored] = {}
+        self._cap = cap_chars
+        self._idle = idle_seconds
+        self._clock = clock
+
+    def _expire(self, now: float) -> None:
+        for key in [key for key, stored in self._results.items() if now - stored.last_read > self._idle]:
+            del self._results[key]
+
+    def put(self, stored: _Stored) -> str:
+        """Keep a result, evicting the least recently read ones if the cap needs the room.
+
+        Args:
+            stored: the result
+
+        Returns:
+            str: the result's identifier, for a cursor
+
+        Raises:
+            ToolRefusalError: the result alone is larger than the cap
+        """
+        if stored.size > self._cap:
+            raise ToolRefusalError(
+                f"This result is too large to page: {stored.size} characters, past the limit of {self._cap} for "
+                "results held between calls. Narrow it with the tool's filters."
+            )
+        with self._lock:
+            now = self._clock()
+            self._expire(now)
+            held = sum(result.size for result in self._results.values())
+            for key in sorted(self._results, key=lambda key: self._results[key].last_read):
+                if held + stored.size <= self._cap:
+                    break
+                held -= self._results.pop(key).size
+            stored.last_read = now
+            key = secrets.token_urlsafe(9)
+            self._results[key] = stored
+            return key
+
+    def get(self, key: str, call: str) -> _Stored:
+        """The stored result a cursor names, marked as read now.
+
+        Args:
+            key: the result's identifier, from the cursor
+            call: the identity of the call asking for it, which must be the one that stored it
+
+        Returns:
+            _Stored: the result
+
+        Raises:
+            ToolInputError: no result is stored under the key (it expired, was evicted or never existed), or
+                it was stored for a call with different arguments
+        """
+        with self._lock:
+            now = self._clock()
+            self._expire(now)
+            stored = self._results.get(key)
+            if stored is None:
+                raise ToolInputError(
+                    f"The cursor {key!r} has expired or is unknown: results are kept for "
+                    f"{self._idle // 60:.0f} minutes after their last page was read, and less when many are "
+                    "held. Repeat the call without `cursor` to start again."
+                )
+            if stored.call != call:
+                raise ToolInputError(
+                    "This cursor was issued for a call with different arguments. Repeat the call that returned "
+                    "it, changing only `cursor`, or omit `cursor` to start a new result."
+                )
+            stored.last_read = now
+            return stored
+
+    def clear(self) -> None:
+        """Drop every stored result."""
+        with self._lock:
+            self._results.clear()
+
+
+RESULTS = ResultStore()
+
+
+def call_identity(tool: str, arguments: dict[str, Any]) -> str:
+    """The identity of a call, which a cursor is bound to: the tool and every argument but `cursor`.
+
+    Args:
+        tool: the tool's name
+        arguments: the call's arguments, by name
+
+    Returns:
+        str: a string equal for two calls exactly when they would produce the same result
+    """
+    return compact_json([tool, sorted((name, value) for name, value in arguments.items() if name != "cursor")])
+
+
+# A cursor is the stored result's key and the offset of the page's first item.  The longest a key can
+# be, for reserving room in the page budget before the key exists.
+_KEY_CHARS = 12
+_CURSOR_SEPARATOR = "."
+
+
+def _reserve(header: dict[str, Any], total: int) -> int:
+    # The page with no items and the longest cursor it could carry: every number at its widest, and a key
+    # of full length.  `header` is the redacted copy, the form the client receives.
+    cursor = "x" * (_KEY_CHARS + len(_CURSOR_SEPARATOR) + len(str(total)))
+    return len(compact_json({**header, "items": [], "total": total, "offset": total, "next_cursor": cursor}))
+
+
+def _page(stored: _Stored, offset: int, key: str | None) -> dict:
+    total = len(stored.items)
+    used = stored.reserve
+    end = offset
+    while end < total:
+        cost = stored.lengths[end] + (1 if end > offset else 0)
+        # A single item larger than the budget is still returned alone on its page, so paging always ends.
+        if end > offset and used + cost > PAGE_BUDGET_CHARS:
+            break
+        used += cost
+        end += 1
+    next_cursor = f"{key}{_CURSOR_SEPARATOR}{end}" if key is not None and end < total else None
+    return {
+        **stored.header,
+        "items": stored.items[offset:end],
+        "total": total,
+        "offset": offset,
+        "next_cursor": next_cursor,
+    }
+
+
+def first_page(  # noqa: DOC502 - the refusal is raised by ResultStore.put
+    call: str, header: dict[str, Any], items: list[Any], *, host: str | None, store: ResultStore | None = None
+) -> dict:
+    """The first page of a result, keeping the result for later pages when it does not fit in one.
+
+    A page is `header` with `items` (this page's), `total` (across every page), `offset` (of this page's
+    first item) and `next_cursor` (pass it back for the next page, or None on the last) added.  It is at
+    most `PAGE_BUDGET_CHARS` of compact JSON as the client receives it, redacted, unless a single item is
+    larger alone.  Pass items already filtered, with `keep_matching`, and unredacted: see the module's
+    docstring.
+
+    Args:
+        call: the call's identity, from `call_identity`
+        header: the fields repeated on every page, such as what the result describes
+        items: every item of the result, in order
+        host: the host label the call targets, or None for the default host, for sizing pages as redacted
+        store: where to keep the result; `RESULTS` when None
+
+    Returns:
+        dict: the first page
+
+    Raises:
+        ToolRefusalError: the result does not fit one page and is too large to keep
+    """
+    shown_header, shown_items = redact_for_host([header, items], host)
+    lengths = [len(compact_json(item)) for item in shown_items]
+    stored = _Stored(
+        call=call,
+        header=header,
+        reserve=_reserve(shown_header, len(items)),
+        items=items,
+        lengths=lengths,
+        size=sum(lengths),
+    )
+    page = _page(stored, 0, None)
+    if page["next_cursor"] is None and len(page["items"]) == len(items):
+        return page
+    key = (store or RESULTS).put(stored)
+    return _page(stored, 0, key)
+
+
+def next_page(call: str, cursor: str, *, store: ResultStore | None = None) -> dict:
+    """The page a cursor from `first_page` or an earlier `next_page` names.
+
+    Args:
+        call: the call's identity, from `call_identity`; it must match the call that started the result
+        cursor: the `next_cursor` of the previous page
+        store: where the result is kept; `RESULTS` when None
+
+    Returns:
+        dict: the page, shaped as `first_page`'s
+
+    Raises:
+        ToolInputError: the cursor is malformed, expired or unknown, or was issued for different arguments
+    """
+    key, separator, offset_text = cursor.rpartition(_CURSOR_SEPARATOR)
+    valid = bool(separator and key and offset_text.isdigit())
+    stored = (store or RESULTS).get(key, call) if valid else None
+    if stored is None or int(offset_text) >= len(stored.items):
+        raise ToolInputError(f"{cursor!r} is not a cursor this server issued: pass a `next_cursor` value unchanged.")
+    offset = int(offset_text)
+    return _page(stored, offset, key)

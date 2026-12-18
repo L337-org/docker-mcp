@@ -1882,6 +1882,8 @@ DELIBERATE_CRASHES = {
     ("tools/_ssh_proxy.py", "parse_ssh_url"): 2,
     # Negative max_bytes: internal misuse.
     ("tools/_utils.py", "join_bounded"): 1,
+    # An argv without exactly one output-path placeholder: internal misuse of `run_docker_to_file`.
+    ("tools/_results.py", "_with_output_path"): 1,
     # `SystemExit` on a malformed DOCKER_MCP_SERVER_HOSTS, raised at import before any tool is
     # registered. It ends the process rather than answering a caller; there is no client to tell.
     ("_hosts.py", "load"): 1,
