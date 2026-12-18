@@ -2,12 +2,12 @@
 
 # library of mcp resources for viewing docker SDK and CLI-feature documentation
 
-import json
 from typing import Literal
 
 import httpx
 
 import docker_mcp._hosts as _hosts
+from docker_mcp._json_text import compact_json
 from docker_mcp.exceptions import CapabilityError, ToolInputError, ToolRefusalError
 from docker_mcp.redaction.wire import Scope
 from docker_mcp.server import is_domain_disabled, query_catalog, register_resource_domains, resource, tool, tool_catalog
@@ -178,7 +178,7 @@ def list_docs_sections() -> str:
         section: f"{DOCKER_DOCS_BASE_URL}/{section}.html" for section in SDK_SECTIONS if _section_enabled(section)
     }
     section_urls.update({s: url for s, url in EXTERNAL_SECTIONS.items() if _section_enabled(s)})
-    return json.dumps(
+    return compact_json(
         {
             "base_url": DOCKER_DOCS_BASE_URL,
             "sdk_base_url": DOCKER_DOCS_BASE_URL,
@@ -194,7 +194,6 @@ def list_docs_sections() -> str:
                 "because their domain is dropped via DOCKER_MCP_SERVER_DISABLE."
             ),
         },
-        indent=2,
     )
 
 
@@ -213,7 +212,7 @@ def get_tool_catalog() -> str:
     Returns:
         str: JSON with `switches`, per-domain counts, and a per-tool list
     """
-    return json.dumps(tool_catalog(), indent=2)
+    return compact_json(tool_catalog())
 
 
 @resource("docker-mcp://hosts", scope=Scope.NO_DAEMON, mime_type="application/json")
@@ -228,7 +227,7 @@ def get_hosts_resource() -> str:
     Returns:
         str: JSON list, one object per configured host
     """
-    return json.dumps(host_list(), indent=2)
+    return compact_json(host_list())
 
 
 # Container observability resources. These mirror the container_logs / container_stats tools but as
@@ -277,7 +276,7 @@ def get_container_stats_resource(id_or_name: str) -> str:
         str: JSON {container, cpu_percent, mem_used_mb, mem_limit_mb, mem_percent,
             net_rx_mb, net_tx_mb, blk_read_mb, blk_write_mb}
     """
-    return json.dumps(_read_stats_summary(id_or_name), indent=2)
+    return compact_json(_read_stats_summary(id_or_name))
 
 
 def get_host_container_stats_resource(host: str, id_or_name: str) -> str:
@@ -290,7 +289,7 @@ def get_host_container_stats_resource(host: str, id_or_name: str) -> str:
     Returns:
         str: JSON usage summary (same shape as docker-stats://{id_or_name})
     """
-    return json.dumps(_read_stats_summary(id_or_name, host=host), indent=2)
+    return compact_json(_read_stats_summary(id_or_name, host=host))
 
 
 # Single-host keeps today's bare URIs (back-compat); multi-host uses empty-authority
@@ -377,7 +376,7 @@ def get_service_tasks_resource(id_or_name: str) -> str:
         str: JSON {service, mode, running_tasks, current_tasks, desired_tasks, failed_tasks, update_state}
     """
     _require_services_domain()
-    return json.dumps(_read_service_task_summary(id_or_name), indent=2)
+    return compact_json(_read_service_task_summary(id_or_name))
 
 
 def get_host_service_tasks_resource(host: str, id_or_name: str) -> str:
@@ -391,7 +390,7 @@ def get_host_service_tasks_resource(host: str, id_or_name: str) -> str:
         str: JSON summary (same shape as service-tasks://{id_or_name})
     """
     _require_services_domain()
-    return json.dumps(_read_service_task_summary(id_or_name, host=host), indent=2)
+    return compact_json(_read_service_task_summary(id_or_name, host=host))
 
 
 if _hosts.is_multi():

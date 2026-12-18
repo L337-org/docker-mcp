@@ -2370,4 +2370,5 @@ def test_a_connection_control_tool_still_works_on_a_redacted_host_whose_harvest_
         harvest_if_unseen = ensure_fresh
 
     monkeypatch.setattr(wire, "_harvest_for", lambda label: _Wedged())
-    assert _registered_tools()["system_close"].fn(host="prod") is True
+    # The registered callable hands back the finished wire result, compact text and structured content.
+    assert _registered_tools()["system_close"].fn(host="prod").structured_content == {"result": True}

@@ -1,8 +1,9 @@
 """The wire: applying redaction to every tool result, resource body and error a redacted host produces.
 
-`server.tool()` and `server.resource()` wrap each registered callable with `wrap`, outermost, outside the
-failure translation, because that is where an error becomes the text a client sees.  The function the
-decorators return is the unwrapped one, so the server never acts on a redacted value itself.
+`server.tool()` and `server.resource()` wrap each registered callable with `wrap`, outside the failure
+translation, because that is where an error becomes the text a client sees.  For a tool the compact
+rendering of its result sits outside `wrap` in turn, so data becomes text only once it is redacted.  The
+function the decorators return is the unwrapped one, so the server never acts on a redacted value itself.
 
 Each call is judged by the host it reaches: a tool by its `host` argument, or the default host when it
 names none; a resource by the host in its URI, or the default host for the forms without one.  A call to
@@ -25,6 +26,7 @@ from pathlib import Path
 from typing import Any, cast
 
 from docker_mcp import _hosts
+from docker_mcp._json_text import compact_json
 from docker_mcp.exceptions import DockerMcpError
 from docker_mcp.redaction import disk, settings, swap
 from docker_mcp.redaction.harvest import HostHarvest, credential_values
@@ -215,7 +217,7 @@ def _redact_result(result: Any, label: str, json_text: bool) -> Any:
             parsed = json.loads(result)
         except ValueError:
             return REDACTOR.redact(result, label)
-        return json.dumps(REDACTOR.redact(parsed, label), indent=2)
+        return compact_json(REDACTOR.redact(parsed, label))
     return REDACTOR.redact(result, label)
 
 

@@ -40,12 +40,29 @@ logged at ERROR. So `@tool()` wraps each registration in `_translate_failures`, 
 crash it is. The pair is the whole contract: a refusal the model cannot read is one it will retry,
 and a bug dressed as a refusal loses its traceback while putting internals on the wire.
 
-Outside the translation sits one more wrapper, `redaction_wire.wrap` (`docker_mcp/redaction/wire.py`),
-registered outermost because a failure only becomes client-visible text at the translation: it redacts
+Outside the translation sits `redaction_wire.wrap` (`docker_mcp/redaction/wire.py`), registered
+outside it because a failure only becomes client-visible text at the translation: it redacts
 results and error text from a redacted host.  `@resource()` therefore takes a required `scope=`, saying
 which host a resource's output belongs to.  `architecture/redaction.md` covers the wire.  Redaction
 reduces accidental exposure only; it is not access control.  What it does for users is in
 [../REDACTION.md](../REDACTION.md).
+
+**Results are compact JSON.** Outermost of all, `_compact_results` turns a tool's returned data into
+the result a client receives. Left to itself the SDK renders data as JSON indented by two spaces, and a
+list as one text block per item, so an empty list arrives as no text at all. Indentation tells an agent
+nothing and costs it context on every call. So the wrapper calls the registered tool's own
+`fn_metadata.convert_result`, keeping the SDK's structured content and its output-schema check exactly
+as they were, and swaps the text for the whole value as one compact block (`docker_mcp/_json_text.py:compact_json`,
+the SDK's own encoder without the indentation). The SDK passes a returned `CallToolResult` through,
+checking it against the output schema again. A string, or any MCP content type, is left for the SDK to
+handle unchanged. The wrapper sits outside redaction because data becomes text only once redaction has
+finished with it. The conversion is looked up with the same guarded `_tool_manager` reach-in as the
+schema slimming, filled in after registration. If that lookup fails, results degrade to indented text
+rather than the server failing to start. `tests/test_json_text.py` walks the built server and fails if
+that has happened to any tool, or if a tool bypassed `@tool()`. JSON resource bodies are written with
+`compact_json` too, including a redacted body that the wire parses and writes back. The same test file
+fails on any `indent=` keyword argument anywhere in the package, and on any JSON resource it does not
+read and check itself.
 
 The wrapper is registered but **not** returned - `@tool()` hands the module back the untranslated
 callable, because translation is a wire concern. An internal caller wants the project type it can

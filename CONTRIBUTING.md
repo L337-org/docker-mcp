@@ -22,6 +22,7 @@ The practical mental model for finding your way around:
 │   ├── server.py          # the `MCPServer` singleton and the `@tool()`, `@resource()` and `@prompt()` registration decorators
 │   ├── _env.py            # environment-variable lookup with alias support (private)
 │   ├── _hosts.py          # DOCKER_MCP_SERVER_HOSTS registry: label -> pinned daemon URL (private)
+│   ├── _json_text.py      # compact JSON for tool results and resource bodies (private)
 │   ├── exceptions.py      # the project's exception types
 │   ├── redaction/         # opt-in credential redaction of what the server returns; not access control (see REDACTION.md)
 │   └── tools/             # one file per Docker SDK domain or CLI/registry feature
