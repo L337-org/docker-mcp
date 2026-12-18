@@ -1,6 +1,7 @@
 # The formula for docker-mcp-server, installing from the wheelhouses publish-homebrew.yaml attaches
-# to a release.  Nothing here renders it into L337-org/homebrew-tap; architecture/distribution.md
-# ("Homebrew tap") says why the channel is paused and what a return would take.
+# to a release.  It is a template, not a working formula: nothing here fills its ${...}
+# placeholders or renders it into L337-org/homebrew-tap.  architecture/distribution.md ("Homebrew
+# tap") says why the channel is paused and what a return would take.
 class DockerMcpServer < Formula
   desc "MCP server for managing Docker via the Docker SDK for Python"
   homepage "https://github.com/L337-org/docker-mcp"
