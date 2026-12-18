@@ -1351,15 +1351,8 @@ _EXPECTED_ENUMS = {
     "network_create": {"scope": ["local", "global", "swarm"]},
     "network_inspect": {"scope": ["local", "global", "swarm"]},
     "stack_deploy": {"resolve_image": ["always", "changed", "never"]},
-    "scout_cves": {
-        "format": ["packages", "sarif", "spdx", "gitlab", "markdown", "sbom"],
-        "only_severity": ["critical", "high", "medium", "low", "unspecified"],
-    },
-    "scout_compare": {
-        "format": ["json", "markdown", "text"],
-        "only_severity": ["critical", "high", "medium", "low", "unspecified"],
-    },
-    "scout_sbom": {"format": ["list", "json", "spdx", "cyclonedx"]},
+    "scout_cves": {"only_severity": ["critical", "high", "medium", "low", "unspecified"]},
+    "scout_compare": {"only_severity": ["critical", "high", "medium", "low", "unspecified"]},
 }
 
 

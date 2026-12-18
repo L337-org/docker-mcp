@@ -564,18 +564,19 @@ def audit_image_cves(image: str) -> str:
         f"Audit `{image}` for known vulnerabilities using Docker Scout:\n"
         f'1. Call `scout_quickview(image="{image}")` first to get a one-screen summary of total CVE counts '
         f"by severity. Stop here if everything is `0` and the user just needs reassurance.\n"
-        f'2. Call `scout_cves(image="{image}", only_severity=["critical", "high"], only_fixed=True)` to '
-        f"list actionable CVEs (high+critical with a fix available). Ignore lower-severity findings unless "
-        f"the user asks for them.\n"
+        f'2. Call `scout_cves(image="{image}", only_severity=["critical", "high"], only_fixed=True, '
+        f"verbose=True)` to list actionable CVEs (high+critical with a fix available), most severe first. "
+        f"Ignore lower-severity findings unless the user asks for them. If the reply has a `next_cursor`, "
+        f"pass it back as `cursor` with the same arguments for the rest.\n"
         f'3. Call `scout_cves(image="{image}", only_severity=["critical", "high"], ignore_base=True)` to '
-        f"separate CVEs introduced by the application image from those inherited from the base. CVEs that "
-        f"only appear in the unfiltered call are base-image issues - the right fix is a base bump, not a "
-        f"package patch.\n"
+        f"separate CVEs introduced by the application image from those inherited from the base: the counts "
+        f"it drops are base-image issues, for which the right fix is a base bump, not a package patch.\n"
         f"4. For each remaining CVE, report the package, installed version, fixed version, and CVE ID. "
         f"Recommend the smallest patch that addresses the high-priority findings.\n"
         f"Note: `scout_quickview` and `scout_cves` need `docker login` on the host that runs the CLI, even "
-        f'for a public image. Without it the call returns a non-zero exit with "Log in with your Docker ID" '
-        f"in `raw`: report that the host is not logged in, not a result for the image."
+        f'for a public image. Without it `scout_cves` fails with "Log in with your Docker ID" in its error and '
+        f"`scout_quickview` returns it in `raw`: report that the host is not logged in, not a result for the "
+        f"image."
     )
 
 
