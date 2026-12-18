@@ -1,5 +1,7 @@
-# This file is maintained automatically by publish-homebrew.yaml in L337-org/docker-mcp.
-# Do not edit by hand: changes will be overwritten on the next release.
+# Not rendered anywhere now.  L337-org/homebrew-tap writes its formulae itself, from one template
+# for a ready-built archive, and this formula needs two archives and a Python environment.  It is
+# kept as what a tap template for docker-mcp-server would start from; architecture/distribution.md
+# ("Homebrew tap") says what a return would take.  The ${...} placeholders were filled by sed.
 class DockerMcpServer < Formula
   desc "MCP server for managing Docker via the Docker SDK for Python"
   homepage "https://github.com/L337-org/docker-mcp"
@@ -28,8 +30,7 @@ class DockerMcpServer < Formula
   # keg-relocation step that rewrites dylib IDs via install_name_tool, which is where that failure
   # actually occurs.
   #
-  # This file is rendered into L337-org/homebrew-tap, so read it from there: this tap's own README
-  # covers the pause, and the full record is in architecture/distribution.md in
+  # The full record of the pause is in architecture/distribution.md in
   # https://github.com/L337-org/docker-mcp.
   skip_clean "libexec"
 

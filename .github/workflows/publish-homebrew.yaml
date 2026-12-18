@@ -1,8 +1,11 @@
-name: 'Publish Homebrew formula'
+name: 'Build Homebrew wheelhouses'
 
-# On each GitHub Release: downloads pre-built macOS wheels for arm64 and x86_64 from PyPI (using
-# the frozen lockfile so versions are pinned), packages each set into a wheelhouse tarball, attaches
-# both to the release, then pushes an updated Formula/docker-mcp-server.rb to L337-org/homebrew-tap.
+# Downloads pre-built macOS wheels for arm64 and x86_64 from PyPI (using the frozen lockfile so
+# versions are pinned), packages each set into a wheelhouse tarball, and attaches both to the
+# release.  Nothing here writes to L337-org/homebrew-tap: the tap now writes its formulae itself
+# from each project's releases, and docker-mcp is not one of its projects.  These wheelhouses are
+# what a formula would install from if it returns; architecture/distribution.md ("Homebrew tap")
+# says what that would take.
 #
 # Runs on ubuntu-latest. Both wheelhouses are built via cross-platform pip downloads:
 #   arm64:   --platform macosx_<floor>_arm64  +  --platform macosx_<floor>_universal2
@@ -22,13 +25,6 @@ name: 'Publish Homebrew formula'
 # `--only-binary :all:` fails loudly if any locked dep lacks a macOS binary wheel — that is the
 # guardrail; do not remove it.
 #
-# Requires the repository secret TAP_GITHUB_TOKEN: a fine-grained PAT with Contents read+write on
-# L337-org/homebrew-tap, issued with **L337-org as the resource owner** (a fine-grained PAT scoped
-# to a personal account cannot access org repos, and org settings must allow fine-grained PAT
-# access). Create it at github.com/settings/tokens and add it as a secret on this repo under
-# Settings → Secrets → Actions. The pre-transfer token (resource owner GavinLucas) is invalid for
-# the moved tap — re-issue before re-enabling this channel.
-#
 # workflow_dispatch lets you backfill a release that predates this workflow (supply the tag, e.g.
 # v1.9.2). The release must already exist and docker-mcp-server must be live on PyPI for that version.
 
@@ -37,10 +33,7 @@ permissions:
 
 # DISABLED by decision: the other channels cover distribution. The dylib linkage failure that
 # first disabled it still applies to the pydantic_core version uv.lock pins; see
-# architecture/distribution.md ("Homebrew tap") for when it lifts and the re-enable steps.
-# Re-enable by adding:
-#   release:
-#     types: [published]
+# architecture/distribution.md ("Homebrew tap") for when it lifts and what a return takes.
 on:
   workflow_dispatch:
     inputs:
@@ -51,9 +44,9 @@ on:
 jobs:
 
   publish:
-    name: Build wheelhouses and push formula
+    name: Build wheelhouses
     runs-on: ubuntu-latest
-    # A checkout, a template render and a push to the tap.
+    # A checkout, two wheel downloads and an upload to the release.
     timeout-minutes: 10
     if: github.event_name == 'release' || github.event_name == 'workflow_dispatch'
     permissions:
@@ -63,12 +56,6 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.event.release.tag_name || github.event.inputs.tag }}
-
-      - name: Restore formula template from main
-        # The formula template was added after some release tags; always pull the current version
-        # from main so backfill workflow_dispatches work. --depth=1 avoids fetching full history.
-        # pyproject.toml and uv.lock stay at the release tag so deps match what was shipped.
-        run: git fetch --depth=1 origin main && git checkout origin/main -- scripts/docker-mcp-server.rb.tpl
 
       - name: Install uv
         uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
@@ -193,8 +180,6 @@ jobs:
           (cd wheelhouse-x86_64 && tar czf "../$X86_64" .)
           SHA_ARM64=$(sha256sum "$ARM64"  | awk '{print $1}')
           SHA_X86_64=$(sha256sum "$X86_64" | awk '{print $1}')
-          echo "SHA_ARM64=$SHA_ARM64"   >> "$GITHUB_ENV"
-          echo "SHA_X86_64=$SHA_X86_64" >> "$GITHUB_ENV"
           echo "arm64  sha256: \`$SHA_ARM64\`"  >> "$GITHUB_STEP_SUMMARY"
           echo "x86_64 sha256: \`$SHA_X86_64\`" >> "$GITHUB_STEP_SUMMARY"
 
@@ -207,28 +192,3 @@ jobs:
             "docker-mcp-server-${{ env.VERSION }}-wheelhouse-macos-arm64.tar.gz" \
             "docker-mcp-server-${{ env.VERSION }}-wheelhouse-macos-x86_64.tar.gz" \
             --clobber
-
-      - name: Push updated formula to homebrew-tap
-        env:
-          GH_TOKEN: ${{ secrets.TAP_GITHUB_TOKEN }}
-        run: |
-          set -euo pipefail
-          git clone "https://x-access-token:${GH_TOKEN}@github.com/L337-org/homebrew-tap.git" tap
-          cd tap
-          git config user.name "github-actions[bot]"
-          git config user.email "github-actions[bot]@users.noreply.github.com"
-          mkdir -p Formula
-          sed \
-            -e "s|\${VERSION}|${VERSION}|g" \
-            -e "s|\${TAG}|${TAG}|g" \
-            -e "s|\${SHA_ARM64}|${SHA_ARM64}|g" \
-            -e "s|\${SHA_X86_64}|${SHA_X86_64}|g" \
-            "$GITHUB_WORKSPACE/scripts/docker-mcp-server.rb.tpl" \
-            > Formula/docker-mcp-server.rb
-          git add Formula/docker-mcp-server.rb
-          if git diff --cached --quiet; then
-            echo "Formula unchanged for $VERSION; nothing to push." >> "$GITHUB_STEP_SUMMARY"
-          else
-            git commit -m "docker-mcp-server $VERSION"
-            git push
-          fi
