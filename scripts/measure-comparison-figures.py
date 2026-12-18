@@ -78,22 +78,30 @@ builds the fixture `_fixture` describes, runs each task's `server_calls` through
 `skill_commands` through a shell against that daemon, and counts every call and every result the
 same way as everything else here.  The daemon is removed afterwards, whatever happens.
 
-The fixture is CHOSEN, like the compositions: nine containers (six running, two that exited
-cleanly, one crashed app with 240 lines of log) and a two-service Compose project.  The work
-figures scale with it - more containers make every list longer on both sides, longer logs make every
-log read longer - so they describe that host and not every host.  Skill commands are the skill's own
-recipes, word for word apart from the container or project name.
+The fixture is CHOSEN, like the compositions, and the work figures scale with it - more containers
+make every list longer on both sides, longer logs make every log read longer - so they describe that
+host and not every host.  `_fixture` and `_reset` are its definition; the report states what they
+built (containers by state, the crashed app's log length) as counted on the daemon, so a description
+of the fixture is always copied from the output rather than from this docstring.  Skill commands are
+the skill's own recipes, word for word apart from the container name, each naming the file it comes
+from; one that no loaded file gives names none, and the report says so.
+
+The local `docker` CLI, its Compose plugin and `jq` shape the skill side's output and the Compose
+tools' output, so the report records their versions beside the Engine's: a figure that differs on
+another machine can then be traced to a version rather than guessed at.
 
 Without `--work` the work figures are reported as not measured, never as zero, and the per-task
 totals quoted in the document cannot be regenerated: it needs a machine with Docker that can run a
-privileged container and pull `alpine` and the dind image.
+privileged container and pull the fixture and dind images.  The weekly drift routine has no Docker,
+so it cannot re-measure them; they are re-measured by hand when a tool's output changes.
 
 MEASURED VERSUS CHOSEN
 ======================
-Everything above is measured.  The per-task figures are measured arithmetic over a *chosen* input:
-which tools an agent fetches for a task, and which skill files it loads, are judgement calls, not
-properties of the code.  They are named explicitly in `_TASKS` below so a reader can disagree with
-the composition rather than reverse-engineer it from a total.  Two prose counts over the skill
+The token counts above are measured.  The per-task figures are measured over *chosen* inputs: which
+tools an agent fetches for a task, which skill files it loads, which calls and commands do the work,
+and the `--work` fixture are judgement calls, not properties of the code.  They are named explicitly
+in `_TASKS` and `_fixture` below so a reader can disagree with them rather than reverse-engineer them
+from a total.  Two prose counts over the skill
 (`prefer_passages`, `command_lines`) are heuristics, flagged as such in the output: treat a movement
 in them as a prompt to look, never as a fact.
 """
@@ -149,19 +157,28 @@ _CONFIGS: dict[str, dict[str, Any]] = {
 # files the task needs.
 #
 # `server_calls` and `skill_commands` are what `--work` runs: the calls an agent makes with those
-# tools, and the commands the skill's recipes give for the same steps (reference/observability.md,
-# workflows/troubleshoot.md, reference/compose.md), word for word apart from the name.  Both list
-# every container, stopped ones included, since a crashed container is what the triage is looking
-# for.  `{project}` is the fixture's Compose project directory.  The two sides differ where their
-# defaults differ, and that is measured rather than evened out: the server's `container_logs` adds no
-# timestamps by default and the skill's recipe asks for them, and the skill brings a project up with
-# `--wait` where `compose_up` returns once its containers have started.
+# tools, and the commands the skill gives for the same steps.  Each skill command is `(command,
+# source)`: `source` is the loaded skill file the command appears in word for word, with `{c}` standing
+# for the skill's `<c>` container placeholder, or None for a plain command no loaded file gives (the
+# skill's restart recipe is in reference/containers.md, which the triage does not load, and an agent
+# needs none for `docker restart`).  `tests/test_skill.py` checks each source.  `workdir` is where the
+# skill's commands run: Compose commands run in the project directory, as an agent would run them.
+# Both sides list every container, stopped ones included, since a crashed container is what the
+# triage is looking for.  The two sides differ where their defaults differ, and that is measured
+# rather than evened out: `container_logs` adds no timestamps by default and the skill's recipe asks
+# for them, `compose_logs` drops the service-name prefix the CLI adds, and the skill brings a project
+# up with `--wait` where `compose_up` returns once its containers have started.
 _TASKS: dict[str, dict[str, Any]] = {
     "List containers (one-off)": {
         "tools": ["container_list"],
         "skill_files": ["SKILL.md", "reference/observability.md"],
         "server_calls": [("container_list", {"all": True})],
-        "skill_commands": ["docker ps -a --format json | jq -rs '.[] | [.Names,.State,.Status,.Image] | @tsv'"],
+        "skill_commands": [
+            (
+                "docker ps -a --format json | jq -rs '.[] | [.Names,.State,.Status,.Image] | @tsv'",
+                "reference/observability.md",
+            ),
+        ],
     },
     "Triage a crashed container": {
         # Find it, learn why it exited (State.ExitCode / OOMKilled), read what it said, check whether
@@ -182,13 +199,16 @@ _TASKS: dict[str, dict[str, Any]] = {
             ("container_restart", {"id_or_name": "api"}),
         ],
         "skill_commands": [
-            "docker ps -a --format json | jq -rs '.[] | [.Names,.State,.Status] | @tsv'",
-            "docker inspect api --format "
-            "'{{.State.Status}} exit={{.State.ExitCode}} restarts={{.RestartCount}} oom={{.State.OOMKilled}}'",
-            "docker inspect api --format '{{json .State.Health}}' | jq",
-            "docker logs --tail 200 --timestamps api 2>&1",
-            "docker stats --no-stream api",
-            "docker restart api",
+            ("docker ps -a --format json | jq -rs '.[] | [.Names,.State,.Status] | @tsv'", "SKILL.md"),
+            (
+                "docker inspect {c} --format "
+                "'{{.State.Status}} exit={{.State.ExitCode}} restarts={{.RestartCount}} oom={{.State.OOMKilled}}'",
+                "workflows/troubleshoot.md",
+            ),
+            ("docker inspect {c} --format '{{json .State.Health}}' | jq", "workflows/troubleshoot.md"),
+            ("docker logs --tail 200 --timestamps {c} 2>&1", "workflows/troubleshoot.md"),
+            ("docker stats --no-stream {c}", "workflows/troubleshoot.md"),
+            ("docker restart {c}", None),
         ],
     },
     "Bring up a Compose project": {
@@ -201,11 +221,12 @@ _TASKS: dict[str, dict[str, Any]] = {
             ("compose_ps", {"project_dir": "{project}"}),
             ("compose_logs", {"project_dir": "{project}"}),
         ],
+        "workdir": "{project}",
         "skill_commands": [
-            "cd {project} && docker compose config",
-            "cd {project} && docker compose up -d --wait --wait-timeout 110",
-            "cd {project} && docker compose ps",
-            "cd {project} && docker compose logs --tail 200",
+            ("docker compose config", "reference/compose.md"),
+            ("docker compose up -d --wait --wait-timeout 110", "reference/compose.md"),
+            ("docker compose ps", "reference/compose.md"),
+            ("docker compose logs --tail 200", "reference/compose.md"),
         ],
     },
 }
@@ -594,7 +615,14 @@ _COMPOSE_PROJECT = textwrap.dedent("""
           QUEUE: orders
 """)
 
-# A pinned tag rather than `alpine:3`, so a new Alpine release does not move the figures.
+# The container the triage task is about; the server calls in `_TASKS` name it too.
+_CRASHED_APP = "api"
+
+# Pulled by digest, because a tag moves with every patch release and the image's size is in several
+# results, then tagged locally so the fixture uses an ordinary name: the image reference is in every
+# container listing, and a 64-character digest in it would make each row longer than on a typical
+# host.  Re-pin deliberately, and expect the figures to move a little when you do.
+_FIXTURE_DIGEST = "alpine@sha256:49340b346798875b5592e5d420241f2f9cfba5f47e62ebb1446a1b34734e898f"
 _FIXTURE_IMAGE = "alpine:3.22"
 
 
@@ -616,10 +644,16 @@ def _executable(name: str) -> str:
     return path
 
 
-def _shell(command: str, url: str, *, check: bool = True) -> subprocess.CompletedProcess[str]:
-    """Run a shell command against the throwaway daemon, as the skill's recipes run."""
+def _shell(command: str, url: str, *, check: bool = True, cwd: Path | None = None) -> subprocess.CompletedProcess[str]:
+    """Run a shell command against the throwaway daemon, as the skill's recipes run.
+
+    `pipefail` so that a failing `docker` at the head of a pipe fails the command: without it the
+    exit status is the last stage's, and `jq` exits 0 on an empty input, so a connection error
+    would be counted as a recipe's output.  It changes what fails, not what a command prints.
+    """
     result = subprocess.run(  # noqa: S603  (the commands are this script's own fixture and recipes)
-        [_executable("bash"), "-c", command],
+        [_executable("bash"), "-o", "pipefail", "-c", command],
+        cwd=cwd,
         capture_output=True,
         text=True,
         errors="replace",
@@ -633,6 +667,7 @@ def _shell(command: str, url: str, *, check: bool = True) -> subprocess.Complete
 
 
 def _free_port() -> int:
+    """A loopback port free at the moment of asking; the daemon's own bind can still lose a race."""
     with socket.socket() as probe:
         probe.bind(("127.0.0.1", 0))
         return probe.getsockname()[1]
@@ -644,14 +679,18 @@ def _throwaway_daemon(dind_image: str) -> Generator[str]:
     port = _free_port()
     name = f"dm-figures-work-{os.getpid()}"
     url = f"tcp://127.0.0.1:{port}"
-    started = subprocess.run(  # noqa: S603  (fixed argv)
-        [_executable("docker"), "run", "-d", "--privileged", "--name", name, "-e", "DOCKER_TLS_CERTDIR=",
-         "-p", f"127.0.0.1:{port}:2375", dind_image],
-        capture_output=True, text=True, env=_outer_env(), timeout=300, check=False,
-    )  # fmt: skip
-    if started.returncode != 0:
-        raise RuntimeError(f"could not start the {dind_image} daemon --work needs: {started.stderr.strip()[:400]}")
+    # Started inside the `try`: `docker run` creates the container before it can fail to start it (a
+    # port taken between the probe above and the bind, say), and a timeout can fire after creation,
+    # so the removal has to run whether or not the start succeeded.  Removing a name that was never
+    # created is harmless.
     try:
+        started = subprocess.run(  # noqa: S603  (fixed argv)
+            [_executable("docker"), "run", "-d", "--privileged", "--name", name, "-e", "DOCKER_TLS_CERTDIR=",
+             "-p", f"127.0.0.1:{port}:2375", dind_image],
+            capture_output=True, text=True, env=_outer_env(), timeout=300, check=False,
+        )  # fmt: skip
+        if started.returncode != 0:
+            raise RuntimeError(f"could not start the {dind_image} daemon --work needs: {started.stderr.strip()[:400]}")
         for _ in range(90):
             if _shell("docker version", url, check=False).returncode == 0:
                 break
@@ -671,7 +710,7 @@ def _throwaway_daemon(dind_image: str) -> Generator[str]:
 
 def _fixture(url: str, project: Path) -> None:
     """Build the host the tasks run against: see THE WORK A TASK DOES in the module docstring."""
-    _shell(f"docker pull -q {_FIXTURE_IMAGE}", url)
+    _shell(f"docker pull -q {_FIXTURE_DIGEST} && docker tag {_FIXTURE_DIGEST} {_FIXTURE_IMAGE}", url)
     for name in ("proxy", "cache", "metrics", "auth", "billing", "search"):
         _shell(
             f"docker run -d --name {name} --label com.example.team=platform --restart unless-stopped "
@@ -694,9 +733,36 @@ def _fixture(url: str, project: Path) -> None:
 def _reset(url: str, project: Path) -> None:
     """Put the fixture back to its starting state before each side of each task: crashed, not up."""
     _shell(f"cd {shlex.quote(str(project))} && docker compose down -t 0", url, check=False)
-    _shell("docker rm -f api", url, check=False)
-    _shell("docker create --name api -e DB_HOST=db --label com.example.team=orders orders-api:1.4.2", url)
-    _shell("docker start -a api", url, check=False)  # exits 1, as it should
+    _shell(f"docker rm -f {_CRASHED_APP}", url, check=False)
+    _shell(f"docker create --name {_CRASHED_APP} -e DB_HOST=db --label com.example.team=orders orders-api:1.4.2", url)
+    _shell(f"docker start -a {_CRASHED_APP}", url, check=False)  # exits 1, as it should
+
+
+def _describe_fixture(url: str, project: Path) -> dict[str, Any]:
+    """What the fixture holds once reset, counted on the daemon rather than restated from the code."""
+    states = _shell("docker ps -a --format '{{.State}}'", url).stdout.split()
+    exits = _shell("docker ps -a --filter status=exited --format '{{.Status}}'", url).stdout.splitlines()
+    return {
+        "containers": len(states),
+        "running": states.count("running"),
+        "exited_cleanly": sum(1 for status in exits if status.startswith("Exited (0)")),
+        "exited_failed": sum(1 for status in exits if not status.startswith("Exited (0)")),
+        "crashed_app_log_lines": len(_shell(f"docker logs {_CRASHED_APP} 2>&1", url).stdout.splitlines()),
+        "compose_services": len(_shell("docker compose config --services", url, cwd=project).stdout.split()),
+    }
+
+
+def _tool_versions(url: str) -> dict[str, str]:
+    """The versions that shape a work figure: the dind Engine, and the local tools that format output."""
+    jq = subprocess.run(  # noqa: S603  (fixed argv)
+        [_executable("jq"), "--version"], capture_output=True, text=True, timeout=30, check=False
+    )
+    return {
+        "engine": _shell("docker version --format '{{.Server.Version}}'", url).stdout.strip(),
+        "docker_cli": _shell("docker version --format '{{.Client.Version}}'", url).stdout.strip(),
+        "compose": _shell("docker compose version --short", url).stdout.strip(),
+        "jq": jq.stdout.strip(),
+    }
 
 
 def _run_work_worker(task: str, url: str, project: Path) -> list[dict[str, Any]]:
@@ -746,13 +812,15 @@ def _measure_skill_commands(task: str, url: str, project: Path) -> list[dict[str
     """Run a task's skill commands through bash against the throwaway daemon, counting each one."""
     enc = _encoder()
     rows = []
-    for template in _TASKS[task]["skill_commands"]:
-        command = template.replace("{project}", shlex.quote(str(project)))
-        result = _shell(command, url, check=False)
+    workdir = project if _TASKS[task].get("workdir") == "{project}" else None
+    for template, source in _TASKS[task]["skill_commands"]:
+        command = template.replace("{c}", _CRASHED_APP)
+        result = _shell(command, url, check=False, cwd=workdir)
         if result.returncode != 0:
             raise RuntimeError(f"skill command {command!r} exited {result.returncode}: {result.stderr.strip()[:400]}")
         rows.append({
-            "call": template,
+            "call": command,
+            "source": source or "(none: a plain command no loaded file gives)",
             "call_tokens": len(enc.encode(command)),
             "result_tokens": len(enc.encode(result.stdout + result.stderr)),
         })  # fmt: skip
@@ -761,11 +829,18 @@ def _measure_skill_commands(task: str, url: str, project: Path) -> list[dict[str
 
 def _measure_work(dind_image: str) -> dict[str, Any]:
     """Measure what doing each task returns, both ways, against the same fixture."""
-    work: dict[str, Any] = {"measured": True, "fixture_image": _FIXTURE_IMAGE, "dind_image": dind_image, "tasks": {}}
+    work: dict[str, Any] = {
+        "measured": True,
+        "fixture_image": f"{_FIXTURE_IMAGE} ({_FIXTURE_DIGEST})",
+        "dind_image": dind_image,
+        "tasks": {},
+    }
     with _throwaway_daemon(dind_image) as url, tempfile.TemporaryDirectory(prefix="dm-figures-") as scratch:
         project = Path(scratch) / "shop"
         _fixture(url, project)
-        work["engine"] = _shell("docker version --format '{{.Server.Version}}'", url).stdout.strip()
+        work["versions"] = _tool_versions(url)
+        _reset(url, project)
+        work["fixture"] = _describe_fixture(url, project)
         for task in _TASKS:
             _reset(url, project)
             server = _run_work_worker(task, url, project)
@@ -778,6 +853,35 @@ def _measure_work(dind_image: str) -> dict[str, Any]:
                 "skill": sum(row["call_tokens"] + row["result_tokens"] for row in skill),
             }
     return work
+
+
+# The task whose work is one listing of every container, so its result divides by the container count.
+_LIST_TASK = "List containers (one-off)"
+
+
+def _work_derived(tasks: dict[str, Any], work: dict[str, Any]) -> dict[str, float]:
+    """The per-container listing cost on each side, and where a one-off listing would cross over.
+
+    `crossover_containers` assumes each side's listing grows by its per-container average, which is
+    an extrapolation from one host rather than a measurement, and is labelled as one wherever it is
+    shown.  It is the container count at which the lazy full-surface server's one-off listing, set-up
+    included, would cost as much as the skill's.
+    """
+    done = work["tasks"][_LIST_TASK]
+    containers = work["fixture"]["containers"]
+    per = {}
+    calls = {}
+    for side, rows in (("server", done["server_calls"]), ("skill", done["skill_commands"])):
+        per[side] = sum(row["result_tokens"] for row in rows) / containers
+        calls[side] = sum(row["call_tokens"] for row in rows)
+    task = tasks[_LIST_TASK]
+    server_fixed = task["server"]["full"]["lazy"] + calls["server"]
+    skill_fixed = task["skill"] + calls["skill"]
+    return {
+        "server_tokens_per_container": per["server"],
+        "skill_tokens_per_container": per["skill"],
+        "crossover_containers": (skill_fixed - server_fixed) / (per["server"] - per["skill"]),
+    }
 
 
 def _apply_work(tasks: dict[str, Any], work: dict[str, Any]) -> None:
@@ -869,6 +973,7 @@ def _build_report(work_dind_image: str | None) -> dict[str, Any]:
     else:
         work = _measure_work(work_dind_image)
         _apply_work(tasks, work)
+        work["derived"] = _work_derived(tasks, work)
     return {
         "method": {
             "tokenizer": f"tiktoken {tiktoken.__version__} ({_ENCODING})",
@@ -980,7 +1085,15 @@ def _render(report: dict[str, Any]) -> str:
     if not work["measured"]:
         out.append(f"Work per task: NOT MEASURED ({work['why']}); per-task totals and summary ranges are set-up only")
     else:
-        out.append(f"Work per task (Engine {work['engine']}, fixture image {work['fixture_image']})")
+        versions = ", ".join(f"{name} {version}" for name, version in work["versions"].items())
+        fixture = work["fixture"]
+        out.append(f"Work per task ({versions}; fixture image {work['fixture_image']})")
+        out.append(
+            f"  fixture: {fixture['containers']} containers ({fixture['running']} running, "
+            f"{fixture['exited_cleanly']} exited cleanly, {fixture['exited_failed']} crashed after "
+            f"{fixture['crashed_app_log_lines']} log lines), "
+            f"and a {fixture['compose_services']}-service Compose project"
+        )
         for label in report["tasks"]:
             done = work["tasks"][label]
             out.append(f"  {label}: server {done['server']:,}, skill {done['skill']:,}")
@@ -988,6 +1101,15 @@ def _render(report: dict[str, Any]) -> str:
                 for row in done[side]:
                     who = side.split("_")[0]
                     out.append(f"    {who:<6} {row['call_tokens']:>5} + {row['result_tokens']:>6,}  {row['call'][:70]}")
+                    if who == "skill" and row["source"].startswith("(none"):
+                        out.append(f"{'':<23}source: {row['source']}")
+        derived = work["derived"]
+        out.append(
+            f"  listing, per container: server {derived['server_tokens_per_container']:,.0f}, "
+            f"skill {derived['skill_tokens_per_container']:,.0f}; a one-off listing on a lazy full-surface server "
+            f"would cost more than the skill's from ~{derived['crossover_containers']:.0f} containers "
+            "(an extrapolation from the per-container averages, not a measurement)"
+        )
         out.append("")
         out.append("Per task, set-up plus work (the document's per-task table)")
         heads = ("lazy full", 10), ("lazy triage", 12), ("eager full", 11), ("eager triage", 13), ("skill", 7)

@@ -51,7 +51,7 @@ We have no commercial interest in either. Both are MIT-licensed and free.
 | **Token cost, lazy client, idle** | ~1,000 full; ~400 trimmed | ~140 |
 | **Token cost, a typical task done once, set-up plus work** | ~4,100-16,200 (lazy); ~49,800-61,400 (eager) | ~8,100-21,300 |
 | **Token cost, the same work again later in a session** | ~1,900-13,600: what the calls return | ~190-11,100 |
-| **Failure mode** | Server can fail to start / resolve deps; a wrong argument is rejected before anything runs | Cannot fail to "start"; a wrong command usually errors, but some wrong values exit 0 with a plausible result (see below) |
+| **Failure mode** | Server can fail to start / resolve deps; a wrong argument type or value is rejected before anything runs, but a misspelt argument name is ignored | Cannot fail to "start"; a wrong command usually errors, but some wrong values exit 0 with a plausible result (see below) |
 
 Two rows deserve emphasis because they cut in opposite directions and are easy to skim past.
 
@@ -121,7 +121,7 @@ Nothing in the skill can, because the CLI has no machine-readable description of
 
 One honest qualification: only 13 of those 590 parameters carry an `enum`. The other 98% have their
 legal values documented in prose on both sides, so the server's advantage is mostly over argument
-names, types and requiredness rather than over the set of legal values.
+types and requiredness rather than over the set of legal values.
 
 Where the values *are* constrained it matters more than it sounds, because a wrong CLI value is not
 always rejected. `docker scout cves --only-severity CRITICAL` exits 0 and reports "No vulnerable
@@ -168,7 +168,8 @@ is not Claude's tokenizer, so treat the absolute numbers as ±10-15% and the **r
 finding.  Every figure below, ratios included, comes from `uv run scripts/measure-comparison-figures.py`
 run on the code it describes; the per-task figures need its `--work` option, which needs Docker.
 They move whenever a tool description or a tool's output does, so run it again before relying on
-one.
+one. The weekly drift check has no Docker, so it watches only the figures that need none; the
+per-task figures are re-measured by hand when a tool's output changes.
 
 ### Eager and lazy clients, and why it decides everything below
 
@@ -293,17 +294,20 @@ the first half** - the definitions fetched and the skill files loaded - and so r
 as 2.9-9.5x cheaper on a lazy client. With the work counted, the margin is far smaller.
 
 The work is measured on a real daemon. `--work` starts a throwaway Docker-in-Docker daemon holding a
-fixed host: nine containers (six running, two that exited cleanly, and one app that crashed after
-writing 240 log lines) and a two-service Compose project. Each task is then done both ways against
-the same state: through the server's tools, and through the skill's own recipes, word for word. That
+fixed host, which the script reports as it counts it: 9 containers (6 running, 2 exited cleanly, and
+1 app that crashed after 244 log lines) and a 2-service Compose project. Each task is then done both
+ways against the same state: through the server's tools, and through the skill's own commands, word
+for word from the files the task loads (bar `docker restart`, which none of them gives).
+The script also records the Engine, `docker` CLI, Compose and `jq` versions, since the last three
+shape the output on both sides. That
 host is a chosen input, like the choice of tools and files for each task, and **the work figures
 scale with it**: more containers make every listing longer, longer logs make every log read longer.
 
 | Task | MCP (lazy, full) | MCP (lazy, triage cfg) | MCP (eager, full) | MCP (eager, triage cfg) | Skill |
 |---|---|---|---|---|---|
-| List containers (one-off) | 4,141 | **3,591** | 50,565 | 22,303 | 8,122 |
-| Triage a crashed container | 16,175 | **15,625** | 61,389 | 33,127 | 21,311 |
-| Bring up a Compose project | 4,410 | n/a¹ | 49,754 | n/a¹ | 8,662 |
+| List containers (one-off) | 4,144 | **3,594** | 50,568 | 22,306 | 8,122 |
+| Triage a crashed container | 16,183 | **15,633** | 61,397 | 33,135 | 21,314 |
+| Bring up a Compose project | 4,411 | n/a¹ | 49,755 | n/a¹ | 8,506 |
 
 ¹ Compose is disabled in the triage config (`containers`, `images`, `networks`, `volumes`,
 `system` only), which is the point: a trimmed surface is trimmed for a purpose, and a task outside
@@ -313,9 +317,9 @@ Split into its two halves, on a lazy client at full surface:
 
 | Task | MCP set-up | MCP work | Skill set-up | Skill work |
 |---|---|---|---|---|
-| List containers | 1,383 | 2,758 | 7,937 | 185 |
-| Triage a crashed container | 2,593 | 13,582 | 10,223 | 11,088 |
-| Bring up a Compose project | 2,463 | 1,947 | 7,079 | 1,583 |
+| List containers | 1,383 | 2,761 | 7,937 | 185 |
+| Triage a crashed container | 2,593 | 13,590 | 10,223 | 11,091 |
+| Bring up a Compose project | 2,463 | 1,948 | 7,079 | 1,427 |
 
 **The server is cheaper to set up, and the skill is cheaper to use.** A tool definition is small -
 median 272 tokens, range 119-1,216 - so the server's set-up is the ~1,000-token baseline plus a few
@@ -325,29 +329,27 @@ task measured, the server's calls return more in total than the skill's commands
 recipes ask the CLI for the fields they need and most of the server's tools return the Engine API's
 whole object:
 
-- **Listing.** `container_list` returns each container's full summary - about 300 tokens a
-  container on this host - where the skill's recipe asks for four columns, about 17.
-- **Inspecting and acting.** `container_inspect` returns the whole inspect document (1,565 tokens)
+- **Listing.** `container_list` returns each container's full summary - 306 tokens a
+  container on this host - where the skill's recipe asks for four columns (17).
+- **Inspecting and acting.** `container_inspect` returns the whole inspect document (1,575 tokens)
   where the recipe formats the four fields it reads (13). `container_restart` returns the restarted
-  container's full inspect (1,765); `docker restart` prints its name.
-- **Logs** are where the skill paid more, because the server's defaults strip what the CLI adds.
-  Both read the last 200 lines, but `container_logs` leaves timestamps off and the skill's recipe
-  asks for them (7,199 against 10,799), and `compose_logs` drops the service name the CLI puts at
-  the start of every line (536 against 920) - which also leaves no way to tell from its output
-  which service wrote a line.
+  container's full inspect (1,758); `docker restart` prints its name.
+- **Logs** are where the skill paid more. Both read the last 200 lines, but the skill's recipe asks
+  for timestamps and `container_logs` leaves them off by default (7,199 against 10,799), and
+  `compose_logs` drops the service name the CLI puts at the start of every line (536 against 920) -
+  which also leaves no way to tell from its output which service wrote a line.
 
 So the totals above favour the server on a lazy client only because the skill's set-up is large,
 and that advantage does not hold up in use:
 
 - **Later in a session the set-up is already paid** on both sides, and only the work counts. Listing
-  the same containers a second time costs 2,758 tokens through the server and 185 through the skill.
+  the same containers a second time costs 2,761 tokens through the server and 185 through the skill.
 - **A bigger host widens the gap** in the skill's favour. Taking the per-container figures above as
   a rough guide (an extrapolation, not a measurement), a single listing on a lazy client would cost
-  more through the server than through the skill, set-up included, from somewhere in the low
-  twenties of containers.
+  more through the server than through the skill, set-up included, from around 23 containers.
 
-The eager+trimmed column never beats the skill on these tasks - 22,303-33,127 against
-8,122-21,311 - but it is the difference between "too expensive to leave installed" and "fine". If you
+The eager+trimmed column never beats the skill on these tasks - 22,306-33,135 against
+8,122-21,314 - but it is the difference between "too expensive to leave installed" and "fine". If you
 are on an eager client and want the server, disabling the domains you do not use is the single
 highest-value change available.
 
@@ -396,8 +398,9 @@ workflow file at once; in practice a task touches one or two.
   `(ro)`/`(nd)`, self-termination protection.
 - Output has hard caps, which set a `truncated` flag, and default arguments limit how many log
   lines and list entries come back. Those limits count items rather than size, though, so a default
-  call can still return a lot: `hub_tags` with its default of 100 tags returned ~165,000 tokens for
-  `library/alpine`, more than a 128k context window.
+  call can still return a lot: `hub_tags` with its default of 100 tags can return more than a whole
+  128k context window for a repository that publishes many platforms per tag, as `library/alpine`
+  did when this was measured.
 - No action tool waits for a container or service to converge, and the one wait tool takes a
   timeout, so a container that never exits or a service that never converges cannot hang the
   session.
@@ -407,8 +410,7 @@ workflow file at once; in practice a task touches one or two.
 - Multi-daemon targeting pinned at startup, so a stray `docker context use` cannot silently move
   what "production" means mid-session. The skill's rule is `--context` on every command, which
   works as long as no command leaves it out.
-- Cheaper to set up on a lazy client: a task done once in a conversation costs ~1.3-2.0x less than
-  through the skill, though repeated work turns that round (see [In use](#in-use---the-cost-of-actually-doing-something)).
+- Cheaper for a task done once on a lazy client: ~1.3-2.0x less than through the skill, though repeated work turns that round (see [In use](#in-use---the-cost-of-actually-doing-something)).
 - **The surface is configurable.** Disable the domains you do not use and the tools, prompts *and*
   router shrink together - a triage-shaped config is 63 tools and ~19,500 eager tokens instead of
   154 and ~47,800. The skill has no equivalent lever beyond deleting reference files by hand.
