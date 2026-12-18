@@ -30,13 +30,13 @@ import pytest
 
 from docker_mcp.exceptions import CapabilityError, RemoteFailureError, ToolInputError
 from docker_mcp.tools._ssh_proxy import (
-    PosixDialect,
-    _enforce_stage_limits,
-    _is_remote_timeout,
-    RemoteDialectKind,
-    _clear_dialect_cache,
     _REMOTE_TERM_GRACE_SECONDS,
     _REMOTE_TIMEOUT_EXIT_CODE,
+    PosixDialect,
+    RemoteDialectKind,
+    _clear_dialect_cache,
+    _enforce_stage_limits,
+    _is_remote_timeout,
     _tar_local_tree,
     detect_remote_dialect,
     encode_env_value,

@@ -8,10 +8,10 @@ from unittest.mock import MagicMock, patch
 import pytest
 from docker.errors import DockerException
 
-from docker_mcp.exceptions import RemoteFailureError, ToolInputError, ToolRefusalError
 import docker_mcp._hosts as _hosts_mod
 import docker_mcp.tools.system as system_module
 from docker_mcp._hosts import Host, parse_registry
+from docker_mcp.exceptions import RemoteFailureError, ToolInputError, ToolRefusalError
 from docker_mcp.tools.system import (
     _get_client,
     system_close,

@@ -7,16 +7,15 @@ from unittest.mock import MagicMock, patch
 import httpx
 import pytest
 
-from docker_mcp.exceptions import CapabilityError, ToolInputError, ToolRefusalError
 import docker_mcp  # noqa: F401 — side-effect import: docker_mcp/__init__ runs _hosts.load() to pin the registry
-from docker_mcp.server import query_catalog, TOOL_CATEGORIES
+from docker_mcp.exceptions import CapabilityError, ToolInputError, ToolRefusalError
+from docker_mcp.server import TOOL_CATEGORIES, query_catalog
 from docker_mcp.tools.resources import (
+    _MAX_DOCS_RESPONSE_BYTES,
     DOCKER_DOCS_BASE_URL,
     EXTERNAL_SECTIONS,
     SDK_SECTIONS,
-    _MAX_DOCS_RESPONSE_BYTES,
     docs_lookup,
-    tool_list,
     get_container_logs_resource,
     get_container_stats_resource,
     get_docs_section,
@@ -29,6 +28,7 @@ from docker_mcp.tools.resources import (
     get_service_tasks_resource,
     get_tool_catalog,
     list_docs_sections,
+    tool_list,
 )
 
 

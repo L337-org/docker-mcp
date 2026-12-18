@@ -6,6 +6,8 @@ from contextlib import closing
 import pytest
 from packaging import version
 
+from docker_mcp.tools.containers import container_list
+from docker_mcp.tools.images import image_list
 from docker_mcp.tools.system import (
     _from_env_no_context,
     _summarise_df,
@@ -15,8 +17,6 @@ from docker_mcp.tools.system import (
     system_reconnect,
     system_version,
 )
-from docker_mcp.tools.containers import container_list
-from docker_mcp.tools.images import image_list
 
 
 def test_ping_real_daemon():

@@ -21,7 +21,6 @@ from docker_mcp.tools._utils import (
     stream_to_file,
 )
 
-
 # ---------- close_stream_quietly ----------
 
 

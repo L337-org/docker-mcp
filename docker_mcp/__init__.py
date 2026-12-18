@@ -1,8 +1,8 @@
 """MCP server for managing Docker resources and searching Docker documentation."""
 
-from docker_mcp.server import mcp, finalize_instructions
 from docker_mcp import _hosts
 from docker_mcp.redaction import settings as _redaction_settings
+from docker_mcp.server import finalize_instructions, mcp
 
 # Parse DOCKER_MCP_SERVER_HOSTS and pin the host registry before any tool registers - the @tool()
 # decorator and resources read the registry at registration time. A malformed value fail-fasts here

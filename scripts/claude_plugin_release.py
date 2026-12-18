@@ -30,7 +30,6 @@ from __future__ import annotations
 import argparse
 import base64
 import hashlib
-from http.client import HTTPException
 import json
 import os
 import queue
@@ -45,6 +44,7 @@ import tomllib
 import urllib.error
 import urllib.request
 from dataclasses import dataclass
+from http.client import HTTPException
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parent.parent

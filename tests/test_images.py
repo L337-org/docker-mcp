@@ -1,22 +1,21 @@
 import inspect
 from unittest.mock import MagicMock, patch
 
-from docker.errors import APIError
-
 import pytest
+from docker.errors import APIError
 
 from docker_mcp.exceptions import RemoteFailureError, ToolInputError
 from docker_mcp.tools.images import (
     image_build,
-    image_inspect,
-    image_registry_data,
     image_history,
     image_import,
+    image_inspect,
     image_list,
     image_load,
     image_prune,
     image_pull,
     image_push,
+    image_registry_data,
     image_remove,
     image_save,
     image_search,

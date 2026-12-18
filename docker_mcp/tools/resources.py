@@ -12,9 +12,9 @@ from docker_mcp.exceptions import CapabilityError, ToolInputError, ToolRefusalEr
 from docker_mcp.redaction.wire import Scope
 from docker_mcp.server import is_domain_disabled, query_catalog, register_resource_domains, resource, tool, tool_catalog
 from docker_mcp.tools._utils import package_version
-from docker_mcp.tools.system import host_list
 from docker_mcp.tools.containers import _read_log_tail, _read_stats_summary
 from docker_mcp.tools.services import _read_service_log_tail, _read_service_task_summary
+from docker_mcp.tools.system import host_list
 
 DOCKER_DOCS_BASE_URL = "https://docker-py.readthedocs.io/en/stable"
 

@@ -3,7 +3,6 @@ from unittest.mock import MagicMock, patch
 import pytest
 
 from docker_mcp.exceptions import RemoteFailureError, ToolInputError
-
 from docker_mcp.tools.plugins import (
     plugin_configure,
     plugin_disable,

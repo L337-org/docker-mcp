@@ -20,7 +20,6 @@ from docker_mcp.tools._utils import (
 )
 from docker_mcp.tools.system import _get_client
 
-
 # --- shared read helpers, also used by the service-logs:// / service-tasks:// resources in
 # resources.py, and by the service and stack waits behind system_wait ---
 

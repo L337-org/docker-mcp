@@ -19,21 +19,19 @@ import docker_mcp._hosts as _hosts
 from docker_mcp._hosts import parse_registry
 from docker_mcp.exceptions import HostGuardError
 from docker_mcp.server import (
+    _NO_DOMAIN_TOOLS,
+    _SCHEMA_NAME_MAPS,
     ALWAYS_ON_DOMAINS,
     TOOL_CATEGORIES,
     TRANSLATES_FAILURES,
-    _NO_DOMAIN_TOOLS,
-    _SCHEMA_NAME_MAPS,
     ToolCategory,
     _annotations_for,
     _apply_host_schema,
-    build_instructions,
     _domain_enabled,
     _domain_for,
     _enforce_host_guard,
     _host_guard_needed,
     _parse_domains,
-    query_catalog,
     _prompt_registry,
     _seen_tool_names,
     _should_register,
@@ -41,7 +39,9 @@ from docker_mcp.server import (
     _title_for,
     _tool_registry,
     _wrap_with_host_guard,
+    build_instructions,
     mcp,
+    query_catalog,
     tool_catalog,
 )
 

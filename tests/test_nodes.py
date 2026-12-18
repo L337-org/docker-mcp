@@ -3,8 +3,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 
 from docker_mcp.exceptions import ToolInputError
-from docker_mcp.tools.nodes import node_inspect, node_list, node_remove, node_update
-from docker_mcp.tools.nodes import _wait_node
+from docker_mcp.tools.nodes import _wait_node, node_inspect, node_list, node_remove, node_update
 
 
 def wait_node(id_or_name, until="ready", timeout_seconds=600.0, poll_interval=2.0):

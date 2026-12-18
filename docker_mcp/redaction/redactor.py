@@ -35,7 +35,6 @@ from docker_mcp.redaction.store import (
     ValueStore,
 )
 
-
 _RESET_MESSAGE = (
     "redaction started a new generation partway through this call (its identifiers or marker counter ran "
     "out), so the call was refused rather than finished without the values it had stored; retry it as it is"

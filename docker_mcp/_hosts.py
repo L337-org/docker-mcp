@@ -19,9 +19,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import NoReturn
 
-from docker_mcp.exceptions import HostConfigError, HostGuardError
-
 from docker_mcp._env import read_env, scrub_unresolved_env
+from docker_mcp.exceptions import HostConfigError, HostGuardError
 
 # Internal label for the single synthesized host built when DOCKER_MCP_SERVER_HOSTS is unset or a bare
 # single endpoint. It only exists in single-host mode, where labels are never surfaced (no `host`

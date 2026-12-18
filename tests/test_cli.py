@@ -6,11 +6,10 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
-from docker_mcp.exceptions import CapabilityError, RemoteFailureError, ToolInputError
 import docker_mcp._hosts as _hosts_mod
 import docker_mcp.tools._cli as cli_module
 from docker_mcp._hosts import Host, parse_registry
-from docker_mcp.tools._ssh_proxy import RemoteExecResult
+from docker_mcp.exceptions import CapabilityError, RemoteFailureError, ToolInputError
 from docker_mcp.tools._cli import (
     MAX_CLI_OUTPUT_BYTES,
     CliResult,
@@ -22,6 +21,7 @@ from docker_mcp.tools._cli import (
     run_docker,
     safe_positional,
 )
+from docker_mcp.tools._ssh_proxy import RemoteExecResult
 
 
 @pytest.fixture(autouse=True)
