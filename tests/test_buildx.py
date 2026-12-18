@@ -403,7 +403,7 @@ def test_buildx_du_refuses_when_the_output_cap_cut_off_the_totals():
 @pytest.mark.parametrize(
     "stdout",
     [
-        "Reclaimable:\t1B\nTotal:\t1B\n",  # no table header
+        "abc  1B\nReclaimable:\t1B\nTotal:\t1B\n",  # no table header above complete totals
         "ID  SIZE\nabc  1B\n",  # no totals
         "ID  SIZE\nTotal:\t1B\n",  # Reclaimable missing
         "ID  SIZE\nReclaimable:\t1B\nTotal:\t1B\nabc  1B\n",  # a row after the totals

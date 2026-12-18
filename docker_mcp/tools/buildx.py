@@ -926,10 +926,11 @@ def buildx_du(  # noqa: DOC101,DOC103
 
     Returns the totals `docker buildx du` prints, as it prints them, so the figures match the CLI's. Pass
     verbose=True for every cache record as well; that runs the CLI a second time, so on a builder in use
-    the two halves can differ slightly, and a cache too large for the output cap returns all the records
-    that fit. Reclaim the cache with `buildx_prune`. `system_df`'s `BuildCache` covers a `docker`-driver
+    the two halves can differ slightly, and if the records overflow the output cap, those that fit are
+    returned. Reclaim the cache with `buildx_prune`. `system_df`'s `BuildCache` covers a `docker`-driver
     builder without buildx; a builder on another driver keeps its own cache, which only this tool reports.
-    Raises RemoteFailureError if the CLI call fails.
+    Raises RemoteFailureError if the CLI call fails, and refuses a cache so large that the cap cuts off
+    the totals themselves.
 
     Args:
         verbose: Also return every cache record under "Items", as `--format '{{json .}}'` lists them
