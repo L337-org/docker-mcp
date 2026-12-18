@@ -45,6 +45,7 @@ from docker_mcp.tools._results import (
     first_page,
     keep_matching,
     next_page,
+    refuse_cursor_without_verbose,
     run_docker_to_file,
 )
 from docker_mcp.tools.system import _get_client
@@ -243,11 +244,6 @@ def _scout_report(args: list[str], *, host: str | None, local_path_args: dict[st
         ) from exc
 
 
-def _refuse_cursor_without_verbose(cursor: str | None, verbose: bool) -> None:
-    if cursor is not None and not verbose:
-        raise ToolInputError("`cursor` pages the items of a `verbose=True` call; pass it with `verbose=True`.")
-
-
 def _purl_name(purl: str | None) -> str | None:
     """The package name in a package URL: `pkg:type/namespace/name@version?qualifiers#subpath`.
 
@@ -370,7 +366,7 @@ def scout_sbom(  # noqa: DOC101,DOC103
     """
     arguments = {"image": image, "verbose": verbose, "name": name, "license": license, "path": path}
     call = call_identity("scout_sbom", {**arguments, "platform": platform, "host": host})
-    _refuse_cursor_without_verbose(cursor, verbose)
+    refuse_cursor_without_verbose(cursor, verbose)
     if cursor is not None:
         return next_page(call, cursor)
     args = ["sbom", "--format", "json", "-o", OUTPUT_PATH]
@@ -486,7 +482,7 @@ def scout_cves(  # noqa: DOC101,DOC103
     call = call_identity(
         "scout_cves", {**arguments, "verbose": verbose, "name": name, "platform": platform, "host": host}
     )
-    _refuse_cursor_without_verbose(cursor, verbose)
+    refuse_cursor_without_verbose(cursor, verbose)
     if cursor is not None:
         return next_page(call, cursor)
     args = ["cves", "--format", "sarif", "-o", OUTPUT_PATH]
@@ -681,7 +677,7 @@ def scout_compare(  # noqa: DOC101,DOC103,DOC501,DOC503
             "host": host,
         },
     )
-    _refuse_cursor_without_verbose(cursor, verbose)
+    refuse_cursor_without_verbose(cursor, verbose)
     if cursor is not None:
         return next_page(call, cursor)
     args: list[str] = ["compare", "--format", "json", "-o", OUTPUT_PATH]

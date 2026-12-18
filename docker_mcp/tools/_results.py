@@ -445,6 +445,20 @@ def first_page(  # noqa: DOC502 - the refusal is raised by ResultStore.put
     return _page(stored, 0, key)
 
 
+def refuse_cursor_without_verbose(cursor: str | None, verbose: bool) -> None:
+    """Refuse a cursor on a call that pages nothing, for a tool whose items come only with `verbose=True`.
+
+    Args:
+        cursor: the call's `cursor` argument
+        verbose: the call's `verbose` argument
+
+    Raises:
+        ToolInputError: a cursor was passed without `verbose=True`
+    """
+    if cursor is not None and not verbose:
+        raise ToolInputError("`cursor` pages the items of a `verbose=True` call; pass it with `verbose=True`.")
+
+
 def next_page(call: str, cursor: str, *, store: ResultStore | None = None) -> dict:
     """The page a cursor from `first_page` or an earlier `next_page` names.
 

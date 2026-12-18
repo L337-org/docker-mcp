@@ -44,6 +44,7 @@ from docker_mcp.tools._cli import (
     should_remote_exec,
     values_by_name,
 )
+from docker_mcp.tools._results import call_identity, first_page, next_page, refuse_cursor_without_verbose
 from docker_mcp.tools._utils import drop_none
 from docker_mcp.tools.system import _get_client
 
@@ -919,28 +920,36 @@ def _du_summary(builder: str | None, host: str | None) -> dict:
 
 @tool()
 def buildx_du(  # noqa: DOC101,DOC103
-    verbose: bool = False, builder: str | None = None, host: str | None = None
+    verbose: bool = False, cursor: str | None = None, builder: str | None = None, host: str | None = None
 ) -> dict:
     """
     Summarise BuildKit build cache disk usage: how much there is and how much `buildx_prune` could reclaim.
 
     Returns the totals `docker buildx du` prints, as it prints them, so the figures match the CLI's. Pass
-    verbose=True for every cache record as well; that runs the CLI a second time, so on a builder in use
-    the two halves can differ slightly, and if the records overflow the output cap, those that fit are
-    returned. Reclaim the cache with `buildx_prune`. `system_df`'s `BuildCache` covers a `docker`-driver
+    verbose=True for the cache records as well; that runs the CLI a second time, so on a builder in use
+    the two halves can differ slightly. A builder in use holds hundreds of records, so they come in pages:
+    pass `next_cursor` back as `cursor` with the same arguments; a result is kept 15 minutes after its
+    last read. Reclaim the cache with `buildx_prune`. `system_df`'s `BuildCache` covers a `docker`-driver
     builder without buildx; a builder on another driver keeps its own cache, which only this tool reports.
     Raises RemoteFailureError if the CLI call fails, and refuses a cache so large that the cap cuts off
     the totals themselves.
 
     Args:
-        verbose: Also return every cache record under "Items", as `--format '{{json .}}'` lists them
+        verbose: Also return the cache records, one dict each as `--format '{{json .}}'` lists them
+        cursor: The previous page's `next_cursor`, with `verbose=True` and the other arguments unchanged
         builder: Builder instance to report on; the current builder when omitted
 
     Returns:
         dict: {"Total", "Reclaimable"} and, when some cache is shared, {"Shared", "Private"}, each a size
             string as the CLI prints it (e.g. "6.306GB"), plus "Records", the number of cache records; with
-            verbose=True also "Items", one dict per record
+            verbose=True also "truncated" (true when the output cap cut the record listing short, so
+            "total" counts only the records read), "items" (this page's records), "total", "offset" and
+            "next_cursor" (null on the last page)
     """
+    call = call_identity("buildx_du", {"verbose": verbose, "builder": builder, "host": host})
+    refuse_cursor_without_verbose(cursor, verbose)
+    if cursor is not None:
+        return next_page(call, cursor)
     summary = _du_summary(builder, host)
     if not verbose:
         return summary
@@ -949,7 +958,8 @@ def buildx_du(  # noqa: DOC101,DOC103
         args.extend(["--builder", builder])
     result = _run_buildx(args, timeout=_TIMEOUT_QUERY, host=host)
     raise_on_cli_failure(result, "buildx du")
-    return summary | {"Items": parse_ndjson(result.stdout, truncated=result.truncated, what="buildx du output")}
+    items = parse_ndjson(result.stdout, truncated=result.truncated, what="buildx du output")
+    return first_page(call, summary | {"truncated": result.truncated}, items, host=host)
 
 
 @tool()

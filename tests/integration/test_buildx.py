@@ -5,6 +5,9 @@ from pathlib import Path
 
 import pytest
 
+from docker_mcp._json_text import compact_json
+from docker_mcp.tools._results import PAGE_BUDGET_CHARS
+
 from docker_mcp.exceptions import RemoteFailureError
 from docker_mcp.tools._cli import has_plugin
 from tests.integration.conftest import fail_unless_environmental
@@ -52,7 +55,11 @@ def test_buildx_du_summarises_and_lists_records_on_request():
     assert {"Total", "Reclaimable", "Records"} <= summary.keys()
     assert "Items" not in summary
     detailed = buildx_du(verbose=True)
-    assert isinstance(detailed["Items"], list)
+    pages = [detailed]
+    while pages[-1]["next_cursor"]:
+        pages.append(buildx_du(verbose=True, cursor=pages[-1]["next_cursor"]))
+    assert sum(len(page["items"]) for page in pages) == detailed["total"]
+    assert all(len(compact_json(page)) <= PAGE_BUDGET_CHARS for page in pages)
 
 
 def test_buildx_build_scratch_context_succeeds(build_context: Path):
