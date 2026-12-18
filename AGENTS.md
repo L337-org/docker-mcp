@@ -58,8 +58,9 @@ These channels ship from this repo, all detailed in
 - **A Claude plugin** in `claude-plugin/`, for Anthropic's plugin directory, published by the
   release pipeline to the `claude-plugin-release` branch. Never force-push that branch; roll back
   with a signed `git revert`, as the architecture note describes.
-- **A Homebrew tap** in `L337-org/homebrew-tap`, currently **paused** — do not re-enable it without
-  reading the five-step re-enable procedure in the architecture note.
+- **A Homebrew tap** in `L337-org/homebrew-tap`: **paused**, and nothing here writes to it. This repo
+  keeps the wheelhouse build and the formula template; a return needs tap-side work — read "What a
+  return takes" in the architecture note first.
 - **A Claude Code agent skill** in `skills/l337-docker/`, attached to each Release as a `.tar.gz`.
   Deliberately **not** a channel for the server: it is a CLI-only *alternative* to it. Its guards are
   conventions a model can skip, not refusals at a call boundary — never describe it as equivalent.
