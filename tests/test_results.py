@@ -190,11 +190,9 @@ def test_redact_for_host_leaves_an_unredacted_host_alone(_setup):
     assert MARKER_PATTERN.search(redact_for_host(value, "prod")["env"])
 
 
-def test_redacting_twice_is_not_safe_which_is_why_only_copies_are_redacted(_setup):
-    # Documents the redactor behaviour `redact_for_host`'s docstring relies on.  If this starts failing the
-    # redactor has become idempotent and the module docstring's warning can go.
+def test_the_wire_redacting_a_redacted_copy_again_would_change_nothing(_setup):
     once = _setup.redactor.redact({"env": "PASSWORD=hunter2hunter2"}, "prod")
-    assert _setup.redactor.redact(once, "prod") != once
+    assert _setup.redactor.redact(once, "prod") == once
 
 
 # ---------- paging ----------

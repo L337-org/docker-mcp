@@ -132,7 +132,8 @@ Two things are replaced, wherever they appear in a redacted host's output, dict 
 Each replacement is a marker, `[REDACTED:<token>]`, where the token is 22 characters.  Every marker is
 different, even for the same credential in the same result, so nothing in the output shows that two
 places hold the same value; and a marker says nothing about the credential's format or how it was
-found.  Two consequences to expect: the same call returns different text each time, even when nothing
+found.  A marker this server issued is never itself redacted, so one that turns up in output still swaps
+back.  Two consequences to expect: the same call returns different text each time, even when nothing
 has changed; and an agent comparing two configurations cannot tell whether their credentials match, so
 in triage it may report credentials as mismatched or misconfigured when they are not.  That is the
 design working, not a fault.

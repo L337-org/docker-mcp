@@ -10,8 +10,8 @@ tool needs to return a result like that anyway, none of them specific to Scout:
   before the call returns, so nothing persists on disk.
 - `redact_for_host` redacts a copy of a value the way the redaction wire will, so a tool can filter and
   page by what the client will actually see.  Only the copy is redacted: the tool returns the original and
-  the wire redacts it on the way out, as it does every result.  Redacting the same value twice is not
-  safe, because the redactor treats a marker in its input as text to redact.
+  the wire redacts it on the way out, as it does every result, so the wire stays the one place that
+  decides what the client receives.
 - `matches` and `keep_matching` are the search filters: case-insensitive substring matches against one or
   more fields of each item, judged on its redacted copy.
 - `first_page` and `next_page` page a list of items to `PAGE_BUDGET_CHARS` of serialised result.  When the
@@ -177,8 +177,7 @@ def redact_for_host(value: Any, host: str | None) -> Any:
     For a tool that filters or pages its output: doing either by the unredacted value would let a filter
     match text the client never sees, and size pages by text the wire then changes.  The wire has already
     refreshed the host's harvest before the tool runs, so this uses the same values it will.  Return the
-    original, not this copy: the wire redacts the result again on its way out, and a marker passed through
-    the redactor a second time is itself replaced.
+    original, not this copy: the wire redacts the result on its way out, as it does every result.
 
     Args:
         value: the data to redact: a string, dict or list, nested to any depth

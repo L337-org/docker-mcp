@@ -176,8 +176,9 @@ a large document arrives cut off.  `_results.py` holds what a tool needs to retu
    `PAGE_BUDGET_CHARS`; a result that does not fit one page is kept in `RESULTS` (64 MiB of serialised JSON
    in total, least recently read evicted first, dropped after 15 idle minutes), so every page comes from one
    run.  A cursor is refused for a call with any other argument changed.
-5. **Never return a redacted copy.**  The wire redacts every result on its way out, and the redactor treats a
-   marker in its input as text to redact, so a second pass replaces the first pass's markers.
+5. **Return the original, not the redacted copy.**  The wire redacts every result on its way out and stays the
+   one place that decides what the client receives; the redactor leaves its own markers alone, so a copy
+   returned by mistake would come out unchanged, but the work would be done twice.
 6. **Describe it.**  The docstring says what the default result holds, what `verbose` adds, how to pass
    `next_cursor` back, and that a result is kept 15 minutes after its last read.
 
