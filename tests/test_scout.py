@@ -3,6 +3,7 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import pytest
+import requests
 from docker.errors import ImageNotFound
 
 from docker_mcp._json_text import compact_json
@@ -453,6 +454,23 @@ def test_scout_compare_says_why_config_changes_are_missing():
         environment = scout_compare("app:v2", to_env="prod")
     assert missing["config_changes"] is None and "No such image" in missing["config_changes_unavailable"]
     assert environment["config_changes"] is None and "Scout environments" in environment["config_changes_unavailable"]
+
+
+@pytest.mark.parametrize(
+    "failure",
+    [
+        RemoteFailureError("Cannot reach the Docker daemon for host 'default'"),
+        requests.exceptions.ConnectionError("Connection aborted"),
+    ],
+)
+def test_scout_compare_still_answers_when_the_daemon_cannot_be_read(failure):
+    # Building the client fails with RemoteFailureError; a cached client whose daemon has gone fails with
+    # requests' own error.  Either way the comparison has run and is returned.
+    with _reports(_comparison()), patch("docker_mcp.tools.scout._get_client", side_effect=failure):
+        result = scout_compare("app:v2", to="app:v1")
+    assert result["config_changes"] is None
+    assert "could not be read" in result["config_changes_unavailable"]
+    assert result["package_changes"] == {"added": 1, "upgraded": 1}
 
 
 def test_scout_compare_verbose_scores_vulnerabilities_still_in_the_image():

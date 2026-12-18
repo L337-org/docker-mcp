@@ -594,11 +594,12 @@ def compare_image_versions(old_image: str, new_image: str) -> str:
     return (
         f"Compare `{old_image}` against `{new_image}` and report the security delta:\n"
         f'1. Call `scout_compare(image="{new_image}", to="{old_image}", ignore_unchanged=True, '
-        f'only_severity=["critical", "high"])` to get the CVE diff filtered to actionable severities.\n'
+        f'only_severity=["critical", "high"], verbose=True)` to get the CVE diff filtered to actionable '
+        f"severities, one item per changed package with the CVEs it added or removed. If the reply has a "
+        f"`next_cursor`, pass it back as `cursor` with the same arguments for the rest.\n"
         f"2. Categorize the diff into:\n"
-        f"   - Resolved CVEs (present in old, absent in new)\n"
-        f"   - New CVEs (absent in old, present in new) - these are regressions worth flagging\n"
-        f"   - Carried-forward CVEs (unchanged)\n"
+        f"   - Resolved CVEs (`change` is `removed`: present in old, absent in new)\n"
+        f"   - New CVEs (`change` is `added`: absent in old, present in new) - regressions worth flagging\n"
         f"3. If there are new high/critical CVEs in the candidate, recommend whether to proceed, hold, "
         f"or wait for a base-image refresh. Use `scout_recommendations` to check whether a different "
         f"base tag would resolve them.\n"
@@ -622,8 +623,10 @@ def recommend_base_image(image: str) -> str:
         f"Distinguish `refresh` recommendations (same major/minor, newer patches) from `update` "
         f"recommendations (a different major/minor release).\n"
         f'2. For each viable candidate base, call `scout_compare(image=<candidate>, to="{image}", '
-        f'only_severity=["critical", "high"])` to confirm it actually resolves more CVEs than it '
-        f"introduces. A refresh that fixes 3 highs and introduces 4 is not progress.\n"
+        f'only_severity=["critical", "high"])` and read `vulnerability_change` to confirm it actually '
+        f"resolves more CVEs than it introduces. A refresh that fixes 3 highs and introduces 4 is not "
+        f"progress. For the chosen candidate, repeat the call with `verbose=True` (passing `next_cursor` "
+        f"back as `cursor` while there is one) to name the CVEs it resolves and introduces.\n"
         f"3. Verify the candidate exists on the registry and supports the platforms you build for: call "
         f"`buildx_imagetools_inspect(image=<candidate>, raw=True)` (which accepts a full ref like "
         f"`python:3.13-slim`) and check the platforms list in the returned manifest. Avoid "

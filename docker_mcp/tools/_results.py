@@ -1,7 +1,7 @@
 """Large results: capturing a CLI command's output through a file, then filtering, redacting and paging it.
 
-Some `docker` subcommands produce output far larger than an MCP client will accept in one result: Docker
-Scout's SBOM for node:22 is 38.5 MB of JSON, its SARIF 2.5 MB.  Captured stdout is capped at
+Some `docker` subcommands produce output far larger than an MCP client will accept in one result, such as
+Docker Scout's SBOM of a large image.  Captured stdout is capped at
 `MAX_CLI_OUTPUT_BYTES`, so such output arrives cut off and fails to parse.  This module holds the pieces a
 tool needs to return a result like that anyway, none of them specific to Scout:
 
@@ -23,7 +23,6 @@ Filtering and paging by the redacted copy matters: a filter then matches only th
 anyway, so it cannot be used to probe a redacted value, and a page's size is that of what the client receives.
 """
 
-import contextlib
 import secrets
 import tempfile
 import threading
@@ -45,24 +44,21 @@ from docker_mcp.tools._cli import (
     should_remote_exec,
 )
 
-# The largest result Claude Code shows inline is 50,000 characters: a longer text result is saved to a file
-# in place of being shown, whatever MAX_MCP_OUTPUT_TOKENS is set to.  Measured through this server on
-# 2026-12-18 (49,650 characters arrived inline, 52,200 were saved to a file).  30,000 leaves room for the
-# redaction markers the wire may still add, and stays near the 10,000-token level at which Claude Code's
-# transcript viewer warns.  Measured as compact JSON, which is how a tool result reaches the client.
+# Well under the largest text result a client shows inline rather than setting aside (Claude Code's limit
+# is a character count, which is why this is one), leaving room for redaction markers the wire may add.
+# Measured as compact JSON, which is how a tool result reaches the client.
 PAGE_BUDGET_CHARS = 30_000
 
-# The stored results' total size, measured as their serialised JSON.  node:22's whole SBOM, the largest
-# result measured, is about 100 KB serialised, so this holds hundreds of results that size.  Python's own
-# objects take about twice the serialised size (0.21 MB for those items, measured with tracemalloc).
+# The stored results' total size, measured as their serialised JSON: room for many results at once, while
+# bounding the memory they take.  Python's own objects take more than the serialised size.
 STORE_CAP_CHARS = 64 * 1024 * 1024
 
 # How long a stored result outlives its last read.  Paging normally happens within minutes; an expired
 # cursor costs one run of the command again.
 IDLE_EXPIRY_SECONDS = 15 * 60
 
-# The largest output file `run_docker_to_file` reads.  Parsing JSON takes several times the file's size
-# in memory, and the largest file measured (Scout's SBOM JSON for node:22) is 38.5 MB.
+# The largest output file `run_docker_to_file` reads: above any report expected, since parsing JSON takes
+# several times the file's size in memory.
 MAX_OUTPUT_FILE_BYTES = 128 * 1024 * 1024
 
 # Stands in for the output file's path in the argv given to `run_docker_to_file`, which replaces it with
@@ -92,30 +88,35 @@ def _with_output_path(args: Sequence[str], path: str) -> list[str]:
     return [path if arg == OUTPUT_PATH else arg for arg in args]
 
 
-def _read_output(path: Path, args: Sequence[str]) -> bytes | None:
-    """Read the output file a command wrote, refusing one too large to parse safely.
+def _local_size(path: Path) -> int | None:
+    try:
+        return path.stat().st_size
+    except FileNotFoundError:
+        return None
+
+
+def _check_size(size: int | None, args: Sequence[str]) -> bool:
+    """Whether there is an output file to read, refusing one too large to parse safely.
 
     Args:
-        path: the local file
+        size: the file's size, or None when the command wrote none
         args: the command's argv, for the error message
 
     Returns:
-        bytes | None: the file's bytes, or None when the command wrote no file
+        bool: True when there is a file to read
 
     Raises:
         ToolRefusalError: the file is larger than `MAX_OUTPUT_FILE_BYTES`
     """
-    try:
-        size = path.stat().st_size
-    except FileNotFoundError:
-        return None
+    if size is None:
+        return False
     if size > MAX_OUTPUT_FILE_BYTES:
         raise ToolRefusalError(
             f"`docker {' '.join(a for a in args if a != OUTPUT_PATH)}` wrote {size // (1024 * 1024)} MiB of output, "
             f"past this server's limit of {MAX_OUTPUT_FILE_BYTES // (1024 * 1024)} MiB for parsing it; narrow "
             "the request (a platform, for example) or run the command with the docker CLI directly."
         )
-    return path.read_bytes()
+    return True
 
 
 def run_docker_to_file(  # noqa: DOC502
@@ -134,8 +135,9 @@ def run_docker_to_file(  # noqa: DOC502
     exit: check `result.returncode`.
 
     The command runs where `run_docker` would run it, or with no usable local CLI (or `plugin`) on the
-    `ssh://` host itself, as `should_remote_exec` decides; the file is then written there and copied
-    back, subject to the staging limit.
+    `ssh://` host itself, as `should_remote_exec` decides; the file is then written in the session's
+    private directory there and read straight into memory, never onto this host's disk, so a server in a
+    container needs no host bind mount for it.
 
     Args:
         args: the docker argv without the binary, holding `OUTPUT_PATH` exactly once
@@ -150,21 +152,21 @@ def run_docker_to_file(  # noqa: DOC502
         ToolRefusalError: the file is larger than `MAX_OUTPUT_FILE_BYTES`
         CapabilityError: the CLI or plugin is missing and there is no remote host to run it on
     """
+    if should_remote_exec(host, plugin=plugin):
+        # The remote file is removed with the session's private directory.
+        with remote_cli_session(host, timeout=timeout) as session:
+            remote_file = session.reserve_path()
+            result = run_in_session(session, _with_output_path(args, remote_file), timeout=timeout)
+            wrote = result.returncode == 0 and _check_size(session.file_size(remote_file), args)
+            content = session.read_file(remote_file) if wrote else None
+        return FileCapture(result=result, content=content)
+    if plugin is not None:
+        require_plugin(plugin)
     with tempfile.TemporaryDirectory(prefix="docker-mcp-server-") as scratch:
         local_file = Path(scratch) / "output"
-        if should_remote_exec(host, plugin=plugin):
-            with remote_cli_session(host, timeout=timeout) as session:
-                remote_file = session.reserve_path()
-                result = run_in_session(session, _with_output_path(args, remote_file), timeout=timeout)
-                if result.returncode == 0:
-                    # The remote file is removed with the session's private directory.
-                    with contextlib.suppress(FileNotFoundError):
-                        session.fetch_path(remote_file, local_file)
-        else:
-            if plugin is not None:
-                require_plugin(plugin)
-            result = run_docker(_with_output_path(args, str(local_file)), timeout=timeout, host=host)
-        content = _read_output(local_file, args) if result.returncode == 0 else None
+        result = run_docker(_with_output_path(args, str(local_file)), timeout=timeout, host=host)
+        wrote = result.returncode == 0 and _check_size(_local_size(local_file), args)
+        content = local_file.read_bytes() if wrote else None
     return FileCapture(result=result, content=content)
 
 

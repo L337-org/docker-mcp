@@ -16,6 +16,7 @@ from docker_mcp.redaction.settings import NameRules
 from docker_mcp.tools import _results
 from docker_mcp.tools._cli import CliResult
 from docker_mcp.tools._results import (
+    IDLE_EXPIRY_SECONDS,
     OUTPUT_PATH,
     PAGE_BUDGET_CHARS,
     ResultStore,
@@ -121,10 +122,16 @@ def test_run_docker_to_file_needs_the_placeholder_exactly_once():
         run_docker_to_file(["x"], timeout=5)
 
 
-def test_run_docker_to_file_runs_remotely_and_fetches_the_file_back():
+def _remote_session(files: dict[str, bytes]):
     session = MagicMock()
     session.reserve_path.return_value = "/remote/fetch1"
-    session.fetch_path.side_effect = lambda remote, local: Path(local).write_bytes(b"remote output")
+    session.file_size.side_effect = lambda path: len(files[path]) if path in files else None
+    session.read_file.side_effect = lambda path: files[path]
+    return session
+
+
+def test_run_docker_to_file_runs_remotely_and_reads_the_file_into_memory():
+    session = _remote_session({"/remote/fetch1": b"remote output"})
     with (
         patch.object(_results, "should_remote_exec", return_value=True),
         patch.object(_results, "remote_cli_session") as open_session,
@@ -135,6 +142,33 @@ def test_run_docker_to_file_runs_remotely_and_fetches_the_file_back():
     assert capture.content == b"remote output"
     assert run.call_args.args[1] == ["scout", "sbom", "-o", "/remote/fetch1", "img"]
     open_session.assert_called_once_with("dev", timeout=5)
+    # Read into memory, never fetched to this host's disk, which a server in a container could refuse.
+    session.fetch_path.assert_not_called()
+
+
+def test_run_docker_to_file_reports_no_remote_file_as_none():
+    session = _remote_session({})
+    with (
+        patch.object(_results, "should_remote_exec", return_value=True),
+        patch.object(_results, "remote_cli_session") as open_session,
+        patch.object(_results, "run_in_session", return_value=CliResult(0, "", "", False)),
+    ):
+        open_session.return_value.__enter__.return_value = session
+        assert run_docker_to_file(["x", "-o", OUTPUT_PATH], timeout=5, host="dev").content is None
+
+
+def test_run_docker_to_file_refuses_a_remote_file_too_large_before_reading_it(monkeypatch):
+    monkeypatch.setattr(_results, "MAX_OUTPUT_FILE_BYTES", 4)
+    session = _remote_session({"/remote/fetch1": b"12345"})
+    with (
+        patch.object(_results, "should_remote_exec", return_value=True),
+        patch.object(_results, "remote_cli_session") as open_session,
+        patch.object(_results, "run_in_session", return_value=CliResult(0, "", "", False)),
+        pytest.raises(ToolRefusalError, match="limit"),
+    ):
+        open_session.return_value.__enter__.return_value = session
+        run_docker_to_file(["x", "-o", OUTPUT_PATH], timeout=5, host="dev")
+    session.read_file.assert_not_called()
 
 
 def test_run_docker_to_file_fetches_nothing_after_a_remote_failure():
@@ -147,7 +181,7 @@ def test_run_docker_to_file_fetches_nothing_after_a_remote_failure():
         open_session.return_value.__enter__.return_value = session
         capture = run_docker_to_file(["x", "-o", OUTPUT_PATH], timeout=5, host="dev")
     assert capture.content is None
-    session.fetch_path.assert_not_called()
+    session.read_file.assert_not_called()
 
 
 # ---------- filters ----------
@@ -176,8 +210,8 @@ def test_a_filter_cannot_probe_a_redacted_value(_setup):
 
 
 def test_keep_matching_returns_the_originals_not_the_redacted_copies(_setup):
-    # The wire redacts the result; a marker redacted a second time is replaced again, so the tool must
-    # return what it was given.
+    # The wire redacts the result on its way out and stays the one place that decides what the client
+    # receives, so the tool returns what it was given.
     _setup.redactor.remember(_SECRET, "prod")
     items = [{"name": "app", "env": f"PASS={_SECRET}"}]
     assert keep_matching(items, [("app", lambda i: [i["name"]])], host="prod")[0] is items[0]
@@ -324,3 +358,18 @@ def test_a_result_larger_than_the_whole_store_is_refused():
 def test_a_page_round_trips_through_json():
     page = first_page(_call(), {"image": "img"}, _items(600), host="dev", store=ResultStore())
     assert json.loads(compact_json(page)) == page
+
+
+def test_every_paging_tool_states_the_expiry_the_store_applies():
+    # The expiry is written into each paging tool's description; nothing else ties the two together.
+    import docker_mcp  # noqa: F401 - registers every tool
+    from docker_mcp.server import mcp
+
+    expiry = f"{IDLE_EXPIRY_SECONDS // 60} minutes after"
+    paging = {
+        name: tool.description or ""
+        for name, tool in mcp._tool_manager._tools.items()
+        if "cursor" in tool.parameters.get("properties", {})
+    }
+    assert {"scout_sbom", "scout_cves", "scout_compare"} <= set(paging)
+    assert not [name for name, text in paging.items() if expiry not in text], f"missing {expiry!r}"

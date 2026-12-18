@@ -1771,6 +1771,36 @@ class RemoteStagingSession:
         """
         return self._new_slot_path("fetch")
 
+    def file_size(self, remote_path: str) -> int | None:
+        """The size of a file a remote command wrote, or None when it wrote nothing there.
+
+        Args:
+            remote_path: an absolute remote path, typically a `reserve_path` result
+
+        Returns:
+            int | None: its size in bytes, or None when nothing exists at the path
+        """
+        try:
+            return self._sftp.stat(remote_path).st_size or 0
+        except FileNotFoundError:
+            return None
+
+    def read_file(self, remote_path: str) -> bytes:
+        """Read a remote file into memory, for a caller that parses it rather than keeping it.
+
+        Unlike `fetch_path`, nothing is written on this host, so the host-writable guard a destination
+        on disk needs does not apply.  The caller bounds the size first with `file_size`.
+
+        Args:
+            remote_path: an absolute remote path
+
+        Returns:
+            bytes: the file's contents
+        """
+        with self._sftp.open(remote_path, "rb") as handle:
+            handle.prefetch()
+            return handle.read()
+
     def _remote_is_dir(self, remote_path: str) -> bool:
         """True if `remote_path` is a directory on the remote host; False if it's anything else.
 

@@ -25,7 +25,8 @@ from pathlib import Path
 from typing import Any, Literal
 from urllib.parse import unquote
 
-from docker.errors import DockerException
+import requests
+from docker.errors import DockerException, ImageNotFound
 
 from docker_mcp.exceptions import RemoteFailureError, ToolInputError
 from docker_mcp.server import tool
@@ -181,7 +182,7 @@ def scout_recommendations(  # noqa: DOC101,DOC103
 # --- reports too large for one reply ------------------------------------------------------------------
 #
 # `scout_sbom`, `scout_cves` and `scout_compare` have Scout write its JSON report to a file rather than
-# stdout, which is capped at MAX_CLI_OUTPUT_BYTES: node:22's SBOM is 38.5 MB, its SARIF 2.5 MB.  Each
+# stdout, which is capped at MAX_CLI_OUTPUT_BYTES and which a large image's report far exceeds.  Each
 # reduces the report to a summary, or with `verbose=True` to compact items paged from memory, using the
 # helpers in `_results.py`.  The standard documents themselves (SPDX, CycloneDX, SARIF) are never
 # returned: they are too large to page usefully, and a cut-off or redacted document is no use to a tool
@@ -349,7 +350,7 @@ def scout_sbom(  # noqa: DOC101,DOC103
 
     Package inventory only - `scout_cves` adds vulnerability matching. The one Scout tool that works
     without `docker login`. Returns counts by package type unless `verbose=True`, which adds each
-    package's version, purl, licenses and the image layers it came from, plus the Dockerfile lines that
+    package's version, purl, licences and the image layers it came from, plus the Dockerfile lines that
     built each layer when the image has provenance. Filters narrow both forms, e.g. `path` finds the
     package owning a file. Large results come in pages: pass `next_cursor` back as `cursor` with the
     same arguments; a result is kept 15 minutes after its last read. Raises RemoteFailureError if the CLI call fails.
@@ -357,7 +358,7 @@ def scout_sbom(  # noqa: DOC101,DOC103
     Args:
         verbose: Return the packages themselves, paged, not only counts
         name: Keep packages whose name contains this text (case-insensitive)
-        license: Keep packages with a license containing this text, e.g. "GPL"
+        license: Keep packages with a licence containing this text, e.g. "GPL"
         path: Keep packages with a file path containing this text
         cursor: The previous page's `next_cursor`, with `verbose=True` and the other arguments unchanged
         platform: Platform of the image to analyse, e.g. "linux/arm64"
@@ -558,9 +559,14 @@ def _config_changes(image: str, to: str | None, host: str | None) -> dict:
         images = _get_client(host).images
         new = images.get(image).attrs.get("Config") or {}
         old = images.get(to).attrs.get("Config") or {}
-    except DockerException as exc:
+    except ImageNotFound as exc:
         logger.info("scout_compare: config changes not read for %r against %r: %s", image, to, exc)
         return {"config_changes": None, "config_changes_unavailable": f"both images must be on the host: {exc}"}
+    # A daemon that cannot be reached: `_get_client` raises RemoteFailureError when it first builds the
+    # client, and a cached client whose daemon has gone raises requests' own ConnectionError.
+    except (DockerException, RemoteFailureError, requests.RequestException) as exc:
+        logger.info("scout_compare: config changes not read for %r against %r: %s", image, to, exc)
+        return {"config_changes": None, "config_changes_unavailable": f"the host's daemon could not be read: {exc}"}
     return {
         "config_changes": [
             {"key": key, "from": old.get(key), "to": new.get(key)}
@@ -633,7 +639,8 @@ def scout_compare(  # noqa: DOC101,DOC103,DOC501,DOC503
     `scout_cves` does. Returns both images' overviews and the changes in counts, policies, environment
     and config (config only when `to` and `image` are both images on the host), unless `verbose=True`,
     which lists each package change with its vulnerabilities, scored by a second scan of `image`.
-    Large results come in pages, as `scout_sbom` describes. When the call runs on a remote `ssh://`
+    Large results come in pages, kept 15 minutes after their last read, as `scout_sbom` describes.
+    When the call runs on a remote `ssh://`
     host, a local directory or archive in `to` is refused.
     Raises RemoteFailureError if the CLI call fails.
 

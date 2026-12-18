@@ -99,9 +99,9 @@ whole as one discovered value, so no part of a credential is left in the text.  
 another host's output is stored for that host too, so its marker can be swapped back there.
 
 A marker the current key issued is never replaced, so redacting already-redacted text changes nothing.
-Output should never hold one, since a write swaps markers back before anything reaches the daemon, but a
-second pass used to replace each marker with a marker of it, which could not be swapped back, and store it
-as a discovered value against the budget.  A candidate overlapping one is cut to the parts outside it,
+Output should never hold one, since a write swaps markers back before anything reaches the daemon, but
+replacing one would leave a marker that can never swap back.  A candidate overlapping one is cut to the
+parts outside it,
 and a part with no letter or digit is dropped.  A marker-shaped string that does not read back under the
 current key is ordinary text.
 

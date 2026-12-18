@@ -1599,6 +1599,28 @@ def test_fetch_path_pulls_a_remote_file_directly(tmp_path):
     assert not host.ran("tar -cf")  # a file never goes through the tar path
 
 
+def test_read_file_reads_a_remote_file_into_memory_without_writing_here(monkeypatch):
+    # Nothing lands on this host, so the in-container host-writable guard must not be reached: a server
+    # in a container reading its own scratch output has no bind mount to write it to.
+    from docker_mcp.tools import _ssh_proxy
+
+    monkeypatch.setattr(_ssh_proxy, "assert_host_writable", lambda path: pytest.fail("wrote to this host"))
+    host = ScriptedHost()
+    remote_path = f"{ScriptedHost._STAGE_ROOT}/fetch1"
+    host.sftp.remote_files[remote_path] = b'{"report": true}'
+    with _staging(host) as session:
+        assert session.file_size(remote_path) == 16
+        assert session.read_file(remote_path) == b'{"report": true}'
+
+
+def test_file_size_is_none_when_the_command_wrote_nothing():
+    host = ScriptedHost()
+    remote_path = f"{ScriptedHost._STAGE_ROOT}/fetch1"
+    host.sftp.missing.add(remote_path)
+    with _staging(host) as session:
+        assert session.file_size(remote_path) is None
+
+
 def test_fetch_path_pulls_a_remote_directory_via_tar(tmp_path):
     remote_path = f"{ScriptedHost._STAGE_ROOT}/fetch1"
     host = ScriptedHost(

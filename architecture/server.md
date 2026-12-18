@@ -153,12 +153,10 @@ wait bounded in the same way.
 
 ### Results too large for one reply
 
-A client does not show a large result: Claude Code saves any text result over 50,000 characters to a file in
-place of showing it, whatever `MAX_MCP_OUTPUT_TOKENS` is set to (measured through this server: 49,650
-characters arrived inline, 52,200 did not).  Captured CLI output is also capped at `MAX_CLI_OUTPUT_BYTES`, so
-a large document arrives cut off.  `_results.py` holds what a tool needs to return such a result anyway, and
-`scout_sbom`, `scout_cves` and `scout_compare` are its users.  The pattern is a summary by default, and
-`verbose=True` for compact items, paged:
+A client does not show a large result: past a size limit of its own it sets the result aside rather than
+showing it.  Captured CLI output is also capped at `MAX_CLI_OUTPUT_BYTES`, so a large document arrives cut
+off.  `_results.py` holds what a tool needs to return such a result anyway.  The pattern is a summary by
+default, and `verbose=True` for compact items, paged:
 
 1. **Capture.** For CLI output past the capture cap, have the subcommand write a file and run it with
    `run_docker_to_file`, putting `OUTPUT_PATH` where the path goes.  It runs locally or on the `ssh://` host as
@@ -173,14 +171,15 @@ a large document arrives cut off.  `_results.py` holds what a tool needs to retu
 4. **Page.** Build the call's identity with `call_identity(<tool>, <every argument but cursor>)`.  With a
    `cursor`, return `next_page(call, cursor)` before running anything; otherwise return
    `first_page(call, header, items, host=host)`.  Pages are sized by the redacted text, to
-   `PAGE_BUDGET_CHARS`; a result that does not fit one page is kept in `RESULTS` (64 MiB of serialised JSON
-   in total, least recently read evicted first, dropped after 15 idle minutes), so every page comes from one
-   run.  A cursor is refused for a call with any other argument changed.
+   `PAGE_BUDGET_CHARS`; a result that does not fit one page is kept in `RESULTS` (bounded by
+   `STORE_CAP_CHARS`, least recently read evicted first, dropped after `IDLE_EXPIRY_SECONDS` unread), so
+   every page comes from one run.  A cursor is refused for a call with any other argument changed.
 5. **Return the original, not the redacted copy.**  The wire redacts every result on its way out and stays the
    one place that decides what the client receives; the redactor leaves its own markers alone, so a copy
    returned by mistake would come out unchanged, but the work would be done twice.
 6. **Describe it.**  The docstring says what the default result holds, what `verbose` adds, how to pass
-   `next_cursor` back, and that a result is kept 15 minutes after its last read.
+   `next_cursor` back, and how long a result is kept after its last read, which
+   `tests/test_results.py` holds to `IDLE_EXPIRY_SECONDS` for every tool taking a `cursor`.
 
 ## MCP resources
 
