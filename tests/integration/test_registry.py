@@ -7,11 +7,10 @@ import httpx
 import pytest
 
 from docker_mcp.exceptions import RemoteFailureError
-
 from docker_mcp.tools.registry import (
-    hub_tags,
     hub_rate_limit,
     hub_repo_info,
+    hub_tags,
     registry_image_config,
     registry_manifest,
     registry_tags,

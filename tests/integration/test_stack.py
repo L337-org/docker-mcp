@@ -6,8 +6,8 @@ import uuid
 
 import pytest
 
-from docker_mcp.tools.system import _get_client, system_info, system_wait
 from docker_mcp.tools.stack import stack_deploy, stack_list, stack_ps, stack_remove, stack_services
+from docker_mcp.tools.system import _get_client, system_info, system_wait
 
 # A minimal stack: one alpine service that sleeps. `deploy.replicas` is what makes it a swarm service.
 # Give every service here `init: true`: `sleep` as PID 1 ignores SIGTERM, so without an init every

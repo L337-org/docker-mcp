@@ -109,6 +109,7 @@ Each file maps to one Docker SDK domain (or, for CLI-only and registry-only feat
 | `docker_mcp/tools/_ssh_proxy.py` | Per-call paramiko proxy (dial-stdio) plus the remote-exec and file-staging primitives, so CLI-backed tools reach `ssh://` daemons without a system `ssh` binary (private) | - |
 | `docker_mcp/tools/_utils.py` | Shared helpers (private) | - |
 | `docker_mcp/tools/_labels.py` | Provenance labels stamped on created resources (private) | - |
+| `docker_mcp/tools/_results.py` | Results too large for one reply: output through a file, search filters, paging from memory (private) | - |
 | `docker_mcp/tools/system.py` | `DockerClient` - connection and low-level client | docker-py |
 | `docker_mcp/tools/containers.py` | Container lifecycle and management | docker-py |
 | `docker_mcp/tools/images.py` | Image pull, build, push, inspect | docker-py |
@@ -149,6 +150,36 @@ docker-py's blocking calls: `container_run` waits through `system_wait`'s own co
 
 A new exception needs the same case: a quick run-and-answer that would otherwise take several calls, with the
 wait bounded in the same way.
+
+### Results too large for one reply
+
+A client does not show a large result: past a size limit of its own it sets the result aside rather than
+showing it.  Captured CLI output is also capped at `MAX_CLI_OUTPUT_BYTES`, so a large document arrives cut
+off.  `_results.py` holds what a tool needs to return such a result anyway.  The pattern is a summary by
+default, and `verbose=True` for compact items, paged:
+
+1. **Capture.** For CLI output past the capture cap, have the subcommand write a file and run it with
+   `run_docker_to_file`, putting `OUTPUT_PATH` where the path goes.  It runs locally or on the `ssh://` host as
+   `should_remote_exec` decides, reads the file (refusing past `MAX_OUTPUT_FILE_BYTES`) and removes it before
+   returning.  It does not raise on a non-zero exit; a parsed-query tool then calls `raise_on_cli_failure`.
+2. **Reduce.** Parse the output into compact items, keeping only fields an agent can act on.  A field a
+   filter searches but the reply should not carry (sbom's file paths) can ride along and be dropped after
+   filtering.
+3. **Filter.** `keep_matching(items, [(needle, values), ...], host=host)`: case-insensitive substring
+   matches, judged on each item's redacted copy so a filter cannot probe a redacted value.  It returns the
+   originals.
+4. **Page.** Build the call's identity with `call_identity(<tool>, <every argument but cursor>)`.  With a
+   `cursor`, return `next_page(call, cursor)` before running anything; otherwise return
+   `first_page(call, header, items, host=host)`.  Pages are sized by the redacted text, to
+   `PAGE_BUDGET_CHARS`; a result that does not fit one page is kept in `RESULTS` (bounded by
+   `STORE_CAP_CHARS`, least recently read evicted first, dropped after `IDLE_EXPIRY_SECONDS` unread), so
+   every page comes from one run.  A cursor is refused for a call with any other argument changed.
+5. **Return the original, not the redacted copy.**  The wire redacts every result on its way out and stays the
+   one place that decides what the client receives; the redactor leaves its own markers alone, so a copy
+   returned by mistake would come out unchanged, but the work would be done twice.
+6. **Describe it.**  The docstring says what the default result holds, what `verbose` adds, how to pass
+   `next_cursor` back, and how long a result is kept after its last read, which
+   `tests/test_results.py` holds to `IDLE_EXPIRY_SECONDS` for every tool taking a `cursor`.
 
 ## MCP resources
 

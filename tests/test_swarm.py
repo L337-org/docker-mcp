@@ -4,13 +4,13 @@ import pytest
 
 from docker_mcp.exceptions import RemoteFailureError
 from docker_mcp.tools.swarm import (
-    swarm_join_tokens,
-    swarm_unlock_key,
     swarm_init,
-    swarm_join,
-    swarm_leave,
     swarm_inspect,
+    swarm_join,
+    swarm_join_tokens,
+    swarm_leave,
     swarm_unlock,
+    swarm_unlock_key,
     swarm_update,
 )
 

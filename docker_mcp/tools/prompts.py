@@ -564,18 +564,19 @@ def audit_image_cves(image: str) -> str:
         f"Audit `{image}` for known vulnerabilities using Docker Scout:\n"
         f'1. Call `scout_quickview(image="{image}")` first to get a one-screen summary of total CVE counts '
         f"by severity. Stop here if everything is `0` and the user just needs reassurance.\n"
-        f'2. Call `scout_cves(image="{image}", only_severity=["critical", "high"], only_fixed=True)` to '
-        f"list actionable CVEs (high+critical with a fix available). Ignore lower-severity findings unless "
-        f"the user asks for them.\n"
+        f'2. Call `scout_cves(image="{image}", only_severity=["critical", "high"], only_fixed=True, '
+        f"verbose=True)` to list actionable CVEs (high+critical with a fix available), most severe first. "
+        f"Ignore lower-severity findings unless the user asks for them. If the reply has a `next_cursor`, "
+        f"pass it back as `cursor` with the same arguments for the rest.\n"
         f'3. Call `scout_cves(image="{image}", only_severity=["critical", "high"], ignore_base=True)` to '
-        f"separate CVEs introduced by the application image from those inherited from the base. CVEs that "
-        f"only appear in the unfiltered call are base-image issues - the right fix is a base bump, not a "
-        f"package patch.\n"
+        f"separate CVEs introduced by the application image from those inherited from the base: the counts "
+        f"it drops are base-image issues, for which the right fix is a base bump, not a package patch.\n"
         f"4. For each remaining CVE, report the package, installed version, fixed version, and CVE ID. "
         f"Recommend the smallest patch that addresses the high-priority findings.\n"
         f"Note: `scout_quickview` and `scout_cves` need `docker login` on the host that runs the CLI, even "
-        f'for a public image. Without it the call returns a non-zero exit with "Log in with your Docker ID" '
-        f"in `raw`: report that the host is not logged in, not a result for the image."
+        f'for a public image. Without it `scout_cves` fails with "Log in with your Docker ID" in its error and '
+        f"`scout_quickview` returns it in `raw`: report that the host is not logged in, not a result for the "
+        f"image."
     )
 
 
@@ -593,11 +594,12 @@ def compare_image_versions(old_image: str, new_image: str) -> str:
     return (
         f"Compare `{old_image}` against `{new_image}` and report the security delta:\n"
         f'1. Call `scout_compare(image="{new_image}", to="{old_image}", ignore_unchanged=True, '
-        f'only_severity=["critical", "high"])` to get the CVE diff filtered to actionable severities.\n'
+        f'only_severity=["critical", "high"], verbose=True)` to get the CVE diff filtered to actionable '
+        f"severities, one item per changed package with the CVEs it added or removed. If the reply has a "
+        f"`next_cursor`, pass it back as `cursor` with the same arguments for the rest.\n"
         f"2. Categorize the diff into:\n"
-        f"   - Resolved CVEs (present in old, absent in new)\n"
-        f"   - New CVEs (absent in old, present in new) - these are regressions worth flagging\n"
-        f"   - Carried-forward CVEs (unchanged)\n"
+        f"   - Resolved CVEs (`change` is `removed`: present in old, absent in new)\n"
+        f"   - New CVEs (`change` is `added`: absent in old, present in new) - regressions worth flagging\n"
         f"3. If there are new high/critical CVEs in the candidate, recommend whether to proceed, hold, "
         f"or wait for a base-image refresh. Use `scout_recommendations` to check whether a different "
         f"base tag would resolve them.\n"
@@ -621,8 +623,10 @@ def recommend_base_image(image: str) -> str:
         f"Distinguish `refresh` recommendations (same major/minor, newer patches) from `update` "
         f"recommendations (a different major/minor release).\n"
         f'2. For each viable candidate base, call `scout_compare(image=<candidate>, to="{image}", '
-        f'only_severity=["critical", "high"])` to confirm it actually resolves more CVEs than it '
-        f"introduces. A refresh that fixes 3 highs and introduces 4 is not progress.\n"
+        f'only_severity=["critical", "high"])` and read `vulnerability_change` to confirm it actually '
+        f"resolves more CVEs than it introduces. A refresh that fixes 3 highs and introduces 4 is not "
+        f"progress. For the chosen candidate, repeat the call with `verbose=True` (passing `next_cursor` "
+        f"back as `cursor` while there is one) to name the CVEs it resolves and introduces.\n"
         f"3. Verify the candidate exists on the registry and supports the platforms you build for: call "
         f"`buildx_imagetools_inspect(image=<candidate>, raw=True)` (which accepts a full ref like "
         f"`python:3.13-slim`) and check the platforms list in the returned manifest. Avoid "
@@ -841,7 +845,8 @@ def investigate_disk_usage() -> str:
         "2. If Images dominate: call `image_list` and sort by size. For the largest, call "
         "`image_history` to see which layers are heavy (a fat `COPY`, an un-cleaned package cache) and "
         "whether several images share base layers (so the on-disk cost is less than the sum of sizes).\n"
-        "3. If Build Cache dominates: call `buildx_du(verbose=True)` for the cache breakdown. This is invisible to "
+        "3. If Build Cache dominates: call `buildx_du(verbose=True)` for the cache records, passing `next_cursor` "
+        "back as `cursor` while there is one. This is invisible to "
         "`image_prune` alone and is reclaimable with `buildx_prune`, or `image_prune(build_cache=True)`.\n"
         "4. If Local Volumes dominate: call `volume_list` and cross-reference with `container_list"
         "(all=True)` to spot dangling volumes no container references - but do NOT assume a dangling "

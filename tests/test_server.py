@@ -19,21 +19,19 @@ import docker_mcp._hosts as _hosts
 from docker_mcp._hosts import parse_registry
 from docker_mcp.exceptions import HostGuardError
 from docker_mcp.server import (
+    _NO_DOMAIN_TOOLS,
+    _SCHEMA_NAME_MAPS,
     ALWAYS_ON_DOMAINS,
     TOOL_CATEGORIES,
     TRANSLATES_FAILURES,
-    _NO_DOMAIN_TOOLS,
-    _SCHEMA_NAME_MAPS,
     ToolCategory,
     _annotations_for,
     _apply_host_schema,
-    build_instructions,
     _domain_enabled,
     _domain_for,
     _enforce_host_guard,
     _host_guard_needed,
     _parse_domains,
-    query_catalog,
     _prompt_registry,
     _seen_tool_names,
     _should_register,
@@ -41,7 +39,9 @@ from docker_mcp.server import (
     _title_for,
     _tool_registry,
     _wrap_with_host_guard,
+    build_instructions,
     mcp,
+    query_catalog,
     tool_catalog,
 )
 
@@ -1351,15 +1351,8 @@ _EXPECTED_ENUMS = {
     "network_create": {"scope": ["local", "global", "swarm"]},
     "network_inspect": {"scope": ["local", "global", "swarm"]},
     "stack_deploy": {"resolve_image": ["always", "changed", "never"]},
-    "scout_cves": {
-        "format": ["packages", "sarif", "spdx", "gitlab", "markdown", "sbom"],
-        "only_severity": ["critical", "high", "medium", "low", "unspecified"],
-    },
-    "scout_compare": {
-        "format": ["json", "markdown", "text"],
-        "only_severity": ["critical", "high", "medium", "low", "unspecified"],
-    },
-    "scout_sbom": {"format": ["list", "json", "spdx", "cyclonedx"]},
+    "scout_cves": {"only_severity": ["critical", "high", "medium", "low", "unspecified"]},
+    "scout_compare": {"only_severity": ["critical", "high", "medium", "low", "unspecified"]},
 }
 
 
@@ -1882,6 +1875,8 @@ DELIBERATE_CRASHES = {
     ("tools/_ssh_proxy.py", "parse_ssh_url"): 2,
     # Negative max_bytes: internal misuse.
     ("tools/_utils.py", "join_bounded"): 1,
+    # An argv without exactly one output-path placeholder: internal misuse of `run_docker_to_file`.
+    ("tools/_results.py", "_with_output_path"): 1,
     # `SystemExit` on a malformed DOCKER_MCP_SERVER_HOSTS, raised at import before any tool is
     # registered. It ends the process rather than answering a caller; there is no client to tell.
     ("_hosts.py", "load"): 1,

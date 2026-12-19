@@ -1,12 +1,16 @@
 import contextlib
+import json
 import pathlib
 from typing import Any
 from unittest.mock import patch
 
 import pytest
 
+from docker_mcp._json_text import compact_json
 from docker_mcp.exceptions import CapabilityError, RemoteFailureError, ToolInputError, ToolRefusalError
+from docker_mcp.tools import _results
 from docker_mcp.tools._cli import CliResult
+from docker_mcp.tools._results import PAGE_BUDGET_CHARS
 from docker_mcp.tools.buildx import (
     buildx_bake,
     buildx_build,
@@ -360,7 +364,14 @@ def test_buildx_du_on_an_empty_cache_reports_zero_records():
         assert buildx_du() == {"Total": "0B", "Reclaimable": "0B", "Records": 0}
 
 
-def test_buildx_du_verbose_adds_every_record_in_one_call():
+@pytest.fixture
+def _empty_store():
+    _results.RESULTS.clear()
+    yield
+    _results.RESULTS.clear()
+
+
+def test_buildx_du_verbose_adds_the_records_to_the_totals(_empty_store):
     records = '{"ID":"abc","Size":"1MB"}\n{"ID":"def","Size":"2MB"}\n'
     with patch("docker_mcp.tools.buildx.run_docker", side_effect=[_ok(_DU_TABLE), _ok(records)]) as run:
         result = buildx_du(verbose=True, builder="builder-x")
@@ -368,14 +379,41 @@ def test_buildx_du_verbose_adds_every_record_in_one_call():
         ["buildx", "du", "--builder", "builder-x"],
         ["buildx", "du", "--format", "{{json .}}", "--builder", "builder-x"],
     ]
-    assert result["Total"] == "6.306GB" and result["Records"] == 3
-    assert result["Items"] == [{"ID": "abc", "Size": "1MB"}, {"ID": "def", "Size": "2MB"}]
+    assert result["Total"] == "6.306GB" and result["Records"] == 3 and result["truncated"] is False
+    assert result["items"] == [{"ID": "abc", "Size": "1MB"}, {"ID": "def", "Size": "2MB"}]
+    assert (result["total"], result["offset"], result["next_cursor"]) == (2, 0, None)
 
 
-def test_buildx_du_verbose_drops_a_record_cut_off_by_the_output_cap():
+def test_buildx_du_verbose_pages_records_too_many_for_one_reply_from_one_run(_empty_store):
+    # A builder in use holds hundreds of records; every page comes from the one listing, within budget.
+    records = "".join(json.dumps({"ID": f"rec{n:04}", "Description": "x" * 300}) + "\n" for n in range(400))
+    with patch("docker_mcp.tools.buildx.run_docker", side_effect=[_ok(_DU_TABLE), _ok(records)]) as run:
+        pages = [buildx_du(verbose=True)]
+        while pages[-1]["next_cursor"]:
+            pages.append(buildx_du(verbose=True, cursor=pages[-1]["next_cursor"]))
+    assert run.call_count == 2 and len(pages) > 1
+    assert all(len(compact_json(page)) <= PAGE_BUDGET_CHARS for page in pages)
+    assert [item["ID"] for page in pages for item in page["items"]] == [f"rec{n:04}" for n in range(400)]
+
+
+def test_buildx_du_refuses_a_cursor_without_verbose():
+    with pytest.raises(ToolInputError, match="verbose=True"):
+        buildx_du(cursor="abc.1")
+
+
+def test_buildx_du_refuses_a_cursor_from_another_builder(_empty_store):
+    records = "".join(json.dumps({"ID": f"rec{n:04}", "Description": "x" * 300}) + "\n" for n in range(400))
+    with patch("docker_mcp.tools.buildx.run_docker", side_effect=[_ok(_DU_TABLE), _ok(records)]):
+        cursor = buildx_du(verbose=True)["next_cursor"]
+    with pytest.raises(ToolInputError, match="different arguments"):
+        buildx_du(verbose=True, cursor=cursor, builder="other")
+
+
+def test_buildx_du_verbose_says_when_the_output_cap_cut_the_records_short(_empty_store):
     cut = CliResult(returncode=0, stdout='{"ID":"abc"}\n{"ID":"de', stderr="", truncated=True)
     with patch("docker_mcp.tools.buildx.run_docker", side_effect=[_ok(_DU_TABLE), cut]):
-        assert buildx_du(verbose=True)["Items"] == [{"ID": "abc"}]
+        result = buildx_du(verbose=True)
+    assert result["items"] == [{"ID": "abc"}] and result["truncated"] is True
 
 
 @pytest.mark.parametrize("verbose", [False, True])
