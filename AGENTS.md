@@ -516,6 +516,6 @@ commit message - not a way to turn a red test green. The number exists to force 
 
 - Read `.agents/policy/review-context.md` always - these apply to every activity.
 - Read `.agents/policy/testing.md` when writing or running tests, or adding behaviour that needs them.
-- Read `.agents/policy/architecture.md` when changing module structure, public surface, docstrings, generated files, deprecation, or log levels.
+- Read `.agents/policy/architecture.md` when changing module structure, public surface, a tool's results, errors or parameters, docstrings, generated files, deprecation, or log levels.
 
 <!-- END GENERATED -->
