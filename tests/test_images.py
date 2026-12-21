@@ -278,12 +278,10 @@ def test_image_import_omits_unset_optionals_so_the_sdk_defaults_apply():
     api.import_image_from_url.assert_called_once_with("https://example.invalid/rootfs.tar")
 
 
-def test_image_import_from_image_uses_the_from_image_call():
-    with _patch() as mock_client:
-        api = mock_client.return_value.api
-        api.import_image_from_image.return_value = '{"status":"sha256:def"}'
-        image_import(from_image="scratch", repository="myorg/base")
-    api.import_image_from_image.assert_called_once_with("scratch", repository="myorg/base")
+def test_image_import_has_no_from_image_source():
+    # The Engine treats an import from an image as a pull: `repository` is ignored and `tag` is
+    # applied to the source, so the parameter was removed rather than kept misleading.
+    assert "from_image" not in inspect.signature(image_import).parameters
 
 
 def test_image_import_from_file_forwards_the_expanded_path(tmp_path):
@@ -320,7 +318,7 @@ def test_image_import_refuses_a_from_file_path_that_is_not_a_readable_file(tmp_p
     [
         {},
         {"data": b"rootfs", "from_url": "https://example.invalid/rootfs.tar"},
-        {"from_file": "/tmp/rootfs.tar", "from_image": "scratch"},
+        {"from_file": "/tmp/rootfs.tar", "from_url": "https://example.invalid/rootfs.tar"},
     ],
 )
 def test_image_import_requires_exactly_one_source(kwargs):

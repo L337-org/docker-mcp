@@ -429,7 +429,6 @@ def image_import(  # noqa: DOC101,DOC103,DOC501,DOC503
     from_file: str | None = None,
     data: bytes | None = None,
     from_url: str | None = None,
-    from_image: str | None = None,
     changes: list | None = None,
     host: str | None = None,
 ) -> str:
@@ -442,10 +441,10 @@ def image_import(  # noqa: DOC101,DOC103,DOC501,DOC503
     came from somewhere else: a `container_export` archive, a distro base tarball, a VM image dump.
     The result has an empty config - no `CMD`/`ENTRYPOINT`/`ENV` - unless you supply `changes`, so an
     imported image is usually not runnable until you set at least a command. Pass exactly one source
-    (`from_file`, `data`, `from_url` or `from_image`). `from_url` and `from_image` are fetched by the
-    *daemon*, `from_file`/`data` are read here and uploaded. Like every image-creating tool it stamps
-    no provenance labels, and here a caller cannot add one either: the Engine's import call accepts
-    no labels field, and `changes` does not cover `LABEL`.
+    (`from_file`, `data` or `from_url`). `from_url` is fetched by the *daemon*, `from_file`/`data` are
+    read here and uploaded. To give an existing image another name, use `image_tag`. Like every
+    image-creating tool it stamps no provenance labels, and here a caller cannot add one either: the
+    Engine's import call accepts no labels field, and `changes` does not cover `LABEL`.
 
     Args:
         repository: Repository name to give the new image, e.g. "myorg/rootfs"; may include a tag (`myorg/rootfs:v1`),
@@ -456,7 +455,6 @@ def image_import(  # noqa: DOC101,DOC103,DOC501,DOC503
         data: Rootfs tarball contents in band (base64-encoded by MCP, so prefer `from_file` for anything but small
             archives)
         from_url: URL the daemon fetches the tarball from
-        from_image: Name of an existing image to import from, like a Dockerfile `FROM`
         changes: Dockerfile instructions applied to the new image, e.g. ['CMD ["/bin/sh"]']; only CMD, ENTRYPOINT, ENV,
             EXPOSE, ONBUILD, USER, VOLUME and WORKDIR are supported. Parsed as real Dockerfile syntax, so shell form is
             wrapped exactly as a Dockerfile would wrap it (`CMD /bin/sh` is stored as `["/bin/sh","-c","/bin/sh"]`) -
@@ -466,11 +464,11 @@ def image_import(  # noqa: DOC101,DOC103,DOC501,DOC503
         str: The daemon's raw newline-delimited JSON progress records; the final record carries the new image id as its
             `status`
     """
-    sources = {"from_file": from_file, "data": data, "from_url": from_url, "from_image": from_image}
+    sources = {"from_file": from_file, "data": data, "from_url": from_url}
     supplied = [name for name, value in sources.items() if value is not None]
     if len(supplied) != 1:
         raise ToolInputError(
-            "Pass exactly one of `from_file`, `data`, `from_url` or `from_image` "
+            "Pass exactly one of `from_file`, `data` or `from_url` "
             f"(got {', '.join(supplied) if supplied else 'none'})."
         )
     # A bare `tag` is refused rather than forwarded: the Engine returns early when `repo` is empty
@@ -503,7 +501,9 @@ def image_import(  # noqa: DOC101,DOC103,DOC501,DOC503
             "silently replace it; drop one of them."
         )
 
-    # The high-level ImageCollection has no import; these four are the documented low-level calls.
+    # The high-level ImageCollection has no import; these three are the documented low-level calls.
+    # There is no `from_image` source: the Engine treats it as a pull, ignoring `repository` and
+    # applying `tag` to the source image, so it never did what an import implies.
     api = _get_client(host).api
     common = drop_none(repository=repository, tag=tag, changes=changes)
     if from_file is not None:
@@ -523,9 +523,7 @@ def image_import(  # noqa: DOC101,DOC103,DOC501,DOC503
         return api.import_image_from_file(str(path), **common)
     if data is not None:
         return api.import_image_from_data(data, **common)
-    if from_url is not None:
-        return api.import_image_from_url(from_url, **common)
-    return api.import_image_from_image(cast(str, from_image), **common)
+    return api.import_image_from_url(cast(str, from_url), **common)
 
 
 @tool()

@@ -65,7 +65,6 @@ ARGUMENTS: dict[str, Kind] = {
             "builder",
             "container",
             "docker_host",
-            "from_image",
             "hostname",
             "id_or_name",
             "image",
