@@ -16,7 +16,7 @@ _when writing or running tests, or adding behaviour that needs them_
 - **TE.3.3** An integration test MUST skip cleanly when its dependency is absent, rather than failing.
 - **TE.3.4** Both the default and the integration suite MUST be runnable with a single documented command.
 - **TE.4.1** You MUST NOT treat a green fully-mocked suite as evidence that a feature works, because a mock can encode exactly the same misunderstanding as the code.
-- **TE.4.2** You MUST exercise at least one path through the real thing - the real package installed, the real binary invoked, the real service connected to - before believing a feature works.
+- **TE.4.2** You MUST exercise at least one path through the real thing - the real package installed, the real binary invoked, the real service connected to, and for a tool a model calls, the protocol layer as a client calls it - before believing a feature works.
 - **TE.4.3** Where a test substitutes a collaborator, you MUST NOT read the result as evidence about that collaborator's own behaviour: its overrides never execute, so the test asserts what the caller asked for and never what the callee did, and coverage counts the calling line either way.
 - **TE.5.1** You MUST cover the failure paths of new behaviour as well as the happy path: malformed input, absent dependency, permission denied, timeout, partial result.
 - **TE.5.2** You MUST assert what a failure says, not only that it happened, because an error path asserted only by exception type passes while its message is useless to whoever hits it.

@@ -1,6 +1,6 @@
 # Architecture
 
-_when changing module structure, public surface, docstrings, generated files, deprecation, or log levels_
+_when changing module structure, public surface, a tool's results, errors or parameters, docstrings, generated files, deprecation, or log levels_
 
 - **DK.12.1** You MUST NOT treat the size limit as a risk of losing an instruction; the advisory threshold drives a notice only, and the file is still loaded in full with nothing truncated.
 - **DK.12.3** You MUST decide what stays per sentence, by asking whether it is an instruction or an explanation; instructions stay whatever the file then measures, and explanation moves.
@@ -102,6 +102,29 @@ _when changing module structure, public surface, docstrings, generated files, de
 - **AC.7.1** Where the product can be reduced, the reduction MUST remove capabilities from the advertised surface entirely, MUST apply consistently across every kind of exposed object, and MUST be inspectable at runtime.
 - **AC.8.1** A model-facing parameter MUST NOT be given a deprecation window or a transitional alias, because the consumer fetches the schema at the start of every session and holds no stored copy, so the alias costs context on every session to cover a window shorter than one conversation.
 - **AC.8.2** Before adding an alias anywhere you MUST ask whether the caller persists; where it does, the ordinary deprecation rules apply unchanged, because this is an exception for one kind of consumer rather than a relaxation of them.
+- **AC.8.3** Changing what a model-facing tool returns by default MUST NOT be treated as a breaking change needing a deprecation window, because the consumer holds no stored copy of the result's shape.
 - **AC.9.1** A parameter typed as a sequence MUST have its type checked at the boundary, because a string satisfies that type and iterates per character, so a single value arrives as a list of letters and fails somewhere unrelated.
-- **AC.9.2** A boundary rejection MUST raise the project's own parameter error naming the parameter and what was expected, rather than letting the value travel further in.
+- **AC.9.2** A boundary rejection MUST raise the project's own parameter error naming the parameter and the values or forms it accepts, rather than letting the value travel further in.
+- **AC.9.3** An argument name the tool does not define MUST be rejected, because many frameworks drop it silently and the call runs with defaults.
+- **AC.9.4** Where a parameter takes a value the underlying tool's documentation describes, such as a time or a size, the documented forms MUST be accepted and converted in one place, and a free-form value passed to the system underneath MUST be validated against what that system accepts before it is sent.
+- **AC.10.1** A tool's default result MUST answer what the tool is usually called for in one call, including the next thing the consumer would ask when that is cheap to include, and for an action that does not block, the wait for it MUST return the outcome.
+- **AC.10.2** A default result MUST carry only what its purpose uses: no empty or placeholder values, identifiers in their short form, and a field the source did not fill filled or omitted, never returned empty as though it were the answer.
+- **AC.10.3** Detail for a less common purpose MUST be reachable through a named option for each kind of detail, with one option returning the raw document, so nothing becomes unreachable.
+- **AC.10.4** A result MUST be in the form the consumer can use directly: computed figures rather than counters, words rather than enum codes, structured data rather than a CLI table, text rather than markup, and an object rather than a string of serialised JSON.
+- **AC.10.5** A kind of value MUST have one format across the product, and a kind of object SHOULD have one summary shape shared by every tool that returns it.
+- **AC.10.6** Every tool MUST declare an output schema and validate its result against it before returning, and the result's text MUST carry the whole result as compact serialised JSON as well, because some clients show the model only the structured content and others only the text.
+- **AC.10.7** A result reduced by a default filter or limit MUST say what it left out, and where the product acts on several targets, a result MUST name the one it came from.
+- **AC.10.8** An error MUST carry the operation, the inputs that identify it and the cause verbatim, and MUST NOT carry request URLs or stack traces.
+- **AC.11.1** Where a product redacts credentials from what it returns, only the operator's configuration MAY relax that, and no parameter the consumer sets MAY reach a redacted value, because a model sets whatever a task seems to need and injected text can ask it to.
+- **AC.12.1** A failed operation MUST set the protocol's error flag, carrying in the error any output useful for diagnosis, and a stream from the system underneath MUST be read for its error entries, which fail the call; a status field or a line inside a successful result MUST NOT be the only report of a failure.
+- **AC.13.1** A tool that returns objects MUST let the consumer choose which fields come back, and a list tool MUST select items by their common attributes as named parameters.
+- **AC.13.2** A tool returning long text MUST be able to return only the parts that match, applied before paging and before any size cap.
+- **AC.13.3** A parameter for one idea MUST have one name, type and meaning across the product, one name MUST NOT carry two meanings, and the product MUST list its standard parameters in one place.
+- **AC.14.1** Every registered tool MUST be exercised by a test that calls it through the protocol layer as a client does, and a test MUST fail when a registered tool has no such case.
+- **AC.14.2** Each such case MUST assert that the result carries what the purpose needs and stays under a recorded ceiling for size and empty values, that a failure sets the error flag with a message naming the operation and cause, that a claim the description makes about resulting state holds, and that the safety hint matches what the tool does; the same test MUST check that every tool and parameter a prompt or the router names is registered.
+- **AC.14.3** Rules about results and parameters SHOULD be implemented once in shared code and asserted by that test, rather than applied tool by tool.
+- **AC.14.4** A change to a default result SHOULD be measured with an agent running a fixed set of tasks before and after, counting calls, turns, rejected calls and tokens carried.
+- **AC.15.1** A surface for a model consumer SHOULD be designed around the tasks it performs, and a common task that takes several primitive calls SHOULD have a tool of its own.
+- **AC.15.2** A tool MUST be named and described for its purpose rather than its route; where several commands or interfaces can serve one purpose, one tool's options MUST choose between them.
+- **AC.15.3** A tool MUST keep the outcome its purpose promises whichever route it takes, or its result MUST say what it produced and where; a route that changes what the consumer gets MUST be used only when no other can do the job, and the description and the result MUST both say when it is.
 

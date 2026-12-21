@@ -9,11 +9,13 @@ _always - these apply to every activity_
 - **VE.9.1** Before writing or changing code that calls an external SDK, you MUST verify the method, its exact signature, its parameter names and its return type against the documentation for the version in use, or against the installed artefact itself.
 - **VE.9.2** You MUST NOT assume a method exists because it sounds plausible, and MUST NOT infer it from a similar method elsewhere in the same library.
 - **VE.9.3** Where you cannot confirm it, you MUST say so and MUST NOT use it.
-- **VE.9.4** Where a high-level convenience API does not cover an operation, you SHOULD drop to the documented lower-level API deliberately and verify it the same way, rather than inventing a plausible high-level call.
-- **VE.9.5** Where the same library is used repeatedly, the check SHOULD be a written procedure invoked before touching SDK-calling code, rather than an act of discipline each time.
+- **VE.12.1** You MUST present every issue found while testing or verifying to the owner plainly in the conversation, whether or not it relates to what was being tested.
+- **VE.12.2** You MUST NOT adjust a test, fixture, configuration, limit or analysis so that an issue stops showing, unless the issue has been presented first.
+- **VE.12.3** You MUST NOT treat a comment in code, or a caveat placed under a conclusion, as having reported an issue.
+- **VE.12.4** Where a caveat shows a conclusion is unsupported, you MUST withdraw the conclusion rather than qualify it.
+- **VE.12.5** You MUST still report an issue you fixed in passing.
 - **GB.10.1** You MUST NOT leave a bare at-prefixed name in a pull request title; wrap code-like tokens in backticks or reword.
 - **GB.10.2** You MUST apply the same care to anything else auto-linked in that context, such as a hash followed by a number becoming an issue reference.
-- **GB.10.3** You MUST correct the pull request title as well as the published notes, because regenerating the notes brings the link back; titles stay editable after merge.
 - **GB.11.1** A commit message MUST explain why, especially for a reversal, a workaround, or something verified rather than assumed; a message that only restates the diff is wasted.
 - **DK.1.1** Anything a contributor needs in order to work on the code MUST live in the repository and MUST be updated in the same change rather than afterwards.
 - **DK.1.2** Durable planning and decision records, and anything internal that must not appear in a public repository, MUST live in the wiki.
@@ -40,7 +42,6 @@ _always - these apply to every activity_
 - **DK.10.9** Prose written by an assistant for an assistant that is not itself a product is exempt from the punctuation style only - a repository's own instruction file, its tool-specific mirror, and prompt files the assistant maintains - and remains documentation in every other respect.
 - **DK.10.12** You MUST NOT convert existing text in tests or CI configuration, because a blanket substitution can rewrite a string a test asserts on and change what the product says while CI stays green; new text there follows the style.
 - **DK.10.13** While a standard is still moving you MUST NOT sweep; wait until it has settled and sweep once.
-- **DK.10.14** The prose convention SHOULD be enforced by a non-blocking check rather than a required one, as a deliberate exception to style gates being merge gates, because a quoted external string may legitimately contain a dash and a check that blocks on a legitimate case gets switched off wholesale.
 - **DK.11.1** An assistant-instruction file MUST be treated as project documentation rather than tool configuration: reviewed, versioned, and updated in the same change as the code it describes.
 - **DK.15.2** Where a change makes an existing checklist or convention page wrong, correcting it MUST be part of that change.
 - **DK.15.3** After moving or renaming anything you MUST search for references to it and update them in the same change.
@@ -49,7 +50,7 @@ _always - these apply to every activity_
 - **CS.4.1** You MUST NOT destroy information the caller needs; decide between returning and raising by asking whether the operation produces a result that is still useful when it fails.
 - **CS.4.2** Where it does, you MUST return the whole result including the failure status.
 - **CS.4.3** Where it does not - a parse that failed - you MUST raise, and MUST NOT return an empty value or a sentinel.
-- **CS.4.4** A returned failure MUST be impossible to mistake for success: an explicit status on a distinct result type, never a bare string, an empty collection or a null.
+- **CS.4.4** A returned failure MUST be impossible to mistake for success: an explicit status on a distinct result type, never a bare string, an empty collection or a null; for a model-facing tool, that status is the protocol's error flag.
 - **CS.4.5** The operation's docstring MUST say which of the two it does and what a failure looks like.
 - **CS.5.1** Code MUST raise the project's own exception types across module boundaries rather than bare built-ins.
 - **CS.5.2** A distinction that changes what a caller does MUST get a distinct type; separating a fatal configuration problem from a transient connection problem is the one that consistently earns its keep, because one means stop and the other means retry.

@@ -63,11 +63,10 @@ Checklists:
 3. **Reserving another name.** Add it to `_RESERVED_ENV_NAMES`, `_RESERVED_ENV_PREFIXES` or `_RESERVED_ENV_SUFFIXES` in `_cli.py`, or to the allow-list if the server should pass it through, and a case to `test_names_that_would_change_the_cli_itself_are_reserved` in `tests/test_cli.py`. The README describes the categories and points at the function, so it needs no list kept in step.
 4. **A shell turns out to treat another name specially.** Add it to `SHELL_SPECIAL_NAMES` in `_ssh_proxy.py` and a case to `test_shell_special_names_are_not_sent_by_name` in `tests/test_cli.py`.
 
-## CLI error convention (intentional, do not "unify")
+## CLI error convention
 
-CLI-backed tools follow one of two error styles depending on what they return:
+Every CLI failure sets the protocol error flag, because that flag is what the agent and its client read; a failure reported only inside a successful result reads as success. What the error carries depends on what the tool returns:
 
-- **Action tools** (`compose_up`, `buildx_build`, `context_use`, ...) return the raw `{"returncode", "stdout", "stderr", "truncated"}` dict from `CliResult.to_dict()` and never raise on a non-zero exit - stderr is informative, and the agent decides what to do with a failure.
-- **Parsed-query tools** (`context_list`, `buildx_list`, `buildx_du`, `compose_list`) return a parsed list/dict and therefore *cannot* return a useful partial result on failure - they raise `RemoteFailureError` via `_cli.py:raise_on_cli_failure`. (`compose_ps` and `compose_config` are the sanctioned hybrids: they return the parsed view plus `raw` - callers want both the structure and the CLI's warnings - and never raise. `raw` carries `stdout` only when the CLI failed: on success the parsed view *is* stdout, and returning it twice doubled the reply. The scout tools leave `stdout` out of `raw` always, because their `result` is stdout, parsed or verbatim, whatever the exit code. `CliResult.to_dict(include_stdout=False)` is the switch.)
-
-New CLI tools should pick the style matching their return shape rather than mixing them.
+- **Action tools** (`compose_up`, `buildx_build`, `context_use`, ...) carry the whole `{"returncode", "stdout", "stderr", "truncated"}` dict from `CliResult.to_dict()` in the error, so the failure loses nothing the agent needs to decide what to do.
+- **Parsed-query tools** (`context_list`, `buildx_list`, `buildx_du`, `compose_list`) have no useful partial result on failure, and raise `RemoteFailureError` via `_cli.py:raise_on_cli_failure`.
+- **`compose_ps` and `compose_config`** return the parsed view plus `raw`, because callers want both the structure and the CLI's warnings; on failure, the error carries `raw` with `stdout`. On success the parsed view *is* stdout, so `raw` leaves it out rather than return it twice. The scout tools leave `stdout` out of `raw` always, because their `result` is stdout, parsed or verbatim. `CliResult.to_dict(include_stdout=False)` is the switch.
