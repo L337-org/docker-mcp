@@ -140,9 +140,9 @@ def test_swarm_update_refuses_to_send_an_unguarded_update():
     mock_client.return_value.api.update_swarm.assert_not_called()
 
 
-def test_swarm_inspect():
+def test_swarm_inspect_leaves_out_the_join_tokens():
     swarm = MagicMock()
-    swarm.attrs = {"ID": "swarm1"}
+    swarm.attrs = {"ID": "swarm1", "JoinTokens": {"Worker": "SWMTKN-w", "Manager": "SWMTKN-m"}}
     with _patch() as mock_client:
         mock_client.return_value.swarm = swarm
         assert swarm_inspect() == {"ID": "swarm1"}
