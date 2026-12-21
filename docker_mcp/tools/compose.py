@@ -283,7 +283,8 @@ def compose_logs(  # noqa: DOC101,DOC103
     Fetch a bounded slice of logs from a compose project (never follows).
 
     Bounded and non-following by design, so it always returns promptly. For one container's logs
-    use `container_logs`; for a swarm service use `service_logs`. Log text arrives on `stdout`.
+    use `container_logs`; for a swarm service use `service_logs`. Log text arrives on `stdout`,
+    each line prefixed with the container that wrote it (e.g. `web-1  | `).
     Does not raise on a non-zero CLI exit - inspect `returncode`/`stderr`.
 
     Args:
@@ -298,7 +299,7 @@ def compose_logs(  # noqa: DOC101,DOC103
     Returns:
         dict: {"returncode": int, "stdout": str, "stderr": str, "truncated": bool}
     """
-    args = [*_global_args(files, project_name, None), "logs", "--no-color", "--no-log-prefix"]
+    args = [*_global_args(files, project_name, None), "logs", "--no-color"]
     args.extend(["--tail", str(tail)])
     if since:
         args.extend(["--since", since])
