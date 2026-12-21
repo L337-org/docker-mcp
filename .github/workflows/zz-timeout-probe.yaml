@@ -1,0 +1,34 @@
+name: zz timeout probe
+on: workflow_dispatch
+permissions:
+  contents: read
+jobs:
+  slow:
+    runs-on: ubuntu-latest
+    timeout-minutes: 1
+    strategy:
+      matrix:
+        leg: [a, b]
+    steps:
+      - run: if [ "${{ matrix.leg }}" = a ]; then sleep 120; fi
+  via-cancelled:
+    needs: [slow]
+    if: cancelled()
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - run: echo "cancelled() fired; needs.slow.result=${{ needs.slow.result }}"
+  via-failure-or-cancelled:
+    needs: [slow]
+    if: failure() || cancelled()
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - run: echo "failure()||cancelled() fired; needs.slow.result=${{ needs.slow.result }}"
+  via-needs-result:
+    needs: [slow]
+    if: always() && (contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled'))
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - run: echo "needs-result form fired; needs.slow.result=${{ needs.slow.result }}"
