@@ -92,6 +92,21 @@ def test_network_list():
     assert kwargs["filters"] == {"driver": "bridge"}
 
 
+def test_network_list_leaves_out_the_containers_the_list_call_never_fills():
+    # The Engine's list call returns `Containers` empty even with containers attached.
+    network = MagicMock(attrs={"Name": "appnet", "Containers": {}})
+    with _patch() as mock_client:
+        mock_client.return_value.networks.list.return_value = [network]
+        assert network_list() == [{"Name": "appnet"}]
+
+
+def test_network_list_greedy_keeps_the_containers():
+    network = MagicMock(attrs={"Name": "appnet", "Containers": {"abc": {"Name": "web"}}})
+    with _patch() as mock_client:
+        mock_client.return_value.networks.list.return_value = [network]
+        assert network_list(greedy=True) == [{"Name": "appnet", "Containers": {"abc": {"Name": "web"}}}]
+
+
 def test_list_networks_managed_only_injects_label_filter():
     with _patch() as mock_client:
         mock_client.return_value.networks.list.return_value = []
