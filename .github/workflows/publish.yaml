@@ -605,15 +605,15 @@ jobs:
               echo "$out"; echo "Published to the MCP Registry."; exit 0
             fi
             echo "$out"
-            if printf '%s\n' "$out" | grep -qiE 'does not exist|not found|no such|status (404|429|5[0-9][0-9])'; then
+            if grep -qiE 'does not exist|not found|no such|status (404|429|5[0-9][0-9])' <<<"$out"; then
               echo "::notice::a verified artifact isn't readable yet (attempt $i/$attempts) — waiting 30s for propagation"
               sleep 30; continue
             fi
-            if printf '%s\n' "$out" | grep -qiE 'already exists|duplicate'; then
+            if grep -qiE 'already exists|duplicate' <<<"$out"; then
               echo "::notice::this version is already published to the registry — treating as success (idempotent re-run)"
               exit 0
             fi
-            if printf '%s\n' "$out" | grep -qiE 'status 4[0-9][0-9]|unprocessable|expected length|forbidden|permission'; then
+            if grep -qiE 'status 4[0-9][0-9]|unprocessable|expected length|forbidden|permission' <<<"$out"; then
               echo "::error::MCP Registry rejected the publish (not propagation) — fix server.json / namespace; a retry won't help."
               exit 1
             fi
@@ -723,7 +723,10 @@ jobs:
           # reads downstream as "every tag is missing" and would blame the release for a tooling
           # change. Named version in the log so the next person can see what resolved the digests.
           docker buildx version
-          docker buildx imagetools inspect --help 2>&1 | grep -q -- '--format' || {
+          # Captured first, not piped: grep -q exits at the first match, and under pipefail the
+          # writer's resulting SIGPIPE would fail the check even though the flag is there.
+          help="$(docker buildx imagetools inspect --help 2>&1)"
+          grep -q -- '--format' <<<"$help" || {
             echo "::error::this runner's buildx has no --format on imagetools inspect, so digests cannot be read"
             exit 1
           }
@@ -836,6 +839,7 @@ jobs:
           # Only ${__dirname} can be filled in here; any other placeholder means the manifest
           # expects something this step does not supply, which needs a human rather than a guess.
           for arg in "${cmd[@]}"; do
+            # shellcheck disable=SC2016 # a literal ${ is what this pattern looks for
             case "$arg" in *'${'*)
               echo "::error::manifest.json's launch command has a placeholder this step cannot fill: '$arg'"
               exit 1 ;;
@@ -1089,7 +1093,10 @@ jobs:
   notify:
     # Files (or comments on) a `ci-failure` issue when any job above failed, so a partial release
     # is loud. Skipped jobs downstream of a failure don't mask it: `if: failure()` is true when
-    # anything in the needs chain failed. Silent on cancellation.
+    # anything in the needs chain failed. A cancelled job, including one that hit its
+    # timeout-minutes, files no issue: failure() does not match "cancelled". It is not silent:
+    # report-failures.yaml re-runs a job that got no runner and posts any other cancelled run
+    # to Slack, and filing here too would raise an issue for every missed runner.
     name: File failure issue
     runs-on: ubuntu-latest
     # Files or updates a single issue.

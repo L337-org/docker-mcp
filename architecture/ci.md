@@ -87,13 +87,24 @@ same change. [distribution.md](distribution.md) has the release side.
 A **weekly canary** (`.github/workflows/canary.yaml`, Mondays + dispatch) hunts platform/ecosystem
 drift premerge CI can't see: wheels-only (`--only-binary :all:`) dependency resolution for Intel
 macOS / ARM macOS / Windows against both the repo `pyproject.toml` and the latest published PyPI
-release (the check that would have caught cryptography 49 dropping its x86_64-macOS wheel), plus
-real install smokes of the published package on `macos-latest`, `macos-15-intel` (Intel runner
-label retires Aug 2027), and `windows-latest` - `import docker_mcp` and `uvx docker-mcp-server
---version`. **PRs into main also run the repo-pyproject resolution leg** (the only part that
-exercises PR content), so a dependency change that breaks a platform is caught before merge; the
-published-package legs and issue filing stay schedule/dispatch-only. Failures on unattended runs
-file a deduplicated `ci-failure` + `wf:canary` issue via `.github/actions/file-failure-issue`,
-and a failed scheduled or pull request run is also posted to Slack (above).
+release, plus real install smokes of the published package on `macos-latest` and
+`windows-latest` - `import docker_mcp` and `uvx docker-mcp-server --version`. The resolution check
+resolves each target twice, as a real install would and wheels-only, and fails when the pinned
+versions differ: a wheels-only resolve alone never fails when a dependency's newest release loses
+its wheel, it quietly picks an older release (cryptography 48.x on Intel macOS once 49 dropped
+that wheel). Dependencies known to build from source on a target, and documented as such in the
+README, are listed in the step's `SOURCE_BUILDS_<target>` variable and left out of the comparison.
+Intel macOS has no install smoke: building cryptography there needs OpenSSL 3, and with Homebrew
+building that from source for Intel Macs too the job ran out of time, so a native Intel install is
+untested and the README says so. **PRs into main also run the repo-pyproject resolution
+leg** (the only part that exercises PR content), so a dependency change that breaks a platform is
+caught before merge; the published-package legs and issue filing stay schedule/dispatch-only.
+Failures on unattended runs file a deduplicated `ci-failure` + `wf:canary` issue via
+`.github/actions/file-failure-issue`, and a failed scheduled or pull request run is also posted
+to Slack (above). A cancelled job, including one that hit its timeout, files no issue: it is
+re-run if no runner took it and otherwise posted to Slack. A manually dispatched run is not posted
+to Slack (the shared reporter leaves `workflow_dispatch` out, since whoever started it is
+watching), so a dispatched run whose job times out is reported only in the Actions list: an
+accepted limitation.
 `main()` handles `--version` (print the installed version, exit) before any daemon/network
 contact - the canary's entry-point smoke depends on it.

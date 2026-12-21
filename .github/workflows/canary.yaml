@@ -3,16 +3,17 @@ name: Weekly canary
 # Proactive platform/ecosystem drift detection — the class of breakage premerge CI (ubuntu +
 # CPython 3.14 only) can't see. Two angles:
 #
-#   1. resolve-crossplatform (ubuntu, no mac/windows hardware needed): wheels-only dependency
-#      resolution for Intel macOS, Apple-silicon macOS, and Windows — against BOTH the repo's
-#      pyproject.toml (would the next release install?) and the latest published PyPI release
-#      (did an upstream dep pull its wheels out from under an already-shipped version?). This is
-#      exactly the check that would have caught cryptography 49 dropping its x86_64-macOS wheel.
+#   1. resolve-crossplatform (ubuntu, no mac/windows hardware needed): checks that a real install
+#      on Intel macOS, Apple-silicon macOS and Windows gets a wheel for every dependency, apart
+#      from those listed as known source builds - against BOTH the repo's pyproject.toml (would
+#      the next release install?) and the latest published PyPI release (did an upstream dep pull
+#      its wheels out from under an already-shipped version?).
 #   2. install-smoke (real runners): install the published package with uv and import/run it on
-#      macos-latest (arm64), macos-15-intel (x86_64), and windows-latest.
+#      macos-latest (arm64) and windows-latest. Intel macOS has no install smoke: see the job.
 #
 # On failure the notify job files (or comments on) a deduplicated issue labeled
 # ci-failure + wf:canary — one open issue per stream, so four red Mondays make one thread.
+# A cancelled or timed-out job is posted to Slack instead (see the notify job).
 #
 # PRs into main also run the repo-pyproject resolution leg — the only part that exercises the
 # PR's own changes — so a dependency edit that breaks a platform is caught before merge, not the
@@ -50,11 +51,22 @@ jobs:
           version: "0.11.21"
 
       - name: Resolve runtime deps as wheels-only for each platform
-        # --only-binary :all: makes resolution fail if any dependency lacks a wheel for the
-        # target platform — a source-build fallback is exactly the breakage this hunts (users
-        # without a Rust/C toolchain). pyproject.toml resolution covers [project].dependencies
-        # only (the uvx install surface, not dev groups). If a deliberately sdist-only dep ever
-        # enters the tree, exempt it per-package rather than dropping :all:.
+        # Resolves each target twice: once as a real install would (sdists allowed) and once
+        # wheels-only. A wheels-only resolve does not fail when a dependency's newest release has
+        # no wheel for the target: it quietly picks the newest release that has one (it gave
+        # cryptography 48.x on Intel macOS once 49 dropped that wheel). So the check is that both
+        # resolves pin the same versions; a difference means some dependency would build from
+        # source there, which needs a Rust/C toolchain the user may not have. A failed
+        # wheels-only resolve (no version with a wheel at all) fails too.
+        #
+        # SOURCE_BUILDS lists, per target, dependencies known to build from source there; they
+        # are left out of the wheels-only rule. Each must be named in the README's Intel macOS
+        # note (tests/test_docs.py checks it), so adding one is a documented decision rather
+        # than a way to quieten the check.
+        # pyproject.toml resolution covers [project].dependencies only (the uvx install
+        # surface, not dev groups).
+        env:
+          SOURCE_BUILDS_x86_64_apple_darwin: cryptography bcrypt
         run: |
           set -euo pipefail
           if [ "$GITHUB_EVENT_NAME" != "pull_request" ]; then
@@ -62,46 +74,60 @@ jobs:
             echo "Latest published release: $latest"
           fi
           failed=0
-          for target in x86_64-apple-darwin aarch64-apple-darwin x86_64-pc-windows-msvc; do
-            echo "::group::$target (repo pyproject.toml)"
-            # stdout (the compiled lock) is discarded — only resolution success matters. Don't
-            # use `-o /dev/null`: uv writes output atomically via a sibling temp file, which
-            # fails inside /dev.
-            if ! uv pip compile pyproject.toml --python-platform "$target" --python-version 3.14 \
-                --only-binary :all: > /dev/null; then
-              echo "::error::wheels-only resolution FAILED for $target against the repo pyproject.toml — the next release would not install there"
+          # check TARGET LABEL INPUT, with INPUT a requirements file.  Called directly, never as
+          # the last stage of a pipe: that would run it in a subshell, and its failed=1 would
+          # never reach the exit below.
+          check() {
+            local target="$1" label="$2" input="$3" exempt=() pkg var
+            var="SOURCE_BUILDS_${target//-/_}"
+            for pkg in ${!var:-}; do exempt+=(--no-binary "$pkg"); done
+            echo "::group::$target ($label)"
+            # Redirected, not -o: uv reads an existing -o file as version preferences, so one
+            # resolve's pins would leak into the next.
+            if ! uv pip compile "$input" --python-platform "$target" --python-version 3.14 \
+                --no-header --no-annotate --quiet > "$RUNNER_TEMP/any.txt"; then
+              echo "::error::resolution FAILED for $target against $label"
+              failed=1
+            elif ! uv pip compile "$input" --python-platform "$target" --python-version 3.14 \
+                --only-binary :all: ${exempt[@]+"${exempt[@]}"} \
+                --no-header --no-annotate --quiet > "$RUNNER_TEMP/wheels.txt"; then
+              echo "::error::wheels-only resolution FAILED for $target against $label: no version of some dependency has a wheel there"
+              failed=1
+            elif ! diff "$RUNNER_TEMP/any.txt" "$RUNNER_TEMP/wheels.txt"; then
+              echo "::error::wheels-only resolution for $target against $label pins older versions (diff above, < real install, > wheels-only): those dependencies would build from source there"
               failed=1
             fi
             echo "::endgroup::"
-            # The published-release leg tests what's already on PyPI, not this checkout — on a PR
+          }
+          if [ "$GITHUB_EVENT_NAME" != "pull_request" ]; then
+            echo "docker-mcp-server==$latest" > "$RUNNER_TEMP/published.in"
+          fi
+          for target in x86_64-apple-darwin aarch64-apple-darwin x86_64-pc-windows-msvc; do
+            check "$target" "repo pyproject.toml" pyproject.toml
+            # The published-release leg tests what's already on PyPI, not this checkout - on a PR
             # it can only fail for reasons the PR didn't cause, so it runs on schedule/dispatch only.
             if [ "$GITHUB_EVENT_NAME" != "pull_request" ]; then
-              echo "::group::$target (published docker-mcp-server==$latest)"
-              if ! echo "docker-mcp-server==$latest" | uv pip compile - --python-platform "$target" \
-                  --python-version 3.14 --only-binary :all: > /dev/null; then
-                echo "::error::wheels-only resolution FAILED for $target against published $latest — an upstream dep dropped wheels under a shipped release"
-                failed=1
-              fi
-              echo "::endgroup::"
+              check "$target" "published docker-mcp-server==$latest" "$RUNNER_TEMP/published.in"
             fi
           done
           exit "$failed"
 
   install-smoke:
     # Real install of the *published* package on each platform's actual runner.
-    # macos-15-intel is the last Intel-macOS hosted runner label; GitHub retires it August 2027.
-    # When the label disappears, drop that matrix leg — wheel resolution for x86_64-apple-darwin
-    # continues in the resolve-crossplatform job above, which needs no Intel hardware.
+    # No Intel macOS leg: cryptography and bcrypt build from source there, cryptography against
+    # OpenSSL 3, which Homebrew also builds from source on Intel Macs, so the leg cannot finish
+    # in a sensible time limit. Intel macOS keeps the resolution check above; the README
+    # documents a native install there as untested.
     # Skipped on PRs: it installs the published release, so it never exercises PR content.
     if: github.event_name != 'pull_request'
     name: Install smoke (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
-    # 20, not 15: macos-15-intel now source-builds cryptography (brew install + Rust compile).
-    timeout-minutes: 20
+    # Under a minute observed on macos-latest and windows-latest (installs prebuilt wheels).
+    timeout-minutes: 10
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-latest, macos-15-intel, windows-latest]
+        os: [macos-latest, windows-latest]
     steps:
       - name: Set up uv
         uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
@@ -113,18 +139,6 @@ jobs:
           # Pinned (matching the Dockerfile's uv image tag) so this step never needs the
           # live "resolve latest" fetch to raw.githubusercontent.com.
           version: "0.11.21"
-
-      - name: Point the build at Homebrew's OpenSSL 3.x (Intel macOS only)
-        # macos-15-intel ships OpenSSL 1.1.1w (see actions/runner-images); cryptography >=44
-        # dropped OpenSSL 1.1.x support and now requires 3.0+. No x86_64 wheel exists (see
-        # resolve-crossplatform above), so this install source-builds — the Rust toolchain is
-        # already on the runner, but it still needs a compatible OpenSSL to link against.
-        if: matrix.os == 'macos-15-intel'
-        run: |
-          brew install openssl@3
-          prefix="$(brew --prefix openssl@3)"
-          echo "OPENSSL_DIR=$prefix" >> "$GITHUB_ENV"
-          echo "PKG_CONFIG_PATH=$prefix/lib/pkgconfig" >> "$GITHUB_ENV"
 
       - name: Import smoke (full tool-registration path, no daemon needed)
         run: uv run --no-project --python 3.14 --with docker-mcp-server python -c "import docker_mcp"
@@ -140,6 +154,11 @@ jobs:
     timeout-minutes: 10
     needs: [resolve-crossplatform, install-smoke]
     # PR failures are visible on the PR itself; the issue stream is for unattended runs.
+    # failure() only, so a cancelled job files no issue: a job that hits its timeout-minutes, or
+    # one GitHub cancelled because no runner took it, ends "cancelled", which failure() does not
+    # match. Neither is silent: report-failures.yaml re-runs a job that got no runner, and posts
+    # any other cancelled run to Slack. Filing here as well would raise an issue for every
+    # missed runner before its re-run started.
     if: failure() && github.event_name != 'pull_request'
     permissions:
       contents: read   # checkout, to use the local composite action
