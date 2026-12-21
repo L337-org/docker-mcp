@@ -14,7 +14,6 @@ from docker_mcp.tools.services import (
     service_ps,
     service_remove,
     service_rollback,
-    service_scale,
     service_update,
 )
 
@@ -284,12 +283,15 @@ def test_service_logs_coerces_str_chunks():
         assert service_logs("svc1") == "already-text\n"
 
 
-def test_service_scale():
+def test_service_scale_reports_success_whatever_docker_py_returns(on_the_wire):
+    # docker-py 7.2.0 returns the daemon's response dict, not the bool its docstring promises.
     service = MagicMock()
-    service.scale.return_value = True
+    service.scale.return_value = {"Warnings": None}
     with _patch() as mock_client:
         mock_client.return_value.services.get.return_value = service
-        assert service_scale("svc1", 5) is True
+        result = on_the_wire("service_scale", {"id_or_name": "svc1", "replicas": 5})
+    assert not result.is_error
+    assert result.structured_content == {"result": True}
     service.scale.assert_called_once_with(5)
 
 

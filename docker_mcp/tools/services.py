@@ -621,7 +621,10 @@ def service_scale(id_or_name: str, replicas: int, host: str | None = None) -> bo
     Returns:
         bool: True once the scale request is accepted
     """
-    return _get_client(host).services.get(id_or_name).scale(replicas)
+    # docker-py documents scale() as returning bool, but 7.2.0 returns the daemon's response
+    # dict, which the bool output schema would reject after the service had already scaled.
+    _get_client(host).services.get(id_or_name).scale(replicas)
+    return True
 
 
 @tool()
