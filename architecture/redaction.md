@@ -240,7 +240,7 @@ Each is a single table, so adding a case is a one-line change plus its test.
 
 1. A tool that takes `host` needs nothing more.  A tool that reaches no daemon and takes no `host` goes in
    `NO_DAEMON_TOOLS` in `docker_mcp/redaction/wire.py`; the classification test fails until it is there.
-2. A tool returning raw bytes in band goes in `BYTE_TOOLS`, with the argument that sends them to a file.
+2. A tool returning raw bytes in band goes in `BYTE_TOOLS`.
    A tool writing daemon output to a file on the server host goes in `FILE_TOOLS`.  Both feed the
    `host_list` notes, and the lists in `REDACTION.md` are held to them by tests in
    `tests/test_redaction_wire.py`.

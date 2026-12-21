@@ -530,6 +530,28 @@ def _vulnerability_change(new: dict, old: dict) -> dict[str, int]:
     }
 
 
+# Scout's schemes under which it analyses the local image, so the daemon's copy is the one compared;
+# the daemon accepts only the reference without the scheme.  Under registry:// Scout reads the
+# registry's image, which a local image of the same name need not match, and the other schemes name
+# no image.
+_LOCAL_IMAGE_SCHEMES = ("image://", "local://")
+
+
+def _daemon_reference(reference: str) -> str | None:
+    """`reference` as the daemon names it, or None when the daemon's copy is not what Scout analysed.
+
+    Args:
+        reference: an image reference as Scout takes it, with or without a scheme
+
+    Returns:
+        str | None: the reference without a local-image scheme, or None for any other scheme
+    """
+    for scheme in _LOCAL_IMAGE_SCHEMES:
+        if reference.startswith(scheme):
+            return reference[len(scheme) :]
+    return None if "://" in reference else reference
+
+
 def _config_changes(image: str, to: str | None, host: str | None) -> dict:
     """The image configuration keys that differ between `to` and `image`, read from the host's daemon.
 
@@ -551,10 +573,17 @@ def _config_changes(image: str, to: str | None, host: str | None) -> dict:
             "config_changes_unavailable": "only read when `to` names an image; Scout environments and earlier scans "
             "are not on the host",
         }
+    new_ref, old_ref = _daemon_reference(image), _daemon_reference(to)
+    if new_ref is None or old_ref is None:
+        return {
+            "config_changes": None,
+            "config_changes_unavailable": "only read for images Scout analysed from the host; a registry://, "
+            "directory, archive or SBOM reference is not read from the host's daemon",
+        }
     try:
         images = _get_client(host).images
-        new = images.get(image).attrs.get("Config") or {}
-        old = images.get(to).attrs.get("Config") or {}
+        new = images.get(new_ref).attrs.get("Config") or {}
+        old = images.get(old_ref).attrs.get("Config") or {}
     except ImageNotFound as exc:
         logger.info("scout_compare: config changes not read for %r against %r: %s", image, to, exc)
         return {"config_changes": None, "config_changes_unavailable": f"both images must be on the host: {exc}"}

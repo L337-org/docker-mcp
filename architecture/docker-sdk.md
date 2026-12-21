@@ -76,11 +76,11 @@ re-files the same rejected candidates forever. Removing an entry is a real decis
   daemon: it reloads `~/.docker/config.json` into the client's in-process credential cache, replacing
   it wholesale, which `system_reconnect` and `system_close` already do by rebuilding the client. All
   three drop a login `system_login` made; none keeps it across the reload.
-- **`image_import`'s `api.import_image_from_{file,data,url,image}`** - stay low-level permanently.
+- **`image_import`'s `api.import_image_from_{file,data,url}`** - stay low-level permanently.
   `ImageCollection` has no import method at all, so there is no high-level path to migrate onto.
   Note the call-site comment explaining why the per-source methods are used rather than
-  `import_image(src=...)`: `import_image_from_file`, `import_image_from_url` and
-  `import_image_from_image` all `return self.import_image(...)`, so choosing them does **not** avoid
+  `import_image(src=...)`: `import_image_from_file` and `import_image_from_url` both
+  `return self.import_image(...)`, so choosing them does **not** avoid
   its "unreadable path is retried as a URL" behaviour - that is a documented hazard guarded at our
   call site, not a fix. (`import_image_from_data` is the one exception: it posts directly via
   `self._result`.)

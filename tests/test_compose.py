@@ -187,7 +187,8 @@ def test_compose_logs_default_tail_and_no_color():
         result = compose_logs()
     args = run.call_args.args[0]
     assert "--no-color" in args
-    assert "--no-log-prefix" in args
+    # The prefix is the only thing that says which service wrote a line.
+    assert "--no-log-prefix" not in args
     assert args[args.index("--tail") + 1] == "200"
     assert result["stdout"] == "hello"
 

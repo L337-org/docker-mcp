@@ -112,7 +112,7 @@ def test_at_the_budget_every_call_to_a_redacted_host_is_refused_before_it_runs(_
     assert wrapped(host="dev") == "x"
 
 
-@pytest.mark.parametrize("name", ["container_archive_get", "container_export", "image_save"])
+@pytest.mark.parametrize("name", ["container_archive_get"])
 def test_bytes_in_band_are_refused_on_a_redacted_host_only(_setup, name):
     wrapped, calls = _tool(b"tar bytes", name=name)
     with pytest.raises(ToolError, match=f"{name} cannot return bytes in band on host 'prod'"):
@@ -309,8 +309,7 @@ def test_redaction_md_names_exactly_the_byte_and_file_tools():
 
     bullet = _redaction_md_section("## Where redaction applies", "**Raw bytes cannot be redacted**")
     named = set(re.findall(r"`([a-z]+_[a-z_]+)`", bullet))  # tool and argument names, not the `redact` option
-    destinations = {d for d in wire.BYTE_TOOLS.values() if d}
-    assert named == set(wire.BYTE_TOOLS) | set(wire.FILE_TOOLS) | destinations
+    assert named == set(wire.BYTE_TOOLS) | set(wire.FILE_TOOLS)
 
 
 def test_an_unterminated_quoted_env_value_is_not_harvested():

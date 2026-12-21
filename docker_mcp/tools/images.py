@@ -5,6 +5,7 @@ Producing them, moving them between daemon and registry, and inspecting what is 
 
 # library of mcp tools relating to image management
 
+import json
 import os
 from typing import cast
 
@@ -13,10 +14,8 @@ from docker.errors import DockerException
 from docker_mcp.exceptions import RemoteFailureError, ToolInputError
 from docker_mcp.server import tool
 from docker_mcp.tools._utils import (
-    MAX_PAYLOAD_BYTES,
     drop_none,
     host_read_path,
-    join_bounded,
     open_host_read_file,
     stream_to_file,
 )
@@ -264,7 +263,7 @@ def image_pull(  # noqa: DOC101,DOC103
 
 
 @tool()
-def image_push(  # noqa: DOC101,DOC103
+def image_push(  # noqa: DOC101,DOC103,DOC501,DOC503
     repository: str, tag: str | None = None, auth_config: dict | None = None, host: str | None = None
 ) -> str:
     """
@@ -272,9 +271,9 @@ def image_push(  # noqa: DOC101,DOC103
 
     The local image must already bear the target name - `image_tag` it with the
     registry-qualified `repository[:tag]` first; a bare name pushes to Docker Hub. Private
-    registries need credentials (`system_login`, or `docker login` on the host). A push the registry
-    refuses (bad credentials, no such repository) does not raise: check the last record for
-    `errorDetail`.
+    registries need credentials (`system_login`, or `docker login` on the host). A push the daemon
+    or registry refuses (bad credentials, an unreachable registry, no such tag) raises with the
+    daemon's error.
 
     Security: `auth_config` carries registry credentials, which many MCP clients log verbatim. Prefer
     `docker login` on the host so the `docker` module reuses credentials cached in
@@ -285,13 +284,20 @@ def image_push(  # noqa: DOC101,DOC103
             overrides the cached credential for this call only
 
     Returns:
-        str: The daemon's raw newline-delimited JSON progress records; a refused push's last record
-            carries `errorDetail` and `error`
+        str: The daemon's raw newline-delimited JSON progress records
     """
     output = _get_client(host).images.push(repository, tag=tag, stream=False, auth_config=auth_config, decode=False)
-    if isinstance(output, bytes):
-        return output.decode("utf-8", errors="replace")
-    return str(output)
+    text = output.decode("utf-8", errors="replace") if isinstance(output, bytes) else str(output)
+    # The daemon reports a failed push as a record inside a successful response, not as an HTTP error.
+    for line in text.splitlines():
+        try:
+            record = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(record, dict) and record.get("error"):
+            target = f"{repository}:{tag}" if tag else repository
+            raise RemoteFailureError(f"Pushing {target!r} failed: {record['error']}")
+    return text
 
 
 @tool()
@@ -421,7 +427,6 @@ def image_import(  # noqa: DOC101,DOC103,DOC501,DOC503
     from_file: str | None = None,
     data: bytes | None = None,
     from_url: str | None = None,
-    from_image: str | None = None,
     changes: list | None = None,
     host: str | None = None,
 ) -> str:
@@ -434,10 +439,10 @@ def image_import(  # noqa: DOC101,DOC103,DOC501,DOC503
     came from somewhere else: a `container_export` archive, a distro base tarball, a VM image dump.
     The result has an empty config - no `CMD`/`ENTRYPOINT`/`ENV` - unless you supply `changes`, so an
     imported image is usually not runnable until you set at least a command. Pass exactly one source
-    (`from_file`, `data`, `from_url` or `from_image`). `from_url` and `from_image` are fetched by the
-    *daemon*, `from_file`/`data` are read here and uploaded. Like every image-creating tool it stamps
-    no provenance labels, and here a caller cannot add one either: the Engine's import call accepts
-    no labels field, and `changes` does not cover `LABEL`.
+    (`from_file`, `data` or `from_url`). `from_url` is fetched by the *daemon*, `from_file`/`data` are
+    read here and uploaded. To give an existing image another name, use `image_tag`. Like every
+    image-creating tool it stamps no provenance labels, and here a caller cannot add one either: the
+    Engine's import call accepts no labels field, and `changes` does not cover `LABEL`.
 
     Args:
         repository: Repository name to give the new image, e.g. "myorg/rootfs"; may include a tag (`myorg/rootfs:v1`),
@@ -448,7 +453,6 @@ def image_import(  # noqa: DOC101,DOC103,DOC501,DOC503
         data: Rootfs tarball contents in band (base64-encoded by MCP, so prefer `from_file` for anything but small
             archives)
         from_url: URL the daemon fetches the tarball from
-        from_image: Name of an existing image to import from, like a Dockerfile `FROM`
         changes: Dockerfile instructions applied to the new image, e.g. ['CMD ["/bin/sh"]']; only CMD, ENTRYPOINT, ENV,
             EXPOSE, ONBUILD, USER, VOLUME and WORKDIR are supported. Parsed as real Dockerfile syntax, so shell form is
             wrapped exactly as a Dockerfile would wrap it (`CMD /bin/sh` is stored as `["/bin/sh","-c","/bin/sh"]`) -
@@ -458,11 +462,11 @@ def image_import(  # noqa: DOC101,DOC103,DOC501,DOC503
         str: The daemon's raw newline-delimited JSON progress records; the final record carries the new image id as its
             `status`
     """
-    sources = {"from_file": from_file, "data": data, "from_url": from_url, "from_image": from_image}
+    sources = {"from_file": from_file, "data": data, "from_url": from_url}
     supplied = [name for name, value in sources.items() if value is not None]
     if len(supplied) != 1:
         raise ToolInputError(
-            "Pass exactly one of `from_file`, `data`, `from_url` or `from_image` "
+            "Pass exactly one of `from_file`, `data` or `from_url` "
             f"(got {', '.join(supplied) if supplied else 'none'})."
         )
     # A bare `tag` is refused rather than forwarded: the Engine returns early when `repo` is empty
@@ -495,7 +499,9 @@ def image_import(  # noqa: DOC101,DOC103,DOC501,DOC503
             "silently replace it; drop one of them."
         )
 
-    # The high-level ImageCollection has no import; these four are the documented low-level calls.
+    # The high-level ImageCollection has no import; these three are the documented low-level calls.
+    # There is no `from_image` source: the Engine treats it as a pull, ignoring `repository` and
+    # applying `tag` to the source image, so it never did what an import implies.
     api = _get_client(host).api
     common = drop_none(repository=repository, tag=tag, changes=changes)
     if from_file is not None:
@@ -515,43 +521,34 @@ def image_import(  # noqa: DOC101,DOC103,DOC501,DOC503
         return api.import_image_from_file(str(path), **common)
     if data is not None:
         return api.import_image_from_data(data, **common)
-    if from_url is not None:
-        return api.import_image_from_url(from_url, **common)
-    return api.import_image_from_image(cast(str, from_image), **common)
+    return api.import_image_from_url(cast(str, from_url), **common)
 
 
 @tool()
 def image_save(  # noqa: DOC101,DOC103
     id_or_name: str,
-    dest_path: str | None = None,
+    dest_path: str,
     named: bool = False,
     overwrite: bool = False,
-    max_bytes: int = MAX_PAYLOAD_BYTES,
     host: str | None = None,
-) -> bytes | dict:
+) -> dict:
     """
-    Save an image as a tar archive: to a file on the server host, or in band.
+    Save an image as a tar archive written to a file on the server host.
 
     The archive keeps layers, tags, and metadata so `image_load` can restore it - different from
-    `container_export`, which flattens one container's filesystem. With `dest_path` the archive
-    streams straight to disk (no byte cap), so it handles large images - the file is written by
-    the server's user, `~` is expanded, and an existing file is refused unless
-    `overwrite=True`. Without `dest_path` the tar bytes are returned in band, capped at `max_bytes`
-    (default 32 MiB) because MCP base64-encodes them - a fallback for when no writable host path
-    exists (e.g. a containerized server without a bind mount).
+    `container_export`, which flattens one container's filesystem. The archive streams straight to
+    disk (no byte cap), so it handles large images - the file is written by the server's user, `~`
+    is expanded, and an existing file is refused unless `overwrite=True`.
 
     Args:
-        dest_path: Destination path on the server host; omit to return the bytes in band
+        dest_path: Destination path on the server host
         named: Whether to retain repository/tag names in the saved archive
         overwrite: Replace dest_path if it already exists
-        max_bytes: In-band mode: abort with ToolInputError beyond this many bytes (default 32 MiB)
 
     Returns:
-        bytes | dict: the tarball bytes (in band), or {"path": <resolved path>, "bytes_written": int}
+        dict: {"path": <resolved path>, "bytes_written": int}
     """
     image = _get_client(host).images.get(id_or_name)
-    if dest_path is None:
-        return join_bounded(image.save(named=named), max_bytes, f"save of image {id_or_name}")
     path, written = stream_to_file(image.save(named=named), dest_path, overwrite=overwrite)
     return {"path": str(path), "bytes_written": written}
 

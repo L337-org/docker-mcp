@@ -7,6 +7,7 @@ import pytest
 import requests.exceptions
 import urllib3.exceptions
 from docker.errors import APIError, DockerException
+from mcp.server.mcpserver.exceptions import ToolError
 
 from docker_mcp.exceptions import RemoteFailureError, ToolInputError
 from docker_mcp.tools._utils import MAX_PAYLOAD_BYTES
@@ -1092,21 +1093,9 @@ def test_wait_container_surfaces_daemon_error_message():
     container.wait.assert_called_once_with(timeout=600, condition="next-exit")
 
 
-def test_container_export():
-    container = MagicMock()
-    container.export.return_value = iter([b"chunk1", b"chunk2"])
-    with _patch() as mock_client:
-        mock_client.return_value.containers.get.return_value = container
-        assert container_export("web") == b"chunk1chunk2"
-
-
-def test_container_export_raises_when_max_bytes_exceeded():
-    container = MagicMock()
-    container.export.return_value = iter([b"x" * 50, b"x" * 60])
-    with _patch() as mock_client:
-        mock_client.return_value.containers.get.return_value = container
-        with pytest.raises(ToolInputError, match="exceeded max_bytes=100"):
-            container_export("web", max_bytes=100)
+def test_container_export_needs_a_dest_path(on_the_wire):
+    with pytest.raises(ToolError, match="dest_path"):
+        on_the_wire("container_export", {"id_or_name": "web"})
 
 
 def test_container_archive_get():

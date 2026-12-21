@@ -76,8 +76,8 @@ none; a resource by the host in its URI, or the default host for the forms witho
 - **Tools that reach no daemon are not redacted:** `registry_*`, `hub_*`, `context_*`, `docs_lookup`,
   `host_list` and `tool_list`.
 - **Raw bytes cannot be redacted** without corrupting the archive they belong to.  With
-  `DOCKER_MCP_SERVER_REDACT` on, `container_archive_get` is not offered at all, and `container_export`
-  and `image_save` require `dest_path`.  On a host marked `redact`, the same calls are refused.  The
+  `DOCKER_MCP_SERVER_REDACT` on, `container_archive_get` is not offered at all.  On a host marked
+  `redact`, the same call is refused.  The
   files that `container_archive_get_to_file`, `container_export` and `image_save` write are not
   redacted, and they are written on the machine running the server, even when the daemon is remote.
 - **Search filters match the redacted text.**  The filters on `scout_sbom`, `scout_cves` and

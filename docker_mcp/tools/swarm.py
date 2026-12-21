@@ -200,17 +200,18 @@ def swarm_update(  # noqa: DOC101,DOC103,DOC501,DOC503
 @tool()
 def swarm_inspect(host: str | None = None) -> dict:  # noqa: DOC101,DOC103
     """
-    Inspect the swarm this daemon belongs to (id, spec, join-token config, CA info).
+    Inspect the swarm this daemon belongs to (id, spec, CA info).
 
     Works on a manager node only. Cluster-level configuration - for per-node state use
-    `node_list`; for the tokens new nodes need, `swarm_join_tokens`.
+    `node_list`. The join tokens are left out, because a manager token lets its holder join
+    with full control; `swarm_join_tokens` returns them when they are wanted.
 
     Returns:
-        dict: The swarm's attrs, as returned by the daemon's swarm inspect endpoint
+        dict: The swarm's attrs, as returned by the daemon's swarm inspect endpoint, without `JoinTokens`
     """
     swarm = _get_client(host).swarm
     swarm.reload()
-    return swarm.attrs
+    return {key: value for key, value in swarm.attrs.items() if key != "JoinTokens"}
 
 
 @tool()

@@ -1370,33 +1370,27 @@ def _wait_container(
 @tool()
 def container_export(  # noqa: DOC101,DOC103
     id_or_name: str,
-    dest_path: str | None = None,
+    dest_path: str,
     overwrite: bool = False,
-    max_bytes: int = MAX_PAYLOAD_BYTES,
     host: str | None = None,
-) -> bytes | dict:
+) -> dict:
     """
-    Export a container's filesystem as a tar archive: to a file on the server host, or in band.
+    Export a container's filesystem as a tar archive written to a file on the server host.
 
     The tar is a flat filesystem snapshot with no image metadata or layers - use `image_save` for
     an archive that `image_load` can restore, and `container_archive_get` for a single file or
-    directory. With `dest_path` the archive streams straight to disk (no byte cap), so it handles large
-    containers - the file is written by the server's user, `~` is expanded, and an existing file is
-    refused unless `overwrite=True`. Without `dest_path` the tar bytes are returned in band, capped
-    at `max_bytes` (default 32 MiB) because MCP base64-encodes them - a fallback for when no
-    writable host path exists (e.g. a containerized server without a bind mount).
+    directory. The archive streams straight to disk (no byte cap), so it handles large containers -
+    the file is written by the server's user, `~` is expanded, and an existing file is refused
+    unless `overwrite=True`.
 
     Args:
-        dest_path: Destination path on the server host; omit to return the bytes in band
+        dest_path: Destination path on the server host
         overwrite: Replace dest_path if it already exists
-        max_bytes: In-band mode: abort with ToolInputError beyond this many bytes (default 32 MiB)
 
     Returns:
-        bytes | dict: the tar bytes (in band), or {"path": <resolved path>, "bytes_written": int}
+        dict: {"path": <resolved path>, "bytes_written": int}
     """
     container = _get_client(host).containers.get(id_or_name)
-    if dest_path is None:
-        return join_bounded(cast(Iterable[bytes], container.export()), max_bytes, f"export of {id_or_name}")
     path, written = stream_to_file(cast(Iterable[bytes], container.export()), dest_path, overwrite=overwrite)
     return {"path": str(path), "bytes_written": written}
 

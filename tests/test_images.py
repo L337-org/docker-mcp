@@ -3,6 +3,7 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 from docker.errors import APIError
+from mcp.server.mcpserver.exceptions import ToolError
 
 from docker_mcp.exceptions import RemoteFailureError, ToolInputError
 from docker_mcp.tools.images import (
@@ -116,6 +117,18 @@ def test_image_push():
     with _patch() as mock_client:
         mock_client.return_value.images.push.return_value = b"pushed\n"
         assert image_push("myrepo", tag="v1") == "pushed\n"
+
+
+def test_image_push_raises_the_daemon_s_error_from_inside_the_stream(on_the_wire):
+    # The shape a refused push really returns: progress records, then the error as a record.
+    stream = (
+        b'{"status":"The push refers to repository [docker.io/library/myrepo]"}\n'
+        b'{"errorDetail":{"message":"tag does not exist: myrepo:v9"},"error":"tag does not exist: myrepo:v9"}\n'
+    )
+    with _patch() as mock_client:
+        mock_client.return_value.images.push.return_value = stream
+        with pytest.raises(ToolError, match=r"Pushing 'myrepo:v9' failed: tag does not exist: myrepo:v9"):
+            on_the_wire("image_push", {"repository": "myrepo", "tag": "v9"})
 
 
 def test_image_remove():
@@ -265,12 +278,10 @@ def test_image_import_omits_unset_optionals_so_the_sdk_defaults_apply():
     api.import_image_from_url.assert_called_once_with("https://example.invalid/rootfs.tar")
 
 
-def test_image_import_from_image_uses_the_from_image_call():
-    with _patch() as mock_client:
-        api = mock_client.return_value.api
-        api.import_image_from_image.return_value = '{"status":"sha256:def"}'
-        image_import(from_image="scratch", repository="myorg/base")
-    api.import_image_from_image.assert_called_once_with("scratch", repository="myorg/base")
+def test_image_import_has_no_from_image_source():
+    # The Engine treats an import from an image as a pull: `repository` is ignored and `tag` is
+    # applied to the source.
+    assert "from_image" not in inspect.signature(image_import).parameters
 
 
 def test_image_import_from_file_forwards_the_expanded_path(tmp_path):
@@ -307,7 +318,7 @@ def test_image_import_refuses_a_from_file_path_that_is_not_a_readable_file(tmp_p
     [
         {},
         {"data": b"rootfs", "from_url": "https://example.invalid/rootfs.tar"},
-        {"from_file": "/tmp/rootfs.tar", "from_image": "scratch"},
+        {"from_file": "/tmp/rootfs.tar", "from_url": "https://example.invalid/rootfs.tar"},
     ],
 )
 def test_image_import_requires_exactly_one_source(kwargs):
@@ -370,21 +381,9 @@ def test_image_import_forwards_repository_and_tag_as_given():
     api.import_image_from_data.assert_called_once_with(b"rootfs", repository="myorg/rootfs:v1", tag="v1")
 
 
-def test_image_save():
-    image = MagicMock()
-    image.save.return_value = iter([b"chunk1", b"chunk2"])
-    with _patch() as mock_client:
-        mock_client.return_value.images.get.return_value = image
-        assert image_save("nginx") == b"chunk1chunk2"
-
-
-def test_save_image_raises_when_max_bytes_exceeded():
-    image = MagicMock()
-    image.save.return_value = iter([b"x" * 50, b"x" * 60])
-    with _patch() as mock_client:
-        mock_client.return_value.images.get.return_value = image
-        with pytest.raises(ToolInputError, match="exceeded max_bytes=100"):
-            image_save("nginx", max_bytes=100)
+def test_image_save_needs_a_dest_path(on_the_wire):
+    with pytest.raises(ToolError, match="dest_path"):
+        on_the_wire("image_save", {"id_or_name": "nginx"})
 
 
 def test_image_tag():

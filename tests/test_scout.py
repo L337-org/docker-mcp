@@ -448,6 +448,21 @@ def test_scout_compare_summary():
     assert "items" not in result
 
 
+def test_scout_compare_reads_config_changes_for_local_image_schemes():
+    # The daemon rejects a reference that still carries Scout's scheme.
+    with _reports(_comparison(), _comparison()), _images(**{"app:v2": {"User": "app"}, "app:v1": {}}):
+        result = scout_compare("local://app:v2", to="image://app:v1")
+    assert result["config_changes"] == [{"key": "User", "from": None, "to": "app"}]
+
+
+@pytest.mark.parametrize("to", ["registry://app:v1", "archive://app.tar"])
+def test_scout_compare_does_not_read_config_for_what_scout_did_not_take_from_the_host(to):
+    # Under registry:// Scout analyses the registry's image; a local image of that name may differ.
+    with _reports(_comparison(), _comparison()), _images(**{"app:v2": {}, "app:v1": {"User": "other"}}):
+        result = scout_compare("app:v2", to=to)
+    assert result["config_changes"] is None and "registry://" in result["config_changes_unavailable"]
+
+
 def test_scout_compare_says_why_config_changes_are_missing():
     with _reports(_comparison(), _comparison()), _images(**{"app:v2": {}}):
         missing = scout_compare("app:v2", to="app:v1")
