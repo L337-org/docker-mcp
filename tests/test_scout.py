@@ -448,6 +448,20 @@ def test_scout_compare_summary():
     assert "items" not in result
 
 
+def test_scout_compare_reads_config_changes_for_scheme_prefixed_references():
+    # The daemon rejects "registry://app:v1" as an invalid reference, which used to be reported as
+    # an unreadable daemon.
+    with _reports(_comparison(), _comparison()), _images(**{"app:v2": {"User": "app"}, "app:v1": {}}):
+        result = scout_compare("local://app:v2", to="registry://app:v1")
+    assert result["config_changes"] == [{"key": "User", "from": None, "to": "app"}]
+
+
+def test_scout_compare_says_a_directory_or_archive_has_no_config_to_compare():
+    with _reports(_comparison(), _comparison()), _images(**{"app:v2": {}}):
+        result = scout_compare("app:v2", to="archive://app.tar")
+    assert result["config_changes"] is None and "only read for image references" in result["config_changes_unavailable"]
+
+
 def test_scout_compare_says_why_config_changes_are_missing():
     with _reports(_comparison(), _comparison()), _images(**{"app:v2": {}}):
         missing = scout_compare("app:v2", to="app:v1")
