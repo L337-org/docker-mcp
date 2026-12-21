@@ -155,9 +155,10 @@ parameters), and only with `os.path.expanduser`: pathlib's `expanduser()` raises
 
 **Read [architecture/cli-shell-out.md](architecture/cli-shell-out.md) before touching any of it**, and
 before adding a CLI-backed tool. It covers the SSH remote-exec fallback (which changes *which host* a
-command runs on), the file-staging session, path-token reconciliation, and the deliberate two-style
-error convention — action tools return the raw result dict and never raise on a non-zero exit, while
-parsed-query tools raise `RemoteFailureError`. **That split is intentional; do not "unify" it.**
+command runs on), the file-staging session, path-token reconciliation, and the CLI error convention:
+every failure sets the protocol error flag. An action tool's error still carries the whole result -
+`returncode`, `stdout`, `stderr` - so nothing the agent needs is lost; a parsed-query tool raises
+`RemoteFailureError`.
 
 ## Docker SDK Policy
 
@@ -286,7 +287,8 @@ and no obvious symptom.
   stays a builtin.
 - **A failure raised by a library, not by us, is classified in `_LIBRARY_FAILURES`** (`server.py`).
   A daemon rejection, a registry status or a CLI timeout is as deliberate from the caller's side as
-  anything this code raises, and its text is the useful part - without the table they reached the
+  anything this code raises, and its text is the useful part, passed through with any request URL
+  removed - without the table they reached the
   model as `Error executing tool <name>` with the explanation withheld. Order in that table is
   load-bearing: `NotFound` subclasses `APIError` subclasses `DockerException`, so the narrow entry
   goes first. Do not add `OSError`: `docker.errors.APIError` is one, so it would capture every
@@ -351,8 +353,8 @@ untouched neighbours. Push back on any of these:
    carries at least one discriminator naming the sibling tool(s) an agent could reach for instead,
    **by exact tool name** - never "the kill tool". Preconditions, side effects and irreversibility must
    be in prose: `readOnlyHint` / `destructiveHint` annotations do not substitute.
-3. **For a CLI-backed tool, the error style is stated** - "does not raise on a non-zero CLI exit,
-   inspect `returncode`/`stderr`" versus "raises `RemoteFailureError` on CLI failure". Do not let a docstring
+3. **For a CLI-backed tool, the error behaviour is stated** - that a non-zero CLI exit is a failure
+   whose error carries `returncode`, `stdout` and `stderr`, or that it raises `RemoteFailureError`. Do not let a docstring
    promise "never raises": a missing binary or plugin, or a subprocess timeout, still raises. Saying
    neither is the more common failure and is now gated by
    `test_every_cli_backed_tool_states_its_error_convention`.
@@ -413,9 +415,6 @@ re-proposes these; it has no memory of last time.
   CDN on another host as normal operation, so refusing them breaks `registry_image_config`. httpx
   strips `Authorization` on any cross-origin redirect, and a redirect reaches nothing a tool argument
   could not reach directly. Do not propose "hardening" this.
-- **The two CLI error styles are intentional.** Action tools return the raw result dict and never raise
-  on a non-zero exit; parsed-query tools raise `RemoteFailureError`. `compose_ps` and `compose_config` are
-  sanctioned hybrids. Do not propose unifying them.
 - **`context.py` is permanently excluded from the SSH remote-exec fallback.** Its tools manage *this*
   host's CLI context registry, which a remote host knows nothing about. This is not an oversight
   pending work.
