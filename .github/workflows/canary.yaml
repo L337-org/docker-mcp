@@ -59,9 +59,10 @@ jobs:
         # source there, which needs a Rust/C toolchain the user may not have. A failed
         # wheels-only resolve (no version with a wheel at all) fails too.
         #
-        # SOURCE_BUILDS lists, per target, dependencies known to build from source there and
-        # documented in the README's Intel macOS notes; they are left out of the wheels-only
-        # rule. Add one only with that README note, never to quieten the check.
+        # SOURCE_BUILDS lists, per target, dependencies known to build from source there; they
+        # are left out of the wheels-only rule. Each must be named in the README's Intel macOS
+        # note (tests/test_docs.py checks it), so adding one is a documented decision rather
+        # than a way to quieten the check.
         # pyproject.toml resolution covers [project].dependencies only (the uvx install
         # surface, not dev groups).
         env:
@@ -73,13 +74,13 @@ jobs:
             echo "Latest published release: $latest"
           fi
           failed=0
-          # check TARGET LABEL INPUT: INPUT is a requirements file, or - for stdin (read once
-          # into a temp file, because it is resolved twice).
+          # check TARGET LABEL INPUT, with INPUT a requirements file.  Called directly, never as
+          # the last stage of a pipe: that would run it in a subshell, and its failed=1 would
+          # never reach the exit below.
           check() {
             local target="$1" label="$2" input="$3" exempt=() pkg var
             var="SOURCE_BUILDS_${target//-/_}"
             for pkg in ${!var:-}; do exempt+=(--no-binary "$pkg"); done
-            if [ "$input" = - ]; then input="$RUNNER_TEMP/requirements.in"; cat > "$input"; fi
             echo "::group::$target ($label)"
             # Redirected, not -o: uv reads an existing -o file as version preferences, so one
             # resolve's pins would leak into the next.
@@ -98,12 +99,15 @@ jobs:
             fi
             echo "::endgroup::"
           }
+          if [ "$GITHUB_EVENT_NAME" != "pull_request" ]; then
+            echo "docker-mcp-server==$latest" > "$RUNNER_TEMP/published.in"
+          fi
           for target in x86_64-apple-darwin aarch64-apple-darwin x86_64-pc-windows-msvc; do
             check "$target" "repo pyproject.toml" pyproject.toml
             # The published-release leg tests what's already on PyPI, not this checkout - on a PR
             # it can only fail for reasons the PR didn't cause, so it runs on schedule/dispatch only.
             if [ "$GITHUB_EVENT_NAME" != "pull_request" ]; then
-              echo "docker-mcp-server==$latest" | check "$target" "published docker-mcp-server==$latest" -
+              check "$target" "published docker-mcp-server==$latest" "$RUNNER_TEMP/published.in"
             fi
           done
           exit "$failed"
@@ -111,9 +115,9 @@ jobs:
   install-smoke:
     # Real install of the *published* package on each platform's actual runner.
     # No Intel macOS leg: cryptography and bcrypt build from source there, cryptography against
-    # OpenSSL 3, and with Homebrew building OpenSSL from source for Intel Macs too the leg ran
-    # out of its time limit. Intel macOS keeps the resolution check above; the README documents a
-    # native install there as untested.
+    # OpenSSL 3, which Homebrew also builds from source on Intel Macs, so the leg cannot finish
+    # in a sensible time limit. Intel macOS keeps the resolution check above; the README
+    # documents a native install there as untested.
     # Skipped on PRs: it installs the published release, so it never exercises PR content.
     if: github.event_name != 'pull_request'
     name: Install smoke (${{ matrix.os }})

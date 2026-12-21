@@ -357,3 +357,30 @@ def test_contributing_layout_tree_names_every_package_module():
     assert len(expected) > 20, f"found only {sorted(expected)}; the package moved, so update this scan"
     missing = sorted(expected - named)
     assert not missing, f"CONTRIBUTING.md's 'Project layout' tree does not name: {missing}"
+
+
+def _canary_source_builds() -> dict[str, list[str]]:
+    """The canary's per-target known-source-build lists, as {target variable: [package, ...]}."""
+    workflow = (_REPO_ROOT / ".github" / "workflows" / "canary.yaml").read_text(encoding="utf-8")
+    return {
+        name: packages.split()
+        for name, packages in re.findall(r"^\s*(SOURCE_BUILDS_\w+):\s*(.+?)\s*$", workflow, re.MULTILINE)
+    }
+
+
+def test_the_canary_finds_its_source_build_lists():
+    # Without this, renaming the variables would leave the check below looping over nothing.
+    assert _canary_source_builds(), "no SOURCE_BUILDS_<target> variable found in canary.yaml"
+
+
+def test_every_dependency_the_canary_lets_build_from_source_is_named_in_the_readme():
+    # The canary's resolution check leaves these out of its wheels-only comparison, so a user on
+    # that platform needs a build toolchain for each one: the README's install notes must say so.
+    readme = (_REPO_ROOT / "README.md").read_text(encoding="utf-8")
+    missing = [
+        f"{variable}: {package}"
+        for variable, packages in _canary_source_builds().items()
+        for package in packages
+        if f"`{package}`" not in readme
+    ]
+    assert not missing, f"listed as source builds in canary.yaml but not named in README.md: {missing}"

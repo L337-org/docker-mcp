@@ -102,6 +102,9 @@ caught before merge; the published-package legs and issue filing stay schedule/d
 Failures on unattended runs file a deduplicated `ci-failure` + `wf:canary` issue via
 `.github/actions/file-failure-issue`, and a failed scheduled or pull request run is also posted
 to Slack (above). A cancelled job, including one that hit its timeout, files no issue: it is
-re-run if no runner took it and otherwise posted to Slack.
+re-run if no runner took it and otherwise posted to Slack. A manually dispatched run is not posted
+to Slack (the shared reporter leaves `workflow_dispatch` out, since whoever started it is
+watching), so a dispatched run whose job times out is reported only in the Actions list: an
+accepted limitation.
 `main()` handles `--version` (print the installed version, exit) before any daemon/network
 contact - the canary's entry-point smoke depends on it.
