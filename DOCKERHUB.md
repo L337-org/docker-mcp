@@ -64,7 +64,7 @@ Inside a container, the file-path tools (`image_save`, `container_export`, `imag
 -v $HOME/docker-work:$HOME/docker-work
 ```
 
-If you call one of these tools with a path that isn't on a bind mount, the server refuses up front with a message telling you which `-v` to add. (The in-band byte tools, capped at 32 MiB, need no mount.)
+If you call one of these tools with a path that isn't on a bind mount, the server refuses up front with a message telling you which `-v` to add. (The in-band forms - `data` arguments and `container_archive_get`, capped at 32 MiB - need no mount.)
 
 ## Configuration
 

@@ -188,7 +188,7 @@ path inside and out** keeps host and container paths identical:
 
 If you call one of these tools with a path that isn't on a bind mount, the server refuses up front
 with a message telling you exactly which `-v` to add - a write to an unmapped path would otherwise be
-silently discarded when the container exits. (The in-band byte tools, capped at 32 MiB, need no
+silently discarded when the container exits. (The in-band forms - `data` arguments and `container_archive_get`, capped at 32 MiB - need no
 mount.) Configuration env vars (`DOCKER_MCP_SERVER_READONLY`, `DOCKER_HOST`, etc.) go in the client's `env`
 block exactly as for the uvx install.
 
