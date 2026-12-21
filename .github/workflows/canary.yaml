@@ -8,8 +8,9 @@ name: Weekly canary
 #      pyproject.toml (would the next release install?) and the latest published PyPI release
 #      (did an upstream dep pull its wheels out from under an already-shipped version?). This is
 #      exactly the check that would have caught cryptography 49 dropping its x86_64-macOS wheel.
+#      cryptography itself is exempt on Intel macOS, where it now always builds from source.
 #   2. install-smoke (real runners): install the published package with uv and import/run it on
-#      macos-latest (arm64), macos-15-intel (x86_64), and windows-latest.
+#      macos-latest (arm64) and windows-latest. Intel macOS has no install smoke: see the job.
 #
 # On failure the notify job files (or comments on) a deduplicated issue labeled
 # ci-failure + wf:canary — one open issue per stream, so four red Mondays make one thread.
@@ -62,13 +63,19 @@ jobs:
             echo "Latest published release: $latest"
           fi
           failed=0
+          # cryptography has shipped no x86_64-macOS wheel since 49, so on Intel macOS a wheels-only
+          # resolve silently falls back to the last version that had one (48.x), not the version a
+          # real install builds from source. Exempting it there keeps this leg describing what an
+          # Intel Mac actually installs, while still catching any other dependency losing its wheel.
           for target in x86_64-apple-darwin aarch64-apple-darwin x86_64-pc-windows-msvc; do
+            exempt=()
+            if [ "$target" = x86_64-apple-darwin ]; then exempt=(--no-binary cryptography); fi
             echo "::group::$target (repo pyproject.toml)"
             # stdout (the compiled lock) is discarded — only resolution success matters. Don't
             # use `-o /dev/null`: uv writes output atomically via a sibling temp file, which
             # fails inside /dev.
             if ! uv pip compile pyproject.toml --python-platform "$target" --python-version 3.14 \
-                --only-binary :all: > /dev/null; then
+                --only-binary :all: ${exempt[@]+"${exempt[@]}"} > /dev/null; then
               echo "::error::wheels-only resolution FAILED for $target against the repo pyproject.toml — the next release would not install there"
               failed=1
             fi
@@ -78,7 +85,7 @@ jobs:
             if [ "$GITHUB_EVENT_NAME" != "pull_request" ]; then
               echo "::group::$target (published docker-mcp-server==$latest)"
               if ! echo "docker-mcp-server==$latest" | uv pip compile - --python-platform "$target" \
-                  --python-version 3.14 --only-binary :all: > /dev/null; then
+                  --python-version 3.14 --only-binary :all: ${exempt[@]+"${exempt[@]}"} > /dev/null; then
                 echo "::error::wheels-only resolution FAILED for $target against published $latest — an upstream dep dropped wheels under a shipped release"
                 failed=1
               fi
@@ -89,19 +96,20 @@ jobs:
 
   install-smoke:
     # Real install of the *published* package on each platform's actual runner.
-    # macos-15-intel is the last Intel-macOS hosted runner label; GitHub retires it August 2027.
-    # When the label disappears, drop that matrix leg — wheel resolution for x86_64-apple-darwin
-    # continues in the resolve-crossplatform job above, which needs no Intel hardware.
+    # No Intel macOS leg: cryptography builds from source there, which needs OpenSSL 3, and
+    # Homebrew stopped shipping prebuilt Intel macOS packages in September 2026, so building
+    # OpenSSL alone took most of the old 20-minute budget. Intel macOS keeps the wheels-only
+    # resolution leg above; a native install there is documented in the README as untested.
     # Skipped on PRs: it installs the published release, so it never exercises PR content.
     if: github.event_name != 'pull_request'
     name: Install smoke (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
-    # 20, not 15: macos-15-intel now source-builds cryptography (brew install + Rust compile).
-    timeout-minutes: 20
+    # Under a minute observed on macos-latest and windows-latest (installs prebuilt wheels).
+    timeout-minutes: 10
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-latest, macos-15-intel, windows-latest]
+        os: [macos-latest, windows-latest]
     steps:
       - name: Set up uv
         uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
@@ -113,18 +121,6 @@ jobs:
           # Pinned (matching the Dockerfile's uv image tag) so this step never needs the
           # live "resolve latest" fetch to raw.githubusercontent.com.
           version: "0.11.21"
-
-      - name: Point the build at Homebrew's OpenSSL 3.x (Intel macOS only)
-        # macos-15-intel ships OpenSSL 1.1.1w (see actions/runner-images); cryptography >=44
-        # dropped OpenSSL 1.1.x support and now requires 3.0+. No x86_64 wheel exists (see
-        # resolve-crossplatform above), so this install source-builds — the Rust toolchain is
-        # already on the runner, but it still needs a compatible OpenSSL to link against.
-        if: matrix.os == 'macos-15-intel'
-        run: |
-          brew install openssl@3
-          prefix="$(brew --prefix openssl@3)"
-          echo "OPENSSL_DIR=$prefix" >> "$GITHUB_ENV"
-          echo "PKG_CONFIG_PATH=$prefix/lib/pkgconfig" >> "$GITHUB_ENV"
 
       - name: Import smoke (full tool-registration path, no daemon needed)
         run: uv run --no-project --python 3.14 --with docker-mcp-server python -c "import docker_mcp"
@@ -140,7 +136,9 @@ jobs:
     timeout-minutes: 10
     needs: [resolve-crossplatform, install-smoke]
     # PR failures are visible on the PR itself; the issue stream is for unattended runs.
-    if: failure() && github.event_name != 'pull_request'
+    # cancelled() too: a job that hits its timeout-minutes ends cancelled, not failed, and would
+    # otherwise skip this job and go unreported.
+    if: (failure() || cancelled()) && github.event_name != 'pull_request'
     permissions:
       contents: read   # checkout, to use the local composite action
       issues: write

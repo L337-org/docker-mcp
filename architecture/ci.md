@@ -88,12 +88,17 @@ A **weekly canary** (`.github/workflows/canary.yaml`, Mondays + dispatch) hunts 
 drift premerge CI can't see: wheels-only (`--only-binary :all:`) dependency resolution for Intel
 macOS / ARM macOS / Windows against both the repo `pyproject.toml` and the latest published PyPI
 release (the check that would have caught cryptography 49 dropping its x86_64-macOS wheel), plus
-real install smokes of the published package on `macos-latest`, `macos-15-intel` (Intel runner
-label retires Aug 2027), and `windows-latest` - `import docker_mcp` and `uvx docker-mcp-server
---version`. **PRs into main also run the repo-pyproject resolution leg** (the only part that
-exercises PR content), so a dependency change that breaks a platform is caught before merge; the
-published-package legs and issue filing stay schedule/dispatch-only. Failures on unattended runs
-file a deduplicated `ci-failure` + `wf:canary` issue via `.github/actions/file-failure-issue`,
-and a failed scheduled or pull request run is also posted to Slack (above).
+real install smokes of the published package on `macos-latest` and `windows-latest` -
+`import docker_mcp` and `uvx docker-mcp-server --version`. On Intel macOS cryptography is exempt
+from the wheels-only rule, because it has no x86_64-macOS wheel and a wheels-only resolve would
+otherwise quietly pick 48.x instead of the version a real install builds. Intel macOS has no
+install smoke: the build needs OpenSSL 3, and with Homebrew no longer shipping prebuilt Intel
+macOS packages, building it alone took most of the job's time budget, so a native Intel install
+is untested and the README says so. **PRs into main also run the repo-pyproject resolution
+leg** (the only part that exercises PR content), so a dependency change that breaks a platform is
+caught before merge; the published-package legs and issue filing stay schedule/dispatch-only.
+Failures on unattended runs, including a job cancelled by its own timeout, file a deduplicated
+`ci-failure` + `wf:canary` issue via `.github/actions/file-failure-issue`, and a failed scheduled
+or pull request run is also posted to Slack (above).
 `main()` handles `--version` (print the installed version, exit) before any daemon/network
 contact - the canary's entry-point smoke depends on it.

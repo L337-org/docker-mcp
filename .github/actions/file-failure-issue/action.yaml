@@ -38,9 +38,10 @@ runs:
 
         run_url="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
 
-        # The failed jobs have already completed by the time this (if: failure()) job runs.
+        # The failed jobs have already completed by the time this job runs. A job that hit its
+        # timeout-minutes ends "cancelled", so list those too, with the conclusion beside each.
         failed_jobs="$(gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}/jobs" --paginate \
-          --jq '.jobs[] | select(.conclusion == "failure") | "- \(.name)"' || true)"
+          --jq '.jobs[] | select(.conclusion == "failure" or .conclusion == "cancelled") | "- \(.name) (\(.conclusion))"' || true)"
         if [ -z "$failed_jobs" ]; then
           failed_jobs="- (could not list failed jobs — see the run)"
         fi
@@ -49,7 +50,7 @@ runs:
         An automated run of the **${GITHUB_WORKFLOW}** workflow failed.
 
         - Run: ${run_url}
-        - Failed jobs:
+        - Failed or cancelled jobs:
         ${failed_jobs}
 
         To re-run after fixing: Actions → ${GITHUB_WORKFLOW} → Run workflow (the Release
