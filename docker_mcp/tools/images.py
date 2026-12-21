@@ -5,6 +5,7 @@ Producing them, moving them between daemon and registry, and inspecting what is 
 
 # library of mcp tools relating to image management
 
+import json
 import os
 from typing import cast
 
@@ -264,7 +265,7 @@ def image_pull(  # noqa: DOC101,DOC103
 
 
 @tool()
-def image_push(  # noqa: DOC101,DOC103
+def image_push(  # noqa: DOC101,DOC103,DOC501,DOC503
     repository: str, tag: str | None = None, auth_config: dict | None = None, host: str | None = None
 ) -> str:
     """
@@ -272,9 +273,9 @@ def image_push(  # noqa: DOC101,DOC103
 
     The local image must already bear the target name - `image_tag` it with the
     registry-qualified `repository[:tag]` first; a bare name pushes to Docker Hub. Private
-    registries need credentials (`system_login`, or `docker login` on the host). A push the registry
-    refuses (bad credentials, no such repository) does not raise: check the last record for
-    `errorDetail`.
+    registries need credentials (`system_login`, or `docker login` on the host). A push the daemon
+    or registry refuses (bad credentials, an unreachable registry, no such tag) raises with the
+    daemon's error.
 
     Security: `auth_config` carries registry credentials, which many MCP clients log verbatim. Prefer
     `docker login` on the host so the `docker` module reuses credentials cached in
@@ -285,13 +286,20 @@ def image_push(  # noqa: DOC101,DOC103
             overrides the cached credential for this call only
 
     Returns:
-        str: The daemon's raw newline-delimited JSON progress records; a refused push's last record
-            carries `errorDetail` and `error`
+        str: The daemon's raw newline-delimited JSON progress records
     """
     output = _get_client(host).images.push(repository, tag=tag, stream=False, auth_config=auth_config, decode=False)
-    if isinstance(output, bytes):
-        return output.decode("utf-8", errors="replace")
-    return str(output)
+    text = output.decode("utf-8", errors="replace") if isinstance(output, bytes) else str(output)
+    # The daemon reports a failed push as a record inside a successful response, not as an HTTP error.
+    for line in text.splitlines():
+        try:
+            record = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(record, dict) and record.get("error"):
+            target = f"{repository}:{tag}" if tag else repository
+            raise RemoteFailureError(f"Pushing {target!r} failed: {record['error']}")
+    return text
 
 
 @tool()

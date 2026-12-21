@@ -3,6 +3,7 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 from docker.errors import APIError
+from mcp.server.mcpserver.exceptions import ToolError
 
 from docker_mcp.exceptions import RemoteFailureError, ToolInputError
 from docker_mcp.tools.images import (
@@ -116,6 +117,18 @@ def test_image_push():
     with _patch() as mock_client:
         mock_client.return_value.images.push.return_value = b"pushed\n"
         assert image_push("myrepo", tag="v1") == "pushed\n"
+
+
+def test_image_push_raises_the_daemon_s_error_from_inside_the_stream(on_the_wire):
+    # The shape a refused push really returns: progress records, then the error as a record.
+    stream = (
+        b'{"status":"The push refers to repository [docker.io/library/myrepo]"}\n'
+        b'{"errorDetail":{"message":"tag does not exist: myrepo:v9"},"error":"tag does not exist: myrepo:v9"}\n'
+    )
+    with _patch() as mock_client:
+        mock_client.return_value.images.push.return_value = stream
+        with pytest.raises(ToolError, match=r"Pushing 'myrepo:v9' failed: tag does not exist: myrepo:v9"):
+            on_the_wire("image_push", {"repository": "myrepo", "tag": "v9"})
 
 
 def test_image_remove():
