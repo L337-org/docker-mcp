@@ -14,10 +14,8 @@ from docker.errors import DockerException
 from docker_mcp.exceptions import RemoteFailureError, ToolInputError
 from docker_mcp.server import tool
 from docker_mcp.tools._utils import (
-    MAX_PAYLOAD_BYTES,
     drop_none,
     host_read_path,
-    join_bounded,
     open_host_read_file,
     stream_to_file,
 )
@@ -529,35 +527,28 @@ def image_import(  # noqa: DOC101,DOC103,DOC501,DOC503
 @tool()
 def image_save(  # noqa: DOC101,DOC103
     id_or_name: str,
-    dest_path: str | None = None,
+    dest_path: str,
     named: bool = False,
     overwrite: bool = False,
-    max_bytes: int = MAX_PAYLOAD_BYTES,
     host: str | None = None,
-) -> bytes | dict:
+) -> dict:
     """
-    Save an image as a tar archive: to a file on the server host, or in band.
+    Save an image as a tar archive written to a file on the server host.
 
     The archive keeps layers, tags, and metadata so `image_load` can restore it - different from
-    `container_export`, which flattens one container's filesystem. With `dest_path` the archive
-    streams straight to disk (no byte cap), so it handles large images - the file is written by
-    the server's user, `~` is expanded, and an existing file is refused unless
-    `overwrite=True`. Without `dest_path` the tar bytes are returned in band, capped at `max_bytes`
-    (default 32 MiB) because MCP base64-encodes them - a fallback for when no writable host path
-    exists (e.g. a containerized server without a bind mount).
+    `container_export`, which flattens one container's filesystem. The archive streams straight to
+    disk (no byte cap), so it handles large images - the file is written by the server's user, `~`
+    is expanded, and an existing file is refused unless `overwrite=True`.
 
     Args:
-        dest_path: Destination path on the server host; omit to return the bytes in band
+        dest_path: Destination path on the server host
         named: Whether to retain repository/tag names in the saved archive
         overwrite: Replace dest_path if it already exists
-        max_bytes: In-band mode: abort with ToolInputError beyond this many bytes (default 32 MiB)
 
     Returns:
-        bytes | dict: the tarball bytes (in band), or {"path": <resolved path>, "bytes_written": int}
+        dict: {"path": <resolved path>, "bytes_written": int}
     """
     image = _get_client(host).images.get(id_or_name)
-    if dest_path is None:
-        return join_bounded(image.save(named=named), max_bytes, f"save of image {id_or_name}")
     path, written = stream_to_file(image.save(named=named), dest_path, overwrite=overwrite)
     return {"path": str(path), "bytes_written": written}
 

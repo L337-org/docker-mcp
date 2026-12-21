@@ -393,10 +393,7 @@ def test_list_hosts_reports_redaction_notes_and_store_for_a_redacted_host_only(m
         in (prod["redaction"]["notes"])
     )
     assert not any("not swapped back" in note for note in prod["redaction"]["notes"])
-    assert (
-        "Bytes in band are refused here: container_archive_get, container_export without dest_path, "
-        "image_save without dest_path." in prod["redaction"]["notes"]
-    )
+    assert "Bytes in band are refused here: container_archive_get." in prod["redaction"]["notes"]
     assert (
         "Files written to disk by container_archive_get_to_file, container_export, image_save are not redacted."
         in prod["redaction"]["notes"]
@@ -423,7 +420,7 @@ def test_list_hosts_names_only_the_tools_that_are_registered(monkeypatch):
         ),
     )
     notes = system_module.host_list()[1]["redaction"]["notes"]
-    assert "Bytes in band are refused here: container_export without dest_path." in notes
+    assert not any(note.startswith("Bytes in band") for note in notes)
     assert "Files written to disk by container_archive_get_to_file, container_export are not redacted." in notes
 
 
@@ -2148,7 +2145,8 @@ def test_under_global_redaction_bytes_are_never_offered_in_band():
         "archive_get": False,
         "required": {"container_export": True, "image_save": True},
     }
-    assert run([]) == {"archive_get": True, "required": {"container_export": False, "image_save": False}}
+    # dest_path is required with or without redaction: neither tool returns bytes in band.
+    assert run([]) == {"archive_get": True, "required": {"container_export": True, "image_save": True}}
 
 
 def test_the_resource_guard_is_reading_a_full_surface():

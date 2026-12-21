@@ -381,21 +381,10 @@ def test_image_import_forwards_repository_and_tag_as_given():
     api.import_image_from_data.assert_called_once_with(b"rootfs", repository="myorg/rootfs:v1", tag="v1")
 
 
-def test_image_save():
-    image = MagicMock()
-    image.save.return_value = iter([b"chunk1", b"chunk2"])
-    with _patch() as mock_client:
-        mock_client.return_value.images.get.return_value = image
-        assert image_save("nginx") == b"chunk1chunk2"
-
-
-def test_save_image_raises_when_max_bytes_exceeded():
-    image = MagicMock()
-    image.save.return_value = iter([b"x" * 50, b"x" * 60])
-    with _patch() as mock_client:
-        mock_client.return_value.images.get.return_value = image
-        with pytest.raises(ToolInputError, match="exceeded max_bytes=100"):
-            image_save("nginx", max_bytes=100)
+def test_image_save_needs_a_dest_path(on_the_wire):
+    # Bytes in band could not be serialised by the MCP layer, so every call without one failed.
+    with pytest.raises(ToolError, match="dest_path"):
+        on_the_wire("image_save", {"id_or_name": "nginx"})
 
 
 def test_image_tag():

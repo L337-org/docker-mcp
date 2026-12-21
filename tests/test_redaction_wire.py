@@ -112,7 +112,7 @@ def test_at_the_budget_every_call_to_a_redacted_host_is_refused_before_it_runs(_
     assert wrapped(host="dev") == "x"
 
 
-@pytest.mark.parametrize("name", ["container_archive_get", "container_export", "image_save"])
+@pytest.mark.parametrize("name", ["container_archive_get"])
 def test_bytes_in_band_are_refused_on_a_redacted_host_only(_setup, name):
     wrapped, calls = _tool(b"tar bytes", name=name)
     with pytest.raises(ToolError, match=f"{name} cannot return bytes in band on host 'prod'"):

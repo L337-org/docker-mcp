@@ -85,8 +85,6 @@ NO_DAEMON_TOOLS = frozenset(
 # form of each is refused.
 BYTE_TOOLS: dict[str, str | None] = {
     "container_archive_get": None,
-    "container_export": "dest_path",
-    "image_save": "dest_path",
 }
 
 # Tools that write daemon output to a file on the server host, which is not redacted.  A test holds this to
