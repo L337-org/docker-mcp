@@ -13,8 +13,10 @@ import os
 import re
 import sys
 import threading
+import time
 import urllib.parse
 from collections.abc import Callable, Generator
+from datetime import datetime
 from pathlib import Path
 from typing import Any, Literal
 
@@ -718,10 +720,48 @@ def system_logout(registry: str | None = None, host: str | None = None) -> dict:
     return {"cleared": cleared}
 
 
+# A Go duration as `docker events --since` takes it, e.g. "10m", "1h30m", "0s".
+_DURATION_PART = re.compile(r"(\d+(?:\.\d+)?)(ns|us|µs|ms|s|m|h)")
+_DURATION_UNITS = {"ns": 1e-9, "us": 1e-6, "µs": 1e-6, "ms": 1e-3, "s": 1, "m": 60, "h": 3600}
+
+
+def _event_time(value: str | int | float, name: str) -> float:
+    """`value` as a unix timestamp, read the way `docker events` reads `--since`/`--until`.
+
+    The Engine takes only a unix timestamp and returns nothing, without an error, for anything else;
+    the CLI converts first, so this does too.
+
+    Args:
+        value: a unix timestamp, a duration before now ("10m"), or an RFC 3339 / ISO 8601 time
+        name: the argument's name, for the error
+
+    Returns:
+        float: seconds since the epoch
+
+    Raises:
+        ToolInputError: `value` is none of those
+    """
+    if isinstance(value, int | float):
+        return float(value)
+    text = value.strip()
+    with contextlib.suppress(ValueError):
+        return float(text)
+    if text and _DURATION_PART.sub("", text) == "":
+        seconds = sum(float(n) * _DURATION_UNITS[unit] for n, unit in _DURATION_PART.findall(text))
+        return time.time() - seconds
+    try:
+        # A time without a zone is local time, as the CLI reads it.
+        return datetime.fromisoformat(text).timestamp()
+    except ValueError:
+        raise ToolInputError(
+            f"`{name}` {value!r} is not a unix timestamp, a duration such as '10m', or an RFC 3339 time."
+        ) from None
+
+
 @tool()
 def system_events(  # noqa: DOC101,DOC103
-    since: str | None = None,
-    until: str | None = None,
+    since: str | int | float | None = None,
+    until: str | int | float | None = None,
     filters: dict | None = None,
     limit: int = 100,
     timeout_seconds: float = 30.0,
@@ -745,8 +785,9 @@ def system_events(  # noqa: DOC101,DOC103
     and so also sees one reached before the call.
 
     Args:
-        since: Show events created since this timestamp
-        until: Show events created until this timestamp
+        since: Show events created since this time: a unix timestamp, a duration before now ("10m"),
+            or an RFC 3339 time ("2026-01-01T09:00:00Z"; without a zone, local time)
+        until: Show events created until this time, in the same forms as `since`
         filters: Filters to apply to the event stream
         limit: Max events to return
         timeout_seconds: Max wall-clock seconds before returning what was collected
@@ -754,7 +795,12 @@ def system_events(  # noqa: DOC101,DOC103
     Returns:
         list: A list of decoded event dicts (length <= limit)
     """
-    stream = _get_client(host).events(since=since, until=until, filters=filters, decode=True)
+    stream = _get_client(host).events(
+        since=None if since is None else _event_time(since, "since"),
+        until=None if until is None else _event_time(until, "until"),
+        filters=filters,
+        decode=True,
+    )
     collected: list = []
     # The event stream is a CancellableStream; closing its socket from a watchdog timer unblocks
     # the iteration below (the blocked read surfaces as StopIteration), giving a hard time bound

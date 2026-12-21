@@ -132,13 +132,18 @@ def network_list(  # noqa: DOC101,DOC103
             combines with any `filters` given
 
     Returns:
-        list: One dict ({"Id", "Name", "Driver", "Scope", ...}) per network: summary attrs by default, full inspect
-            attrs (adding "Containers") when greedy=True
+        list: One dict ({"Id", "Name", "Driver", "Scope", ...}) per network: summary attrs without "Containers"
+            by default, full inspect attrs (adding "Containers") when greedy=True
     """
     if managed_only:
         filters = managed_filter(filters)
     kwargs: dict = {"greedy": greedy, **drop_none(names=names, ids=ids, filters=filters)}
-    return [n.attrs for n in _get_client(host).networks.list(**kwargs)]
+    networks = [n.attrs for n in _get_client(host).networks.list(**kwargs)]
+    if greedy:
+        return networks
+    # The Engine's list call returns `Containers` empty whatever is attached, which reads as "nothing on this
+    # network"; it is left out so only the greedy or inspect form, which fills it, ever carries it.
+    return [{key: value for key, value in network.items() if key != "Containers"} for network in networks]
 
 
 @tool()
