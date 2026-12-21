@@ -1094,7 +1094,6 @@ def test_wait_container_surfaces_daemon_error_message():
 
 
 def test_container_export_needs_a_dest_path(on_the_wire):
-    # Bytes in band could not be serialised by the MCP layer, so every call without one failed.
     with pytest.raises(ToolError, match="dest_path"):
         on_the_wire("container_export", {"id_or_name": "web"})
 

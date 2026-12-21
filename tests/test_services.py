@@ -284,7 +284,7 @@ def test_service_logs_coerces_str_chunks():
 
 
 def test_service_scale_reports_success_whatever_docker_py_returns(on_the_wire):
-    # docker-py 7.2.0 returns the daemon's response dict, not the bool its docstring promises.
+    # Service.scale returns update_service's response dict, not the bool its docstring promises.
     service = MagicMock()
     service.scale.return_value = {"Warnings": None}
     with _patch() as mock_client:

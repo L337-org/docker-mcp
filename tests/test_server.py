@@ -2126,27 +2126,20 @@ def test_every_registered_tool_and_resource_is_classified_for_redaction():
             assert scope is wire.Scope.DEFAULT_HOST, uri
 
 
-def test_under_global_redaction_bytes_are_never_offered_in_band():
+def test_under_global_redaction_the_byte_tools_are_not_offered():
     code = (
-        "import asyncio, json, docker_mcp; from docker_mcp.server import mcp; "
-        "tools = {t.name: t for t in asyncio.run(mcp.list_tools())}; "
-        "print(json.dumps({'archive_get': 'container_archive_get' in tools, "
-        "'required': {n: 'dest_path' in tools[n].input_schema.get('required', []) for n in "
-        "('container_export', 'image_save')}}))"
+        "import asyncio, docker_mcp; from docker_mcp.server import mcp; "
+        "print('container_archive_get' in {t.name for t in asyncio.run(mcp.list_tools())})"
     )
 
     def run(env_vars):
         result = subprocess.run(  # noqa: S603 - fixed argv, sys.executable, no shell; trusted test input
             [sys.executable, "-c", code], capture_output=True, text=True, env=_env_with(env_vars), check=True
         )
-        return json.loads(result.stdout)
+        return result.stdout.strip()
 
-    assert run(["DOCKER_MCP_SERVER_REDACT=1"]) == {
-        "archive_get": False,
-        "required": {"container_export": True, "image_save": True},
-    }
-    # dest_path is required with or without redaction: neither tool returns bytes in band.
-    assert run([]) == {"archive_get": True, "required": {"container_export": True, "image_save": True}}
+    assert run(["DOCKER_MCP_SERVER_REDACT=1"]) == "False"
+    assert run([]) == "True"
 
 
 def test_the_resource_guard_is_reading_a_full_surface():

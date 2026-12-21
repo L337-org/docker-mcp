@@ -1495,29 +1495,9 @@ def _bytes_only_in_band_under_global_redaction(name: str) -> bool:
         name: the tool's name
 
     Returns:
-        bool: True for a byte tool with no file form while `DOCKER_MCP_SERVER_REDACT` is on
+        bool: True for a byte tool while `DOCKER_MCP_SERVER_REDACT` is on
     """
-    return (
-        redaction_settings.enabled_globally()
-        and name in redaction_wire.BYTE_TOOLS
-        and redaction_wire.BYTE_TOOLS[name] is None
-    )
-
-
-def _require_byte_destination_under_global_redaction(parameters: dict, name: str) -> None:
-    """Advertise a byte tool's file destination as required while every host is redacted.
-
-    Display only, like the other schema surgery: the in-band form is refused at call time by the wire.
-
-    Args:
-        parameters: the tool's advertised input schema, edited in place
-        name: the tool's name
-    """
-    destination = redaction_wire.BYTE_TOOLS.get(name)
-    if destination and redaction_settings.enabled_globally() and destination in parameters.get("properties", {}):
-        required = parameters.setdefault("required", [])
-        if destination not in required:
-            required.append(destination)
+    return redaction_settings.enabled_globally() and name in redaction_wire.BYTE_TOOLS
 
 
 def tool[F: Callable[..., Any]](**kwargs: Any) -> Callable[[F], F]:
@@ -1615,7 +1595,6 @@ def tool[F: Callable[..., Any]](**kwargs: Any) -> Callable[[F], F]:
         if isinstance(parameters, dict):
             _slim_schema(parameters)
             _apply_host_schema(parameters, name, category)
-            _require_byte_destination_under_global_redaction(parameters, name)
         return target
 
     return decorator

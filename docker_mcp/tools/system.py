@@ -595,11 +595,7 @@ def _redaction_details(host: Host) -> dict:
             "argument, or a CLI tool's command line (use `env` or `vars` there).",
             "Never write a marker to a file: a call reading a file or archive that holds one is refused.",
         ]
-    in_band = [
-        name if destination is None else f"{name} without {destination}"
-        for name, destination in redaction_wire.BYTE_TOOLS.items()
-        if tool_usable_on(name, read_only=read_only)
-    ]
+    in_band = sorted(name for name in redaction_wire.BYTE_TOOLS if tool_usable_on(name, read_only=read_only))
     if in_band:
         notes.append(f"Bytes in band are refused here: {', '.join(in_band)}.")
     writers = [name for name in redaction_wire.FILE_TOOLS if tool_usable_on(name, read_only=read_only)]
@@ -721,15 +717,16 @@ def system_logout(registry: str | None = None, host: str | None = None) -> dict:
 
 
 # A Go duration as `docker events --since` takes it, e.g. "10m", "1h30m", "0s".
-_DURATION_PART = re.compile(r"(\d+(?:\.\d+)?)(ns|us|µs|ms|s|m|h)")
-_DURATION_UNITS = {"ns": 1e-9, "us": 1e-6, "µs": 1e-6, "ms": 1e-3, "s": 1, "m": 60, "h": 3600}
+_DURATION_PART = re.compile(r"(\d+(?:\.\d+)?)(ns|us|\u00b5s|\u03bcs|ms|s|m|h)")
+_DURATION_UNITS = {"ns": 1e-9, "us": 1e-6, "\u00b5s": 1e-6, "\u03bcs": 1e-6, "ms": 1e-3, "s": 1, "m": 60, "h": 3600}
 
 
 def _event_time(value: str | int | float, name: str) -> float:
     """`value` as a unix timestamp, read the way `docker events` reads `--since`/`--until`.
 
-    The Engine takes only a unix timestamp and returns nothing, without an error, for anything else;
-    the CLI converts first, so this does too.
+    The Engine reads only a unix timestamp.  Anything else yields no events and no error: the Engine
+    either rejects it, and docker-py's event stream ends silently on that error, or returns none.  The
+    CLI converts first, so this does too.  Other refusals on that stream still look like "no events".
 
     Args:
         value: a unix timestamp, a duration before now ("10m"), or an RFC 3339 / ISO 8601 time
@@ -742,10 +739,32 @@ def _event_time(value: str | int | float, name: str) -> float:
         ToolInputError: `value` is none of those
     """
     if isinstance(value, int | float):
-        return float(value)
-    text = value.strip()
-    with contextlib.suppress(ValueError):
-        return float(text)
+        number = float(value)
+    else:
+        text = value.strip()
+        try:
+            number = float(text)
+        except ValueError:
+            return _event_time_text(text, value, name)
+    if not math.isfinite(number):
+        raise ToolInputError(f"`{name}` {value!r} is not a finite unix timestamp.")
+    return number
+
+
+def _event_time_text(text: str, value: str, name: str) -> float:
+    """A duration or a date-time, for `_event_time`.
+
+    Args:
+        text: `value`, stripped
+        value: the caller's value, for the error
+        name: the argument's name, for the error
+
+    Returns:
+        float: seconds since the epoch
+
+    Raises:
+        ToolInputError: `text` is neither
+    """
     if text and _DURATION_PART.sub("", text) == "":
         seconds = sum(float(n) * _DURATION_UNITS[unit] for n, unit in _DURATION_PART.findall(text))
         return time.time() - seconds

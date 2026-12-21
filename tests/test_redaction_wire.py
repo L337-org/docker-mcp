@@ -309,8 +309,7 @@ def test_redaction_md_names_exactly_the_byte_and_file_tools():
 
     bullet = _redaction_md_section("## Where redaction applies", "**Raw bytes cannot be redacted**")
     named = set(re.findall(r"`([a-z]+_[a-z_]+)`", bullet))  # tool and argument names, not the `redact` option
-    destinations = {d for d in wire.BYTE_TOOLS.values() if d}
-    assert named == set(wire.BYTE_TOOLS) | set(wire.FILE_TOOLS) | destinations
+    assert named == set(wire.BYTE_TOOLS) | set(wire.FILE_TOOLS)
 
 
 def test_an_unterminated_quoted_env_value_is_not_harvested():

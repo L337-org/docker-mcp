@@ -284,22 +284,24 @@ def test_events_collects_full_stream_when_under_limit():
         ("10m", 1_000_000.0 - 600),
         ("1h30m", 1_000_000.0 - 5400),
         ("0s", 1_000_000.0),
+        ("1500\u03bcs", 1_000_000.0 - 0.0015),
+        ("1500\u00b5s", 1_000_000.0 - 0.0015),
         ("2024-01-01T00:00:00+01:00", 1704063600.0),
     ],
 )
 def test_event_times_are_converted_the_way_the_cli_converts_them(monkeypatch, value, expected):
-    # The Engine returns no events, and no error, for a time that is not a unix timestamp.
+    # The Engine reads only a unix timestamp; anything else comes back as no events.
     from docker_mcp.tools import system as system_module
 
     monkeypatch.setattr(system_module.time, "time", lambda: 1_000_000.0)
     assert system_module._event_time(value, "since") == expected
 
 
-@pytest.mark.parametrize("value", ["yesterday", "10x", "", "m"])
+@pytest.mark.parametrize("value", ["yesterday", "10x", "", "m", "nan", "inf", float("inf")])
 def test_an_event_time_the_cli_would_not_accept_is_refused(value):
     mock_client = MagicMock()
     with patch("docker_mcp.tools.system._get_client", return_value=mock_client):
-        with pytest.raises(ToolInputError, match="not a unix timestamp"):
+        with pytest.raises(ToolInputError, match="not a (finite )?unix timestamp"):
             system_events(since=value)
     mock_client.events.assert_not_called()
 

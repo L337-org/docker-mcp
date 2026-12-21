@@ -79,13 +79,9 @@ NO_DAEMON_TOOLS = frozenset(
     }
 )
 
-# Tools whose in-band output is raw bytes, which cannot be redacted without corrupting the archive.  The
-# value is the argument that sends the output to a file instead, or None where there is none.  Under the
-# global switch a tool with no such argument is not registered at all; on a redacted host the in-band
-# form of each is refused.
-BYTE_TOOLS: dict[str, str | None] = {
-    "container_archive_get": None,
-}
+# Tools whose output is raw bytes, which cannot be redacted without corrupting the archive.  Under the
+# global switch they are not registered at all; on a redacted host they are refused.
+BYTE_TOOLS = frozenset({"container_archive_get"})
 
 # Tools that write daemon output to a file on the server host, which is not redacted.  A test holds this to
 # the registered tools that take a `dest_path`.
@@ -131,18 +127,10 @@ def _label_for(scope: Scope, arguments: dict[str, Any]) -> str | None:
 def _refuse_bytes_in_band(name: str, arguments: dict[str, Any], label: str) -> str | None:
     if name not in BYTE_TOOLS:
         return None
-    to_file = BYTE_TOOLS[name]
-    if to_file is not None and arguments.get(to_file):
-        return None
-    alternative = (
-        f"pass `{to_file}` to write it to a file on the server host instead"
-        if to_file
-        else "use `container_archive_get_to_file`, which writes it to a file on the server host"
-    )
     return (
         f"{name} cannot return bytes in band on host {label!r}: its output there is redacted, and replacing "
-        f"text inside an archive would corrupt it. {alternative[0].upper()}{alternative[1:]}; the file is not "
-        "redacted. See REDACTION.md."
+        "text inside an archive would corrupt it. Use `container_archive_get_to_file`, which writes it to a file "
+        "on the server host; the file is not redacted. See REDACTION.md."
     )
 
 

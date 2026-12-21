@@ -280,7 +280,7 @@ def test_image_import_omits_unset_optionals_so_the_sdk_defaults_apply():
 
 def test_image_import_has_no_from_image_source():
     # The Engine treats an import from an image as a pull: `repository` is ignored and `tag` is
-    # applied to the source, so the parameter was removed rather than kept misleading.
+    # applied to the source.
     assert "from_image" not in inspect.signature(image_import).parameters
 
 
@@ -382,7 +382,6 @@ def test_image_import_forwards_repository_and_tag_as_given():
 
 
 def test_image_save_needs_a_dest_path(on_the_wire):
-    # Bytes in band could not be serialised by the MCP layer, so every call without one failed.
     with pytest.raises(ToolError, match="dest_path"):
         on_the_wire("image_save", {"id_or_name": "nginx"})
 

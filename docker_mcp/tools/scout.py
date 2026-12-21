@@ -530,21 +530,23 @@ def _vulnerability_change(new: dict, old: dict) -> dict[str, int]:
     }
 
 
-# Scout's reference schemes that name an image by its usual reference; the daemon accepts only the
-# reference itself.  Scout's other schemes (oci-dir://, archive://, fs://, sbom://) name no image.
-_IMAGE_SCHEMES = ("image://", "local://", "registry://")
+# Scout's schemes under which it analyses the local image, so the daemon's copy is the one compared;
+# the daemon accepts only the reference without the scheme.  Under registry:// Scout reads the
+# registry's image, which a local image of the same name need not match, and the other schemes name
+# no image.
+_LOCAL_IMAGE_SCHEMES = ("image://", "local://")
 
 
 def _daemon_reference(reference: str) -> str | None:
-    """`reference` as the daemon names it, or None when it names a directory, archive or SBOM.
+    """`reference` as the daemon names it, or None when the daemon's copy is not what Scout analysed.
 
     Args:
         reference: an image reference as Scout takes it, with or without a scheme
 
     Returns:
-        str | None: the reference without an image scheme, or None for a scheme that names no image
+        str | None: the reference without a local-image scheme, or None for any other scheme
     """
-    for scheme in _IMAGE_SCHEMES:
+    for scheme in _LOCAL_IMAGE_SCHEMES:
         if reference.startswith(scheme):
             return reference[len(scheme) :]
     return None if "://" in reference else reference
@@ -575,8 +577,8 @@ def _config_changes(image: str, to: str | None, host: str | None) -> dict:
     if new_ref is None or old_ref is None:
         return {
             "config_changes": None,
-            "config_changes_unavailable": "only read for image references; a directory, archive or SBOM has no "
-            "image configuration on the host",
+            "config_changes_unavailable": "only read for images Scout analysed from the host; a registry://, "
+            "directory, archive or SBOM reference is not read from the host's daemon",
         }
     try:
         images = _get_client(host).images
