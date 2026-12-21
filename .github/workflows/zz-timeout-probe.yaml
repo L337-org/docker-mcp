@@ -1,11 +1,15 @@
 name: zz timeout probe
-on: workflow_dispatch
+on:
+  push:
+    branches: [drop-intel-install-smoke]
+    paths: ['.github/workflows/zz-timeout-probe.yaml']
 permissions:
   contents: read
 jobs:
   slow:
     runs-on: ubuntu-latest
     timeout-minutes: 1
+    # probe run 2
     strategy:
       matrix:
         leg: [a, b]
