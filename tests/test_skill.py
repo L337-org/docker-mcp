@@ -15,6 +15,7 @@ the filesystem rather than a copy of either, so adding a tool or a reference fil
 the skill is updated to match. Daemon-backed behaviour lives in `tests/integration/test_skill.py`.
 """
 
+import asyncio
 import re
 import shutil
 import subprocess
@@ -22,7 +23,7 @@ from pathlib import Path
 
 import pytest
 
-from docker_mcp.server import tool_catalog
+from docker_mcp.server import mcp, tool_catalog
 
 _REPO_ROOT = Path(__file__).resolve().parent.parent
 _SKILL_DIR = _REPO_ROOT / "skills" / "l337-docker"
@@ -453,3 +454,65 @@ def test_every_task_composition_names_real_tools_and_files(figures_script):
         assert not missing, f"task {label!r} names tools that are not registered: {missing}"
         for relative in composition["skill_files"]:
             assert (_SKILL_DIR / relative).is_file(), f"task {label!r} names a missing skill file: {relative}"
+
+
+def test_every_task_call_uses_only_the_tools_its_set_up_cost_counts(figures_script):
+    """A task's work figures are added to the cost of fetching its `tools`, so a call to anything else
+    would be work whose definition was never paid for, and the total would read cheaper than it is.
+    The schema check catches a renamed or misspelt argument, which the server ignores rather than
+    rejects, so a typo would otherwise measure the call with that argument at its default.
+    """
+    schemas = {tool.name: tool.input_schema for tool in asyncio.run(mcp.list_tools())}
+    for label, composition in figures_script._TASKS.items():
+        assert composition["server_calls"], f"task {label!r} makes no server calls"
+        assert composition["skill_commands"], f"task {label!r} runs no skill commands"
+        for name, arguments in composition["server_calls"]:
+            assert name in composition["tools"], f"task {label!r} calls {name!r} without counting its definition"
+            accepted = set(schemas[name].get("properties", {}))
+            unknown = set(arguments) - accepted
+            assert not unknown, f"task {label!r} passes {name!r} arguments it does not take: {sorted(unknown)}"
+
+
+def test_every_skill_command_is_word_for_word_from_the_file_it_names(figures_script):
+    """The skill side of a task is meant to be the skill's own recipes, so a recipe edited in the skill
+    has to fail here until the copy in `_TASKS` follows it, and a command credited to a file the task
+    does not load would be work whose instructions were never paid for.  A command with no source is
+    a plain one the loaded files do not give, which the script's output labels as such.
+    """
+    for label, composition in figures_script._TASKS.items():
+        for command, source in composition["skill_commands"]:
+            if source is None:
+                continue
+            assert source in composition["skill_files"], f"task {label!r} credits {command!r} to unloaded {source}"
+            # Markdown tables escape a pipe as `\|`; the skill writes its container placeholder as `<c>`.
+            text = (_SKILL_DIR / source).read_text(encoding="utf-8").replace("\\|", "|")
+            recipe = command.replace("{c}", "<c>")
+            assert recipe in text, f"task {label!r}: {recipe!r} is not in {source} word for word"
+
+
+def test_the_work_daemon_is_removed_even_when_it_fails_to_start(figures_script, monkeypatch):
+    """`docker run` creates the container before it can fail to start it, so a failed start must still
+    remove it; otherwise a busy port leaves a privileged container behind on the developer's daemon.
+    """
+    calls = []
+
+    def fake_run(argv, **_kwargs):
+        calls.append(argv)
+        returncode = 125 if argv[1] == "run" else 0
+        return subprocess.CompletedProcess(argv, returncode, stdout="", stderr="port is already allocated")
+
+    monkeypatch.setattr(figures_script, "_executable", lambda name: name)
+    monkeypatch.setattr(figures_script.subprocess, "run", fake_run)
+    with pytest.raises(RuntimeError, match="port is already allocated"), figures_script._throwaway_daemon("dind"):
+        pytest.fail("the daemon should not have been yielded")
+    assert calls[-1][1:4] == ["rm", "-f", "-v"], f"no removal after a failed start: {calls}"
+
+
+def test_a_failing_command_at_the_head_of_a_pipe_fails_the_recipe(figures_script):
+    """Without pipefail the status is the last stage's, and `jq` exits 0 on empty input, so a daemon
+    error would be counted as a recipe's output instead of failing the run.
+    """
+    if shutil.which("bash") is None:
+        pytest.skip("needs bash")
+    result = figures_script._shell("false | cat", "tcp://127.0.0.1:1", check=False)
+    assert result.returncode != 0
