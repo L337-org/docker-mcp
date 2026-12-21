@@ -31,12 +31,14 @@ Note: If you're using the containerized MCP server or MCPB bundle, the Python an
 - [uv](https://docs.astral.sh/uv/) for dependency management
 - **Intel (x86_64) macOS only:** installing natively (via `uvx`/`pip`, the Claude plugin, or the
   `.mcpb` bundle, all of which resolve dependencies locally) requires [Rust](https://rustup.rs/) and OpenSSL 3.x, because
-  `cryptography` - a transitive dependency, via `mcp` -> `pyjwt[crypto]` - has shipped no x86_64
-  macOS wheel since version 49.0.0 and must be built from source there. A native install on Intel
-  macOS is not tested in this project's CI; the [container image](#run-as-a-container) is the
-  supported route there. It runs the same prebuilt Linux binary regardless of your Mac's CPU
-  architecture, so none of this applies to it. Homebrew no longer ships prebuilt packages for
-  Intel macOS, so getting OpenSSL 3 from it means building that from source too. See
+  two transitive dependencies have no x86_64 macOS wheel and must be built from source there:
+  `cryptography` (via `mcp` -> `pyjwt[crypto]`, none since 49.0.0), which also needs OpenSSL 3.x,
+  and `bcrypt` (via `docker[ssh]` -> `paramiko`, none since 5.1.0). Homebrew's
+  [support tiers](https://docs.brew.sh/Support-Tiers) say whether it still ships prebuilt
+  packages for Intel Macs; without them, installing OpenSSL from Homebrew builds that from source
+  as well. A native install on Intel macOS is not tested in this project's CI; the
+  [container image](#run-as-a-container) is the supported route there. It runs the same prebuilt
+  Linux binary regardless of your Mac's CPU architecture, so none of this applies to it. See
   [Security considerations](#security-considerations) for more.
 
 ## Using the server

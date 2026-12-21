@@ -38,8 +38,9 @@ runs:
 
         run_url="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
 
-        # The failed jobs have already completed by the time this job runs. A job that hit its
-        # timeout-minutes ends "cancelled", so list those too, with the conclusion beside each.
+        # The failed jobs have already completed by the time this job runs. A run can also hold
+        # cancelled jobs (one that hit its timeout-minutes ends "cancelled"), so list those too,
+        # with the conclusion beside each.
         failed_jobs="$(gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}/jobs" --paginate \
           --jq '.jobs[] | select(.conclusion == "failure" or .conclusion == "cancelled") | "- \(.name) (\(.conclusion))"' || true)"
         if [ -z "$failed_jobs" ]; then

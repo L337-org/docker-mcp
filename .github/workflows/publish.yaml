@@ -1089,7 +1089,10 @@ jobs:
   notify:
     # Files (or comments on) a `ci-failure` issue when any job above failed, so a partial release
     # is loud. Skipped jobs downstream of a failure don't mask it: `if: failure()` is true when
-    # anything in the needs chain failed. Silent on cancellation.
+    # anything in the needs chain failed. A cancelled job, including one that hit its
+    # timeout-minutes, files no issue: failure() does not match "cancelled". It is not silent:
+    # report-failures.yaml re-runs a job that got no runner and posts any other cancelled run
+    # to Slack, and filing here too would raise an issue for every missed runner.
     name: File failure issue
     runs-on: ubuntu-latest
     # Files or updates a single issue.
