@@ -76,6 +76,9 @@ CDN_HEADERS = ("x-served-by", "x-cache", "age", "x-pypi-last-serial")
 # How long a job waits for PyPI to serve a release, and how often it looks.
 PYPI_WAIT_SECONDS = 600
 PYPI_POLL_SECONDS = 10
+# Has uv log, for each page, whether it used its cached copy or asked the server.  A failed command's
+# error carries it, so "no such version" can be traced to the copy of the index uv read.
+UV_CACHE_LOG = {"RUST_LOG": "uv_client::cached_client=debug"}
 # How far back publish reads the branch's history, at one release per commit plus any reverts.
 MAX_HISTORY_COMMITS = 1000
 
@@ -492,6 +495,18 @@ def uv_env(cache: Path) -> dict[str, str]:
     return env
 
 
+def without_debug(output: str) -> str:
+    """Drop the lines UV_CACHE_LOG adds, which a command that succeeded does not need.
+
+    Args:
+        output: a command's output
+
+    Returns:
+        str: the output without its DEBUG lines, stripped
+    """
+    return "\n".join(line for line in output.splitlines() if not line.startswith("DEBUG ")).strip()
+
+
 @dataclass
 class PypiView:
     """What PyPI's JSON API said about a release on one read."""
@@ -634,7 +649,8 @@ def wait_for_pypi(
 
     Two requests from one machine moments apart can still be answered by different copies.  A caller
     whose next step is a uv command therefore passes `cache` and runs that command with it, so uv
-    uses the copy of the index that passed here instead of asking PyPI again.
+    uses the copy of the index that passed here instead of asking PyPI again.  That holds while uv
+    counts the copy as fresh, which PyPI's `max-age` makes ten minutes, so run the command at once.
 
     Args:
         version: the release
@@ -818,7 +834,7 @@ def build(args: argparse.Namespace) -> None:
         pypi_hashes = None
 
     log("== locking")
-    log(run(lock_argv, timeout=600, env=uv_env(cache), cwd=plugin).strip())
+    log(without_debug(run(lock_argv, timeout=600, env=uv_env(cache) | UV_CACHE_LOG, cwd=plugin)))
     check_lock(plugin, version, pypi_hashes)
     log(f"  uv.lock: {PACKAGE} {version} and every dependency pinned with sha256 hashes")
     if pypi_hashes is None:
@@ -1086,7 +1102,7 @@ def smoke(args: argparse.Namespace) -> None:
 
         launches = {"lock": locked_server, "manifest": manifest_server}
         for label, argv in launches.items():
-            reported = run([*argv, "--version"], timeout=900, env=child_env(base)).strip()
+            reported = without_debug(run([*argv, "--version"], timeout=900, env=child_env(base) | UV_CACHE_LOG))
             if version not in reported.split():
                 raise ReleaseError(f"{label} install reports {reported!r}, not {version}")
             log(f"  {label}: --version -> {reported}")

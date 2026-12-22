@@ -774,6 +774,16 @@ def test_the_wait_leaves_only_the_successful_attempts_cache(tmp_path, monkeypatc
     assert [p.name for p in cache.iterdir()] == ["attempt-3"]
 
 
+def test_uvs_cache_log_is_dropped_from_a_successful_commands_output():
+    # Lines captured from uv 0.11.21's `uv lock` with UV_CACHE_LOG set.
+    output = (
+        "Using CPython 3.14.8\n"
+        "DEBUG Found fresh response for: https://pypi.org/simple/docker-mcp-server/\n"
+        "Resolved 44 packages in 943ms\n"
+    )
+    assert release.without_debug(output) == "Using CPython 3.14.8\nResolved 44 packages in 943ms"
+
+
 def test_uv_failing_to_resolve_is_returned_with_uvs_own_words(uv_calls):
     calls, script = uv_calls
     script.append(
@@ -838,6 +848,7 @@ def test_build_locks_with_the_cache_the_wait_left(tmp_path, monkeypatch):
     def run(argv, *, env: dict[str, str], **kw):
         assert argv[:2] == ["uv", "lock"]
         assert [Path(env["UV_CACHE_DIR"])] == waited
+        assert env["RUST_LOG"] == release.UV_CACHE_LOG["RUST_LOG"]
         raise _Stop
 
     monkeypatch.setattr(release, "run", run)
@@ -886,6 +897,7 @@ def test_smoke_runs_the_manifest_install_with_the_cache_the_wait_left(tmp_path, 
             sync_caches.append(cache)
         elif argv[0] == "uvx":
             assert [cache] == waited
+            assert env["RUST_LOG"] == release.UV_CACHE_LOG["RUST_LOG"]
             raise _Stop
         return _VERSION
 
