@@ -1,8 +1,10 @@
 name: CodeQL
 
 on:
-  # Release branches require code scanning results, and a pull request's findings are compared with
-  # its base branch's own analysis, so both events cover them.
+  # List every branch whose ruleset has a `code_scanning` rule (check with
+  # `gh api repos/L337-org/docker-mcp/rules/branches/<branch>`), or its pull requests wait for a
+  # result that never comes.  Both events need it: a pull request's findings are compared with its
+  # base branch's own analysis.
   push:
     branches: [main, 'release/**']
   pull_request:
