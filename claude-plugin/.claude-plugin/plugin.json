@@ -1,7 +1,7 @@
 {
   "name": "docker-mcp-server",
   "displayName": "Docker MCP Server",
-  "version": "2.3.0",
+  "version": "2.3.1",
   "description": "Manage Docker through the Docker SDK for Python and the docker CLI: containers, images, networks, volumes, Compose, Swarm, Buildx, Scout, and OCI registries, exposed as MCP tools.",
   "author": {
     "name": "Gavin Lucas",
@@ -69,7 +69,7 @@
     "docker-mcp-server": {
       "command": "uvx",
       "args": [
-        "docker-mcp-server==2.3.0"
+        "docker-mcp-server==2.3.1"
       ],
       "env": {
         "DOCKER_MCP_SERVER_HOSTS": "${user_config.docker_hosts}",
