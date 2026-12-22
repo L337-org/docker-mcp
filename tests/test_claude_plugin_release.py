@@ -596,7 +596,7 @@ def _serve(monkeypatch, api_answers, uv_answers):
         clock[0] += seconds
 
     monkeypatch.setattr(release, "_fetch_once", fetch)
-    monkeypatch.setattr(release, "uv_resolves", lambda version: next_answer("uv"))
+    monkeypatch.setattr(release, "uv_resolves", lambda version, cache=None: next_answer("uv"))
     monkeypatch.setattr(release.time, "sleep", sleep)
     monkeypatch.setattr(release.time, "monotonic", lambda: clock[0])
     return sleeps
@@ -748,6 +748,42 @@ def test_uv_resolves_starts_from_an_empty_cache_every_time(uv_calls, tmp_path):
     assert all(env["UV_NO_CONFIG"] == "1" for _, env in calls)
 
 
+def test_the_wait_leaves_only_the_successful_attempts_cache(tmp_path, monkeypatch):
+    """The caller's next uv command must read the index copy that passed, never an earlier one."""
+    cache = tmp_path / "cache"
+    api = [_MISSING, _api(), _api()]
+    monkeypatch.setattr(release, "_fetch_once", lambda *a, **kw: api.pop(0))
+    monkeypatch.setattr(release.time, "sleep", lambda seconds: None)
+    monkeypatch.setattr(release.shutil, "which", lambda name, path=None: f"/usr/bin/{name}")
+    attempts = []
+
+    def run(argv, *, env: dict[str, str], **kw):
+        used = Path(env["UV_CACHE_DIR"])
+        assert used == cache
+        assert not used.exists(), "an attempt started with an earlier attempt's cache"
+        used.mkdir()
+        attempts.append(len(attempts) + 1)
+        (used / f"attempt-{attempts[-1]}").touch()
+        if attempts[-1] == 2:
+            raise release.ReleaseError("there is no version of docker-mcp-server==1.0")
+        return "docker-mcp-server==1.0\n"
+
+    monkeypatch.setattr(release, "run", run)
+    # Attempt 1: uv resolves but the JSON API lacks the release.  Attempt 2: the reverse.
+    assert release.wait_for_pypi("1.0", None, cache=cache) == _DIGESTS
+    assert [p.name for p in cache.iterdir()] == ["attempt-3"]
+
+
+def test_uvs_cache_log_is_dropped_from_a_successful_commands_output():
+    # Lines captured from uv 0.11.21's `uv lock` with UV_CACHE_LOG set.
+    output = (
+        "Using CPython 3.14.8\n"
+        "DEBUG Found fresh response for: https://pypi.org/simple/docker-mcp-server/\n"
+        "Resolved 44 packages in 943ms\n"
+    )
+    assert release.without_debug(output) == "Using CPython 3.14.8\nResolved 44 packages in 943ms"
+
+
 def test_uv_failing_to_resolve_is_returned_with_uvs_own_words(uv_calls):
     calls, script = uv_calls
     script.append(
@@ -782,22 +818,42 @@ def _record_waits(monkeypatch, events: list[str]):
     monkeypatch.setattr(release, "wait_for_pypi", wait)
 
 
-def test_build_waits_for_pypi_before_reading_it(tmp_path, monkeypatch):
-    events: list[str] = []
-    _record_waits(monkeypatch, events)
-    monkeypatch.setattr(release, "pypi_release_files", lambda *a: events.append("read PyPI"))
-    monkeypatch.setattr(release, "run", lambda argv, **kw: events.append(" ".join(argv[:2])))
+def _build_args(tmp_path: Path) -> argparse.Namespace:
     # build() copies the source's plugin folder whole, so hand it the files git would commit rather
     # than the working tree, which may hold a developer's git-ignored files.
     source_root = tmp_path / "source"
     copy_plugin(source_root / "claude-plugin")
     shutil.copy2(_ROOT / "pyproject.toml", source_root / "pyproject.toml")
-    args = argparse.Namespace(
+    return argparse.Namespace(
         version=_VERSION, out=str(tmp_path / "out"), source_root=str(source_root), source="pypi", expect_dist=None
     )
+
+
+def test_build_waits_for_pypi_before_reading_it(tmp_path, monkeypatch):
+    events: list[str] = []
+    _record_waits(monkeypatch, events)
+    monkeypatch.setattr(release, "pypi_release_files", lambda *a: events.append("read PyPI"))
+    monkeypatch.setattr(release, "run", lambda argv, **kw: events.append(" ".join(argv[:2])))
     with pytest.raises(_Stop):
-        release.build(args)
+        release.build(_build_args(tmp_path))
     assert events == ["wait"], "the wait must come before PyPI's files are read and before `uv lock`"
+
+
+def test_build_locks_with_the_cache_the_wait_left(tmp_path, monkeypatch):
+    """`uv lock` asking PyPI again could be served an older index than the one the wait saw."""
+    waited: list[Path] = []
+    monkeypatch.setattr(release, "wait_for_pypi", lambda version, expect, *, cache: waited.append(cache))
+    monkeypatch.setattr(release, "pypi_release_files", lambda *a: set())
+
+    def run(argv, *, env: dict[str, str], **kw):
+        assert argv[:2] == ["uv", "lock"]
+        assert [Path(env["UV_CACHE_DIR"])] == waited
+        assert env["RUST_LOG"] == release.UV_CACHE_LOG["RUST_LOG"]
+        raise _Stop
+
+    monkeypatch.setattr(release, "run", run)
+    with pytest.raises(_Stop):
+        release.build(_build_args(tmp_path))
 
 
 def _build_dir(tmp_path: Path, source: str) -> Path:
@@ -828,6 +884,27 @@ def test_smoke_waits_for_pypi_before_the_manifest_install_only_for_a_pypi_build(
     with pytest.raises(_Stop):
         release.smoke(args)
     assert events == expected
+
+
+def test_smoke_runs_the_manifest_install_with_the_cache_the_wait_left(tmp_path, monkeypatch):
+    waited: list[Path] = []
+    sync_caches: list[Path] = []
+    monkeypatch.setattr(release, "wait_for_pypi", lambda version, expect, *, cache: waited.append(cache))
+
+    def run(argv, *, env: dict[str, str], **kw):
+        cache = Path(env["UV_CACHE_DIR"])
+        if argv[:2] == ["uv", "sync"]:
+            sync_caches.append(cache)
+        elif argv[0] == "uvx":
+            assert [cache] == waited
+            assert env["RUST_LOG"] == release.UV_CACHE_LOG["RUST_LOG"]
+            raise _Stop
+        return _VERSION
+
+    monkeypatch.setattr(release, "run", run)
+    with pytest.raises(_Stop):
+        release.smoke(argparse.Namespace(build=str(_build_dir(tmp_path, "pypi")), docker=False))
+    assert sync_caches != waited, "the wait empties its cache, so it must not be given the first install's"
 
 
 def test_the_pypi_job_waits_after_publishing_and_verify_checks_too():

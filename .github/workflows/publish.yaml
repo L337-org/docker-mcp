@@ -34,7 +34,8 @@ name: Release
 # each set of request headers.  A job that reads PyPI also waits first, since its runner may reach a
 # CDN location still holding an older copy than the one the pypi job saw.  The waits are in
 # scripts/claude_plugin_release.py; they ask uv itself to resolve the release, since only uv's own
-# request is sure to get the copy uv will, and log what uv and the CDN said.
+# request is sure to get the copy uv will, and log what uv and the CDN said.  Even then a second
+# request moments later can get an older copy, so the plugin jobs resolve with the wait's cache.
 #
 # Two releases published minutes apart run in parallel (per-tag concurrency groups); the only
 # shared mutable state is the Docker Hub description (last-writer-wins, identical content) —
