@@ -650,7 +650,7 @@ def wait_for_pypi(
     Two requests from one machine moments apart can still be answered by different copies.  A caller
     whose next step is a uv command therefore passes `cache` and runs that command with it, so uv
     uses the copy of the index that passed here instead of asking PyPI again.  That holds while uv
-    counts the copy as fresh, which PyPI's `max-age` makes ten minutes, so run the command at once.
+    counts the copy as fresh (PyPI's `Cache-Control: max-age`), so run the command at once.
 
     Args:
         version: the release
