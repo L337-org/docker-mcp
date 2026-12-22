@@ -571,16 +571,18 @@ def read_json_api(version: str) -> PypiView:
     return PypiView(files if is_complete(files) else None, note)
 
 
-def uv_resolves(version: str) -> tuple[bool, str]:
+def uv_resolves(version: str, cache: Path | None = None) -> tuple[bool, str]:
     """Ask uv whether it can resolve the release from PyPI's index, as `uvx` and `uv lock` will.
 
     PyPI's CDN keeps a separate copy of the index for each set of request headers at each location,
     so a read with any other client can see a fresher copy than uv is served.  Asking uv itself
-    sends exactly uv's request.  Each call starts from an empty cache, as the build's `uv lock` and
-    the smoke's `uvx` do, so a copy cached by an earlier attempt cannot answer for it.
+    sends exactly uv's request.  Each call starts from an empty cache, so a copy cached by an earlier
+    attempt cannot answer for it.
 
     Args:
         version: the release
+        cache: the uv cache directory to use, deleted first if it exists and left in place for the
+            caller, or None for one that is discarded
 
     Returns:
         tuple: (whether uv resolved exactly this version, what uv said, for the log); any uv failure,
@@ -595,6 +597,10 @@ def uv_resolves(version: str) -> tuple[bool, str]:
     with tempfile.TemporaryDirectory(prefix="pypi-wait-") as tmp:
         requirements = Path(tmp) / "requirements.in"
         requirements.write_text(pin + "\n", encoding="utf-8")
+        if cache is None:
+            cache = Path(tmp) / "cache"
+        elif cache.exists():
+            shutil.rmtree(cache)
         argv = [
             "uv", "pip", "compile", str(requirements), "--no-deps", "--no-header", "--no-annotate",
             "--default-index", PYPI_INDEX,
@@ -603,7 +609,7 @@ def uv_resolves(version: str) -> tuple[bool, str]:
             "--python-version", f"{sys.version_info.major}.{sys.version_info.minor}",
         ]  # fmt: skip
         try:
-            output = run(argv, timeout=120, env=uv_env(Path(tmp) / "cache"))
+            output = run(argv, timeout=120, env=uv_env(cache))
         except ReleaseError as exc:
             return False, f"uv does not resolve {pin}: {exc}"
     resolved = pin in output.split()
@@ -614,6 +620,7 @@ def wait_for_pypi(
     version: str,
     expect: dict[str, str] | None,
     *,
+    cache: Path | None = None,
     timeout: float = PYPI_WAIT_SECONDS,
     interval: float = PYPI_POLL_SECONDS,
 ) -> dict[str, str]:
@@ -625,10 +632,16 @@ def wait_for_pypi(
     API and with what uv said, so a stale copy can be told apart from a missing release from the log
     alone.
 
+    Two requests from one machine moments apart can still be answered by different copies.  A caller
+    whose next step is a uv command therefore passes `cache` and runs that command with it, so uv
+    uses the copy of the index that passed here instead of asking PyPI again.
+
     Args:
         version: the release
         expect: filename -> sha256 of the files this run uploaded, or None to accept what PyPI
             serves (a re-run, or a job without the upload to hand)
+        cache: where to leave the uv cache of the attempt that succeeded; anything already there is
+            deleted
         timeout: seconds to keep looking
         interval: seconds between looks
 
@@ -649,7 +662,7 @@ def wait_for_pypi(
                 f"PyPI serves {PACKAGE} {version} as {api.files}, but this run uploaded {expect}; "
                 "PyPI is not serving what was uploaded, so investigate before re-running"
             )
-        resolved, uv_note = uv_resolves(version)
+        resolved, uv_note = uv_resolves(version, cache)
         if api.files is not None and resolved:
             log(
                 f"  PyPI serves {PACKAGE} {version} and uv resolves it (attempt {attempt}):\n"
@@ -787,8 +800,8 @@ def build(args: argparse.Namespace) -> None:
     if args.source == "pypi":
         log(f"== checking {PACKAGE} {version} on PyPI")
         # Both reads below, and `uv lock`, must see the release; this runner's CDN location may
-        # still hold an older copy than the one the pypi job saw.
-        wait_for_pypi(version, None)
+        # still hold an older copy than the one the pypi job saw.  `uv lock` runs with this cache.
+        wait_for_pypi(version, None, cache=cache)
         downloads = out / "pypi"
         downloads.mkdir()
         pypi_hashes = pypi_release_files(version, downloads, Path(args.expect_dist) if args.expect_dist else None)
@@ -1053,8 +1066,11 @@ def smoke(args: argparse.Namespace) -> None:
         log("== install 2: the manifest's own command")
         if not local:
             # Install 1 fetched files by the URLs in the lock; this one resolves the version from
-            # the index, which this runner's CDN location may not have refreshed yet.
-            wait_for_pypi(version, None)
+            # the index, which this runner's CDN location may not have refreshed yet.  The wait
+            # needs a cache of its own, since it empties the one it is given.
+            index_cache = work / "index-cache"
+            wait_for_pypi(version, None, cache=index_cache)
+            base["UV_CACHE_DIR"] = str(index_cache)
         server = manifest["mcpServers"][PACKAGE]
         manifest_server = [server["command"], *find_links, *server["args"]]
         if local:
