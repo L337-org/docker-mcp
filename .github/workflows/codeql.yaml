@@ -1,10 +1,14 @@
 name: CodeQL
 
 on:
+  # List every branch whose ruleset has a `code_scanning` rule (check with
+  # `gh api repos/L337-org/docker-mcp/rules/branches/<branch>`), or its pull requests wait for a
+  # result that never comes.  Both events need it: a pull request's findings are compared with its
+  # base branch's own analysis.
   push:
-    branches: [main]
+    branches: [main, 'release/**']
   pull_request:
-    branches: [main]
+    branches: [main, 'release/**']
   schedule:
     - cron: '0 3 * * 0'
 
