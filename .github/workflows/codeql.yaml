@@ -1,10 +1,12 @@
 name: CodeQL
 
 on:
+  # Release branches require code scanning results, and a pull request's findings are compared with
+  # its base branch's own analysis, so both events cover them.
   push:
-    branches: [main]
+    branches: [main, 'release/**']
   pull_request:
-    branches: [main]
+    branches: [main, 'release/**']
   schedule:
     - cron: '0 3 * * 0'
 
