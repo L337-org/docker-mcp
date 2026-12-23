@@ -32,10 +32,11 @@ dependencies = [
     "docker[ssh]>=7.2.0",
     "httpx>=0.28.1",
     # server.py imports MCPServer from mcp.server.mcpserver (mcp 2.0.0 removed the 1.x
-    # mcp.server.fastmcp.FastMCP surface this used to import). Floor 2.4.1: the release MCP tasks
-    # were tested on. The registrars need 2.1.0 on their own account: from there a deliberate
-    # ToolError/ResourceError keeps its wording, where 2.0.0 flattened it. No upper cap: there's no
-    # known 3.x incompatibility to guard against, and the two guards in
+    # mcp.server.fastmcp.FastMCP surface this used to import). Floor 2.4.1: compact_json and
+    # _compact_results are written to match how the SDK renders a result from 2.4 on, as compact JSON
+    # with a list as one block per item. The registrars need 2.1.0 on their own account: from there a
+    # deliberate ToolError/ResourceError keeps its wording, where 2.0.0 flattened it. No upper cap:
+    # there's no known 3.x incompatibility to guard against, and the two guards in
     # tests/test_pyproject_pins.py fail CI the day an installed mcp stops providing the import path
     # or the error classification the code relies on.
     "mcp>=2.4.1",
