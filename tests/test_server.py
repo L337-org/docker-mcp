@@ -356,6 +356,10 @@ def test_every_registered_tool_is_classified():
 
 # Public functions of the back end that are not an operation on Docker a tool would offer, each with what it is.
 _NOT_OPERATIONS = {
+    "containers.container_events": "part of what the `container` tool reads to diagnose one",
+    "containers.is_running": "says whether a row is of a running container",
+    "containers.readable_size": "words a size",
+    "containers.short_id": "shortens an id",
     "docs.enabled_sections": "says which sections to offer",
     "docs.fetch_section": "fetches a documentation page, and reaches no daemon",
     "docs.section_url": "a lookup `fetch_section` uses",
@@ -386,21 +390,18 @@ def test_every_back_end_operation_is_classified():
     assert unclassified == set(_NOT_OPERATIONS)
 
 
-def test_the_server_itself_offers_nothing_until_a_tool_is_added():
+def test_the_server_offers_these_tools_and_no_prompts_or_resources():
     """In a child without the stand-in, so this is the surface a client gets."""
     code = (
         "import asyncio, docker_mcp; from docker_mcp.server import mcp\n"
-        "for kind in (mcp.list_tools, mcp.list_prompts, mcp.list_resources, mcp.list_resource_templates):\n"
+        "print([tool.name for tool in asyncio.run(mcp.list_tools())])\n"
+        "for kind in (mcp.list_prompts, mcp.list_resources, mcp.list_resource_templates):\n"
         "    print(len(asyncio.run(kind())))\n"
-        "print(mcp.instructions)"
     )
     result = subprocess.run(  # noqa: S603 - fixed argv, sys.executable, no shell; trusted test input
         [sys.executable, "-c", code], capture_output=True, text=True, env=_env_with([]), check=True
     )
-    assert result.stdout.splitlines() == [
-        *("0" for _ in range(4)),
-        "docker-mcp-server: Docker through docker-py and the docker CLI.",
-    ]
+    assert result.stdout.splitlines() == ["['container']", "0", "0", "0"]
 
 
 def test_all_classified_tools_are_registered_by_default():
@@ -1415,7 +1416,7 @@ DELIBERATE_CRASHES = {
     ("_hosts.py", "load"): 1,
     # `SystemExit` on a malformed DOCKER_MCP_SERVER_REDACT_NAMES, for the same reason as the
     # DOCKER_MCP_SERVER_HOSTS one above: raised at import, before there is a client to tell.
-    ("redaction/settings.py", "load"): 1,
+    ("redaction/settings.py", "load"): 2,
     # Pickling a stored credential would copy it out of this process's memory; only a programming error
     # tries, and no caller can act on the refusal, so its text belongs in the log.
     ("redaction/store.py", "__reduce__"): 1,
@@ -1520,10 +1521,10 @@ def test_the_library_failure_table_orders_narrow_before_broad():
     """
     import docker.errors
 
-    from docker_mcp.server import _LIBRARY_FAILURES
+    from docker_mcp._failures import LIBRARY_FAILURES
 
     assert issubclass(docker.errors.NotFound, docker.errors.DockerException), "hierarchy assumption is stale"
-    types = [library_type for library_type, _ in _LIBRARY_FAILURES]
+    types = [library_type for library_type, _ in LIBRARY_FAILURES]
     for index, library_type in enumerate(types):
         for later in types[index + 1 :]:
             assert not issubclass(later, library_type), (
@@ -1562,9 +1563,9 @@ def test_the_library_failure_table_orders_narrow_before_broad():
     ],
 )
 def test_a_library_failure_is_classified_by_the_table(exception, expected):
-    from docker_mcp.server import _as_project_failure
+    from docker_mcp._failures import as_project_failure
 
-    assert type(_as_project_failure(exception)).__name__ == expected
+    assert type(as_project_failure(exception)).__name__ == expected
 
 
 def test_a_daemon_rejection_reaches_the_caller_with_its_own_text(monkeypatch, on_the_wire):

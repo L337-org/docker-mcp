@@ -6,6 +6,10 @@
 Deep detail behind the summaries in [../AGENTS.md](../AGENTS.md).
 Read this before changing any `@tool()` docstring.
 
+A tool with actions follows [adding-a-tool.md](adding-a-tool.md) for its format: no `Args:` or `Returns:`, since its
+parameters are described in their annotations and its results by a published schema.  The rest of this file is for a
+function without actions, though what makes a description good is the same for both.
+
 ## Tool function format
 
 All `@tool()` functions must follow this exact docstring format:

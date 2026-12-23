@@ -7,17 +7,21 @@ Their lifecycle, and reaching inside a running one for logs, execution, stats an
 
 import math
 import re
+import shlex
 import threading
 import time
 from collections.abc import Iterable
-from typing import Any, Literal, TypedDict, cast
+from datetime import UTC, datetime
+from typing import Annotated, Any, Literal, NotRequired, Required, TypedDict, cast
 
 import docker.errors
 import docker.models.containers
 import requests.exceptions
 import urllib3.exceptions
+from pydantic import Field
 
-from docker_mcp.backend._labels import managed_filter, with_provenance
+from docker_mcp.backend._labels import with_provenance
+from docker_mcp.backend._results import redact_for_host, redact_lines_for_host
 from docker_mcp.backend._utils import (
     MAX_PAYLOAD_BYTES,
     as_byte_chunks,
@@ -28,11 +32,11 @@ from docker_mcp.backend._utils import (
     open_host_read_file,
     stream_to_file,
 )
-from docker_mcp.backend.system import _MAX_WAIT_SECONDS, _get_client, guard_not_self
+from docker_mcp.backend.system import _MAX_WAIT_SECONDS, _event_time, _get_client, guard_not_self, system_events
 from docker_mcp.exceptions import RemoteFailureError, ToolInputError
 
 
-class RestartPolicy(TypedDict, total=False):
+class RestartPolicy(TypedDict, total=False):  # noqa: DOC601,DOC603
     """Restart policy for container_run, mirroring the `docker` module's expected dict shape.
 
     Attributes:
@@ -396,84 +400,669 @@ def container_create(  # noqa: DOC101,DOC103
     return container.attrs
 
 
-def container_inspect(id_or_name: str, host: str | None = None) -> dict:  # noqa: DOC101,DOC103
-    """
-    Return the full inspect detail for a single container.
-
-    Use this when you need complete information about one container - config, state,
-    network settings, mounts, environment variables, and resource limits. To enumerate many
-    containers use `container_list`, which returns this same payload per container only with
-    verbose=True. For just logs or stats use `container_logs` / `container_stats`.
-
-    Returns:
-        dict: Full container inspect attrs (equivalent to `docker inspect`)
-    """
-    return _get_client(host).containers.get(id_or_name).attrs
+# --- reading containers -------------------------------------------------------------------------------
+#
+# Each read returns what a client is told, already in words, readable sizes and RFC 3339 times, so no tool formats.
 
 
-def container_list(  # noqa: DOC101,DOC103,DOC501,DOC503
-    all: bool = False,
-    since: str | None = None,
-    before: str | None = None,
-    limit: int | None = None,
-    filters: dict | None = None,
-    verbose: bool = False,
-    ignore_removed: bool = False,
-    managed_only: bool = False,
-    host: str | None = None,
-) -> list:
-    """
-    List containers on the daemon (running only by default).
+class Limits(TypedDict, total=False):  # noqa: DOC601,DOC603
+    """The limits set on a container; one that is not set is absent."""
 
-    Pass all=True to include stopped containers. For environment and full config pass verbose=True, or
-    use `container_inspect` for one container. For a compose project `compose_ps` groups containers by
-    service; for swarm services use `service_ps` (tasks may live on other nodes).
+    memory_bytes: int
+    memory: str
+    cpus: float
+    cpuset: str
+    pids: int
+
+
+class Container(TypedDict, total=False):  # noqa: DOC601,DOC603
+    """A container, wherever a result shows one.  A list row carries the first part, from `name` to `service`."""
+
+    host: str
+    name: Required[str]
+    id: Required[str]
+    image: str
+    state: Annotated[str, Field(description="created, running, paused, restarting, removing, exited or dead")]
+    state_age: Annotated[str, Field(description="How long it has been running, or stopped")]
+    exit_code: Annotated[int, Field(description="Of the last run, when it is not running")]
+    health: str
+    ports: Annotated[list[str], Field(description="Published as address:port->port/protocol")]
+    networks: Annotated[dict[str, str], Field(description="Each network and its address there")]
+    project: Annotated[str, Field(description="Compose project")]
+    service: Annotated[str, Field(description="Compose or Swarm service")]
+    error: Annotated[str, Field(description="Docker's own error, such as why it could not start")]
+    oom_killed: Annotated[bool, Field(description="Present when it ran out of memory")]
+    created_at: str
+    started_at: str
+    finished_at: str
+    restart_count: Annotated[int, Field(description="By its restart policy")]
+    restart_policy: Annotated[str, Field(description="Absent when it is never restarted")]
+    command: str
+    user: str
+    working_dir: str
+    mounts: Annotated[list[str], Field(description="source:destination:mode")]
+    limits: Limits
+    labels: Annotated[dict[str, str], Field(description="Without Compose's and Swarm's own")]
+    environment: list[str]
+    raw: Annotated[dict[str, Any], Field(description="From Docker's own document")]
+
+
+# What `container_list` fills in without inspecting each container.
+ROW_FIELDS = ("name", "id", "image", "state", "state_age", "exit_code", "health", "ports", "networks", "project")
+ROW_FIELDS += ("service",)
+
+
+class HealthCheck(TypedDict):  # noqa: DOC601,DOC603
+    """One run of a container's health check."""
+
+    at: str
+    exit_code: int
+    output: str
+
+
+class ContainerReading(TypedDict):  # noqa: DOC601,DOC603
+    """One container, as its summary, its last health checks and Docker's own document."""
+
+    summary: Container
+    health_checks: list[HealthCheck]
+    raw: dict[str, Any]
+
+
+class LogLine(TypedDict):  # noqa: DOC601,DOC603
+    """One log line; `at` is absent where the logging driver gave no time."""
+
+    at: NotRequired[str]
+    text: str
+
+
+class LogReading(TypedDict):  # noqa: DOC601,DOC603
+    """Log lines, oldest first, and whether the container has earlier ones that were not asked for."""
+
+    lines: list[LogLine]
+    earlier: bool
+
+
+class Usage(TypedDict, total=False):  # noqa: DOC601,DOC603
+    """What a running container is using, as `docker stats` works it out."""
+
+    cpu_percent: Annotated[float, Field(description="100 is one CPU fully used")]
+    memory_used_bytes: int
+    memory_used: str
+    memory_limit_bytes: int
+    memory_limit: str
+    memory_percent: float
+    network_received_bytes: int
+    network_received: str
+    network_sent_bytes: int
+    network_sent: str
+    disk_read_bytes: int
+    disk_read: str
+    disk_written_bytes: int
+    disk_written: str
+    processes: int
+
+
+class ContainerEvent(TypedDict, total=False):  # noqa: DOC601,DOC603
+    """Something that happened to a container."""
+
+    at: Required[str]
+    event: Required[str]
+    exit_code: int
+
+
+# The Engine's filters for a container list (its API reference, `ContainerList`), and the states it accepts.
+LIST_FILTERS = frozenset(
+    "ancestor annotation before expose exited health id isolation is-task label name network publish since status "
+    "volume".split()
+)
+ContainerState = Literal["created", "restarting", "running", "removing", "paused", "exited", "dead"]
+# What `docker ps` counts as running, and so shows by default.
+_RUNNING = frozenset({"running", "paused", "restarting"})
+
+_COMPOSE_LABEL = "com.docker.compose."
+_SWARM_LABEL = "com.docker.swarm."
+_SHORT_ID = 12
+_STATUS_TEXT = re.compile(
+    r"(?:Up |(?:Exited|Restarting) \((?P<code>\d+)\) )(?P<age>.+?)(?: ago)?(?: \((?P<note>[^)]*)\))?$"
+)
+_HEALTH_NOTES = {"healthy": "healthy", "unhealthy": "unhealthy", "health: starting": "starting"}
+
+
+def short_id(full: str) -> str:
+    """A Docker ID as the CLI shortens it.
 
     Args:
-        all: Show all containers, including stopped ones (default False: running only)
-        since: Only show containers created after this id or name
-        before: Only show containers created before this id or name
-        limit: Maximum number of results
-        filters: Filter by attributes (e.g. status, label)
-        verbose: Return each container's full inspect payload instead of its list entry (one inspect call each)
-        ignore_removed: With verbose=True, skip a container removed before it was inspected instead of failing
-        managed_only: Only return containers created by this MCP server (filters on the docker-mcp-server.managed
-            label); combines with any `filters` given
+        full: the ID, with or without its algorithm
 
     Returns:
-        list: One dict per container: the daemon's list entry by default ({"Id", "Names", "Image", "State",
-            "Status", "Ports", "Labels", ...}; a `Status` such as "Exited (3) 2 minutes ago" carries the exit code);
-            with verbose=True the full inspect payload
+        str: its first 12 characters
     """
-    if managed_only:
-        filters = managed_filter(filters)
-    # `since`/`before` go in `filters`, not in the top-level kwargs docker-py still forwards to
-    # `GET /containers/json` as query params of the same name. moby dropped those query params from
-    # that handler: `getContainersJSON` now builds its ContainerListOptions from `all`, `size`,
-    # `limit` and `filters` only, with no version gate, and the Engine API spec has documented
-    # exactly those four since v1.51. So the top-level spelling is on its way to being silently
-    # ignored - the caller asks for a window and gets the whole list back, with no error to notice.
-    # The filter spelling is the documented one and has been in moby's `acceptedPsFilterTags` since
-    # 1.13 (API v1.25), below anything this server can reach, so it is safe on every daemon. Do not
-    # pass them as top-level kwargs again.
-    for key, value in (("since", since), ("before", before)):
-        if value is None:
-            continue
-        clash = (filters or {}).get(key)
-        if clash is not None and clash != value:
-            raise ToolInputError(
-                f"`{key}` was given twice and the two disagree: {value!r} as an argument, "
-                f"{clash!r} in `filters`. Pass one or the other."
-            )
-        filters = {**(filters or {}), key: value}
-    kwargs: dict = {
-        "all": all,
-        # docker-py's `sparse` is the inverse of `verbose`: it skips the per-container inspect.
-        "sparse": not verbose,
-        "ignore_removed": ignore_removed,
-        **drop_none(limit=limit, filters=filters),
+    return full.removeprefix("sha256:")[:_SHORT_ID]
+
+
+def _image_name(image: str) -> str:
+    return short_id(image) if image.startswith("sha256:") else image
+
+
+def _moment(value: Any) -> datetime | None:
+    # Docker writes the zero time for "never".
+    if not isinstance(value, str) or not value or value.startswith("0001-01-01"):
+        return None
+    return datetime.fromisoformat(value).astimezone(UTC)
+
+
+def _written(moment: datetime | None) -> str | None:
+    return None if moment is None else moment.isoformat(timespec="seconds").replace("+00:00", "Z")
+
+
+def _age(since: datetime | None) -> str | None:
+    """How long ago a time was, in the words the Engine uses in a container list, so both read the same.
+
+    Args:
+        since: the time, or None
+
+    Returns:
+        str or None: such as "2 minutes", or None without a time
+    """
+    if since is None:
+        return None
+    seconds = max(int((datetime.now(UTC) - since).total_seconds()), 0)
+    minutes, hours = seconds // 60, round(seconds / 3600)
+    for below, text in (
+        (seconds < 1, "Less than a second"),
+        (seconds == 1, "1 second"),
+        (seconds < 60, f"{seconds} seconds"),
+        (minutes == 1, "About a minute"),
+        (minutes < 60, f"{minutes} minutes"),
+        (hours == 1, "About an hour"),
+        (hours < 48, f"{hours} hours"),
+        (hours < 24 * 14, f"{hours // 24} days"),
+        (hours < 24 * 60, f"{hours // 24 // 7} weeks"),
+        (hours < 24 * 365 * 2, f"{hours // 24 // 30} months"),
+    ):
+        if below:
+            return text
+    return f"{hours // 24 // 365} years"
+
+
+def readable_size(count: float) -> str:
+    """A size for a person to read beside the exact one.
+
+    Args:
+        count: the size in bytes
+
+    Returns:
+        str: such as "512 MiB" or "1.5 GiB"
+    """
+    unit = "B"
+    for larger in ("KiB", "MiB", "GiB", "TiB"):
+        if count < 1024:
+            break
+        count, unit = count / 1024, larger
+    return f"{count:.1f}".removesuffix(".0") + f" {unit}"
+
+
+def _published(address: str, public: Any, private: str) -> str:
+    where = f"[{address}]" if ":" in address else address
+    return f"{where}:{public}->{private}"
+
+
+def _without_ipv6_twins(ports: Iterable[str]) -> list[str]:
+    # Docker lists a port published everywhere once for IPv4 and again for IPv6.
+    seen = sorted(set(ports))
+    everywhere = {port.removeprefix("0.0.0.0:") for port in seen if port.startswith("0.0.0.0:")}  # noqa: S104
+    return [port for port in seen if not (port.startswith("[::]:") and port.removeprefix("[::]:") in everywhere)]
+
+
+def _addresses(networks: dict[str, Any] | None) -> dict[str, str]:
+    found = {}
+    for name, details in (networks or {}).items():
+        given = [(details or {}).get(key) for key in ("IPAddress", "GlobalIPv6Address")]
+        found[name] = ", ".join(address for address in given if address) or "no address"
+    return found
+
+
+def _belongs_to(labels: dict[str, str]) -> dict[str, str]:
+    project = labels.get(f"{_COMPOSE_LABEL}project")
+    service = labels.get(f"{_COMPOSE_LABEL}service") or labels.get(f"{_SWARM_LABEL}service.name")
+    return drop_none(project=project, service=service)
+
+
+def _row(entry: dict[str, Any]) -> Container:
+    """A container from the Engine's list, which has its state only as text for people.
+
+    Args:
+        entry: the list entry
+
+    Returns:
+        Container: the fields in `ROW_FIELDS`
+    """
+    status = _STATUS_TEXT.match(entry.get("Status") or "")
+    code = status and status["code"]
+    ports = [
+        _published(port["IP"], port["PublicPort"], f"{port['PrivatePort']}/{port['Type']}")
+        if port.get("PublicPort")
+        else f"{port['PrivatePort']}/{port['Type']}"
+        for port in entry.get("Ports") or []
+    ]
+    names = entry.get("Names") or []
+    # A linked container also has a name under each container it is linked from; its own has one slash.
+    own = next((name for name in names if name.count("/") == 1), names[0] if names else entry["Id"][:_SHORT_ID])
+    return cast(
+        Container,
+        {
+            "name": own.lstrip("/"),
+            "id": short_id(entry["Id"]),
+            "image": _image_name(entry.get("Image") or ""),
+            "state": entry.get("State"),
+            **drop_none(
+                state_age=status["age"] if status else None,
+                exit_code=int(code) if code else None,
+                health=_HEALTH_NOTES.get(status["note"] or "") if status else None,
+            ),
+            "ports": _without_ipv6_twins(ports),
+            "networks": _addresses((entry.get("NetworkSettings") or {}).get("Networks")),
+            **_belongs_to(entry.get("Labels") or {}),
+        },
+    )
+
+
+def _limits(config: dict[str, Any]) -> Limits:
+    limits: dict[str, Any] = {}
+    if memory := config.get("Memory"):
+        limits |= {"memory_bytes": memory, "memory": readable_size(memory)}
+    if nano := config.get("NanoCpus"):
+        limits["cpus"] = nano / 1e9
+    elif (quota := config.get("CpuQuota") or 0) > 0:
+        limits["cpus"] = quota / (config.get("CpuPeriod") or 100_000)
+    if cpuset := config.get("CpusetCpus"):
+        limits["cpuset"] = cpuset
+    if (pids := config.get("PidsLimit") or 0) > 0:
+        limits["pids"] = pids
+    return cast(Limits, limits)
+
+
+_UNNAMED_VOLUME = re.compile(r"[0-9a-f]{64}")
+
+
+def _mounts(attrs: dict[str, Any]) -> list[str]:
+    found = []
+    for mount in attrs.get("Mounts") or []:
+        source = mount.get("Name") or mount.get("Source") or mount.get("Type")
+        # A volume nobody named; Docker takes only its whole name, which `Mounts` in its own document has.
+        if _UNNAMED_VOLUME.fullmatch(source or ""):
+            source = f"{short_id(source)}..."
+        found.append(f"{source}:{mount.get('Destination')}:{'rw' if mount.get('RW') else 'ro'}")
+    return found + [f"tmpfs:{path}:rw" for path in ((attrs.get("HostConfig") or {}).get("Tmpfs") or {})]
+
+
+def _summary(attrs: dict[str, Any]) -> Container:
+    """A container from its inspect document.
+
+    Args:
+        attrs: the document
+
+    Returns:
+        Container: every field that has a value
+    """
+    state, config, host_config = (attrs.get(key) or {} for key in ("State", "Config", "HostConfig"))
+    settings = attrs.get("NetworkSettings") or {}
+    status = state.get("Status") or "unknown"
+    # Between attempts a restarting container has exited, and its last exit is what matters.
+    running = status in ("running", "paused")
+    started, finished = _moment(state.get("StartedAt")), _moment(state.get("FinishedAt"))
+    policy = host_config.get("RestartPolicy") or {}
+    retries = policy.get("MaximumRetryCount")
+    restarts = policy.get("Name") not in (None, "", "no")
+    labels = config.get("Labels") or {}
+    ports = [
+        _published(binding["HostIp"], binding["HostPort"], private) if binding else private
+        for private, bindings in (settings.get("Ports") or {}).items()
+        for binding in bindings or [None]
+    ]
+    summary = {
+        "name": (attrs.get("Name") or "").lstrip("/"),
+        "id": short_id(attrs["Id"]),
+        "image": _image_name(config.get("Image") or ""),
+        "state": status,
+        "state_age": _age(started if running else finished),
+        # Docker reports exit code 0 for a container that has never exited.
+        "exit_code": None if running or started is None and not state.get("ExitCode") else state.get("ExitCode"),
+        "health": (state.get("Health") or {}).get("Status"),
+        "ports": _without_ipv6_twins(ports),
+        "networks": _addresses(settings.get("Networks")),
+        **_belongs_to(labels),
+        "error": state.get("Error") or None,
+        "oom_killed": state.get("OOMKilled") or None,
+        "created_at": _written(_moment(attrs.get("Created"))),
+        "started_at": _written(started),
+        "finished_at": _written(finished),
+        # Without a policy Docker never restarts it, so there is nothing to count.
+        "restart_count": attrs.get("RestartCount") if restarts else None,
+        "restart_policy": f"{policy['Name']}{f':{retries}' if retries else ''}" if restarts else None,
+        "command": shlex.join(filter(None, [attrs.get("Path"), *(attrs.get("Args") or [])])),
+        "user": config.get("User") or None,
+        "working_dir": None if config.get("WorkingDir") in ("", "/") else config.get("WorkingDir"),
+        "mounts": _mounts(attrs),
+        "limits": _limits(host_config),
+        "labels": {k: v for k, v in labels.items() if not k.startswith((_COMPOSE_LABEL, _SWARM_LABEL))},
+        "environment": config.get("Env") or [],
     }
-    return [c.attrs for c in _get_client(host).containers.list(**kwargs)]
+    if summary["health"] == "none":
+        summary["health"] = None
+    return cast(Container, drop_none(**summary))
+
+
+def container_inspect(id_or_name: str, host: str | None = None) -> ContainerReading:
+    """Read one container.
+
+    Args:
+        id_or_name: the container
+        host: the host label to target, or None for the default
+
+    Returns:
+        ContainerReading: its summary, its last health checks (Docker keeps five) and Docker's own document
+    """
+    # Redacted before it is summarised: joining, quoting or cutting a credential would hide it from redaction.
+    attrs = redact_for_host(_get_client(host).containers.get(id_or_name).attrs, host)
+    checks = ((attrs.get("State") or {}).get("Health") or {}).get("Log") or []
+    return {
+        "summary": _summary(attrs),
+        "health_checks": [
+            {
+                "at": _written(_moment(check.get("End"))) or "",
+                "exit_code": check.get("ExitCode") or 0,
+                "output": (check.get("Output") or "").strip(),
+            }
+            for check in checks
+        ],
+        "raw": attrs,
+    }
+
+
+def container_list(filters: dict[str, Any] | None = None, host: str | None = None) -> list[Container]:
+    """List containers, running or not.
+
+    Args:
+        filters: which ones, by the Engine's own filters; None for all
+        host: the host label to target, or None for the default
+
+    Returns:
+        list: a row for each, newest first
+    """
+    # `since` and `before` belong in `filters` with the rest: docker-py also takes them as arguments and sends
+    # them as query parameters, which the Engine no longer reads, so the whole list would come back.
+    found = _get_client(host).containers.list(all=True, sparse=True, **drop_none(filters=filters))
+    return [_row(redact_for_host(container.attrs, host)) for container in found]
+
+
+def is_running(container: Container) -> bool:
+    """Whether `docker ps` would show a container without being asked for all of them.
+
+    Args:
+        container: the container
+
+    Returns:
+        bool: True when it is running, paused or restarting
+    """
+    return container.get("state") in _RUNNING
+
+
+def _read_bounded_container_logs(container: Any, what: str, **log_kwargs: Any) -> str:
+    """Read a container's logs incrementally and return them decoded, capped at MAX_PAYLOAD_BYTES.
+
+    `stream=True` with `follow=False` is what makes the cap effective: docker-py returns a
+    generator that terminates at EOF, so `join_bounded` can abort part-way through. Passing
+    `stream=False` instead would have docker-py buffer the whole payload before returning, so any
+    cap applied afterwards would measure memory that had already been committed. Raises ToolInputError
+    when the cap is hit, matching `service_logs`.
+
+    Args:
+        container: the container to read from
+        what: what is being read, for the error message
+        **log_kwargs: forwarded to ``container.logs``
+
+    Returns:
+        str: the decoded logs, capped at MAX_PAYLOAD_BYTES
+    """
+    # as_byte_chunks handles both shapes: docker-py returns a stream for stream=True today, and a
+    # whole-payload return would be yielded as one chunk rather than iterated into digit soup.
+    output = container.logs(stream=True, follow=False, **log_kwargs)
+    # The cap here is fixed, so the caller cannot raise it; what they can do is ask for less.
+    raw = join_bounded(
+        as_byte_chunks(output),
+        MAX_PAYLOAD_BYTES,
+        what,
+        remedy="Request fewer lines with `tail`, or narrow the window with `since`/`until`.",
+    )
+    return raw.decode("utf-8", errors="replace")
+
+
+_LINE_TIME = re.compile(r"(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d)(?:\.\d+)?(Z|[+-]\d\d:\d\d) ")
+
+
+def _timed(line: str) -> tuple[str | None, str]:
+    """Split the time Docker puts before a log line from the line.
+
+    Args:
+        line: the line as Docker sent it
+
+    Returns:
+        tuple: the time in UTC, or None without one, and the line itself
+    """
+    stamp = _LINE_TIME.match(line)
+    if stamp is None:
+        return None, line
+    return _written(_moment(stamp[1] + stamp[2])), line[stamp.end() :]
+
+
+def container_logs(
+    id_or_name: str,
+    tail: int | None = None,
+    since: str | float | None = None,
+    until: str | float | None = None,
+    stream: Literal["stdout", "stderr"] | None = None,
+    host: str | None = None,
+) -> LogReading:
+    """Read a container's log.
+
+    Args:
+        id_or_name: the container
+        tail: how many lines from the end, or None for all
+        since: only lines from this time on: a unix timestamp, a duration before now ("10m") or an RFC 3339 time
+        until: only lines up to this time, in the same forms
+        stream: only this stream, or None for both
+        host: the host label to target, or None for the default
+
+    Returns:
+        LogReading: the lines, oldest first
+    """
+    begins = None if since is None else _event_time(since, "since")
+    window = drop_none(
+        # docker-py refuses a time at or before 1970, which here only means the start of the log.
+        since=begins if begins is not None and begins > 0 else None,
+        until=None if until is None else _event_time(until, "until"),
+    )
+    container = _get_client(host).containers.get(id_or_name)
+    # One line more than asked for, which is how to tell whether there are earlier ones.
+    text = _read_bounded_container_logs(
+        container,
+        f"logs of container {id_or_name}",
+        stdout=stream != "stderr",
+        stderr=stream != "stdout",
+        timestamps=True,
+        tail="all" if tail is None else tail + 1,
+        **window,
+    )
+    read = [_timed(line.removesuffix("\r")) for line in text.removesuffix("\n").split("\n")] if text else []
+    earlier = tail is not None and len(read) > tail
+    # Redacted together, without the times between them, so a credential written over several lines is found.  The
+    # extra line is left in for that, and taken off after.
+    lines: list[LogLine] = []
+    for position, line in redact_lines_for_host([line for _, line in read], host):
+        if earlier and tail is not None and position < len(read) - tail:
+            continue
+        at = read[position][0]
+        lines.append({"at": at, "text": line} if at else {"text": line})
+    return {"lines": lines, "earlier": earlier}
+
+
+def _usage(sample: dict[str, Any]) -> Usage:
+    """Work out usage from one stats sample the way `docker stats` does.
+
+    Read defensively, because the sample's shape differs between cgroup versions and platforms; what is
+    missing counts as zero.
+
+    Args:
+        sample: the Engine's sample, which holds the one before it too
+
+    Returns:
+        Usage: the figures
+    """
+
+    def cpu_times(part: str) -> tuple[int, int]:
+        stats = sample.get(part) or {}
+        return (stats.get("cpu_usage") or {}).get("total_usage") or 0, stats.get("system_cpu_usage") or 0
+
+    (used, system), (used_before, system_before) = cpu_times("cpu_stats"), cpu_times("precpu_stats")
+    cpu = sample.get("cpu_stats") or {}
+    online = cpu.get("online_cpus") or len((cpu.get("cpu_usage") or {}).get("percpu_usage") or []) or 1
+    busy, elapsed = used - used_before, system - system_before
+
+    memory = sample.get("memory_stats") or {}
+    detail = memory.get("stats") or {}
+    # `docker stats` leaves out the page cache the kernel can take back; cgroup v1 also has a figure for the
+    # container's own processes alone, which is not the one.
+    in_use = max((memory.get("usage") or 0) - (detail.get("total_inactive_file", detail.get("inactive_file")) or 0), 0)
+    limit = memory.get("limit") or 0
+
+    interfaces = (sample.get("networks") or {}).values()
+    disk = (sample.get("blkio_stats") or {}).get("io_service_bytes_recursive") or []
+
+    def moved(operation: str) -> int:
+        return sum(entry.get("value") or 0 for entry in disk if str(entry.get("op")).lower() == operation)
+
+    sizes = {
+        "memory_used": in_use,
+        "memory_limit": limit,
+        "network_received": sum(interface.get("rx_bytes") or 0 for interface in interfaces),
+        "network_sent": sum(interface.get("tx_bytes") or 0 for interface in interfaces),
+        "disk_read": moved("read"),
+        "disk_written": moved("write"),
+    }
+    usage: dict[str, Any] = {"cpu_percent": round(busy / elapsed * online * 100, 2) if min(busy, elapsed) > 0 else 0.0}
+    for name, size in sizes.items():
+        usage |= {f"{name}_bytes": size, name: readable_size(size)}
+    usage["memory_percent"] = round(in_use / limit * 100, 1) if limit else 0.0
+    usage["processes"] = (sample.get("pids_stats") or {}).get("current") or 0
+    return cast(Usage, usage)
+
+
+class UsageReading(TypedDict):  # noqa: DOC601,DOC603
+    """What a container is using, as figures and as Docker's own document."""
+
+    usage: Usage
+    raw: dict[str, Any]
+
+
+def container_stats(id_or_name: str, host: str | None = None) -> UsageReading | None:
+    """Sample what a container is using, which takes about a second.
+
+    Args:
+        id_or_name: the container
+        host: the host label to target, or None for the default
+
+    Returns:
+        UsageReading or None: the sample, or None when the container is not running and so uses nothing
+    """
+    container = _get_client(host).containers.get(id_or_name)
+    if ((container.attrs.get("State") or {}).get("Status")) not in ("running", "paused"):
+        return None
+    sample = cast(dict, container.stats(stream=False))
+    return {"usage": _usage(sample), "raw": sample}
+
+
+def container_top(id_or_name: str, ps_args: str | None = None, host: str | None = None) -> list[dict[str, str]]:
+    """List the processes in a container, with the host's `ps`, so nothing is run inside it.
+
+    Args:
+        id_or_name: the container
+        ps_args: arguments for `ps`, or None for the Engine's own
+        host: the host label to target, or None for the default
+
+    Returns:
+        list: each process, by the column names `ps` printed
+
+    Raises:
+        ToolInputError: the container is not running, so it has no processes
+    """
+    container = _get_client(host).containers.get(id_or_name)
+    status = (container.attrs.get("State") or {}).get("Status")
+    if status not in _RUNNING:
+        raise ToolInputError(
+            f"container {id_or_name!r} is not running ({status}), so it has no processes.  Start it first."
+        )
+    table = cast(dict, container.top(ps_args=ps_args))
+    titles = table.get("Titles") or []
+    return [dict(zip(titles, row, strict=False)) for row in table.get("Processes") or []]
+
+
+_CHANGES = {0: "changed", 1: "added", 2: "deleted"}
+
+
+def container_diff(id_or_name: str, host: str | None = None) -> list[tuple[str, str]]:
+    """List what a container has changed in its own file system since it was created; volumes are not part of it.
+
+    Args:
+        id_or_name: the container
+        host: the host label to target, or None for the default
+
+    Returns:
+        list: ("added", "changed" or "deleted", path) for each
+    """
+    # docker-py's stubs type `Kind` as text or a number; the Engine sends the number.
+    changes = cast(list[dict[str, Any]], _get_client(host).containers.get(id_or_name).diff() or [])
+    return [(_CHANGES[change["Kind"]], change["Path"]) for change in changes]
+
+
+# What says how a container got to where it is.  The rest, chiefly the exec events of each health check, would
+# push these out.
+_TELLING_EVENTS = "create start restart die oom kill stop pause unpause health_status update rename destroy".split()
+# More than the Engine keeps, so the newest are never the ones cut off.
+_EVENTS_READ = 1000
+_EVENTS_SECONDS = 10.0
+
+
+def container_events(id_or_name: str, since: str, host: str | None = None) -> list[ContainerEvent]:
+    """Read what the Engine remembers happening to a container; it keeps only its most recent events.
+
+    Args:
+        id_or_name: the container
+        since: the earliest time to read from, RFC 3339
+        host: the host label to target, or None for the default
+
+    Returns:
+        list: the events, oldest first
+    """
+    # The daemon's own clock, because it waits for `until` to pass, and a stream over SSH cannot be cut short.
+    now = _get_client(host).info().get("SystemTime")
+    events = system_events(
+        since=since,
+        until=now or time.time(),
+        filters={"container": id_or_name, "event": _TELLING_EVENTS},
+        limit=_EVENTS_READ,
+        timeout_seconds=_EVENTS_SECONDS,
+        host=host,
+    )
+    found: list[ContainerEvent] = []
+    for event in events:
+        at = _written(datetime.fromtimestamp(event["time"], UTC)) or ""
+        entry: ContainerEvent = {"at": at, "event": event.get("Action") or event.get("status") or "unknown"}
+        code = ((event.get("Actor") or {}).get("Attributes") or {}).get("exitCode")
+        if code is not None:
+            entry["exit_code"] = int(code)
+        found.append(entry)
+    return found
 
 
 def container_prune(filters: dict | None = None, host: str | None = None) -> dict:  # noqa: DOC101,DOC103
@@ -647,281 +1236,6 @@ def container_remove(  # noqa: DOC101,DOC103
     guard_not_self(container, host=host)
     container.remove(v=volumes, link=link, force=force)
     return True
-
-
-def _read_bounded_container_logs(container: Any, what: str, **log_kwargs: Any) -> str:
-    """Read a container's logs incrementally and return them decoded, capped at MAX_PAYLOAD_BYTES.
-
-    `stream=True` with `follow=False` is what makes the cap effective: docker-py returns a
-    generator that terminates at EOF, so `join_bounded` can abort part-way through. Passing
-    `stream=False` instead would have docker-py buffer the whole payload before returning, so any
-    cap applied afterwards would measure memory that had already been committed. Raises ToolInputError
-    when the cap is hit, matching `service_logs`.
-
-    Args:
-        container: the container to read from
-        what: what is being read, for the error message
-        **log_kwargs: forwarded to ``container.logs``
-
-    Returns:
-        str: the decoded logs, capped at MAX_PAYLOAD_BYTES
-    """
-    # as_byte_chunks handles both shapes: docker-py returns a stream for stream=True today, and a
-    # whole-payload return would be yielded as one chunk rather than iterated into digit soup.
-    output = container.logs(stream=True, follow=False, **log_kwargs)
-    # The cap here is fixed, so the caller cannot raise it; what they can do is ask for less.
-    raw = join_bounded(
-        as_byte_chunks(output),
-        MAX_PAYLOAD_BYTES,
-        what,
-        remedy="Request fewer lines with `tail`, or narrow the window with `since`/`until`.",
-    )
-    return raw.decode("utf-8", errors="replace")
-
-
-def container_logs(  # noqa: DOC101,DOC103
-    id_or_name: str,
-    stdout: bool = True,
-    stderr: bool = True,
-    timestamps: bool = False,
-    tail: int | Literal["all"] = 200,
-    since: float | None = None,
-    until: float | None = None,
-    follow: bool = False,
-    limit_lines: int = 200,
-    timeout_seconds: float = 30.0,
-    host: str | None = None,
-) -> str:
-    """
-    Get the logs of a container: a one-shot snapshot by default, or a bounded live tail with `follow=True`.
-
-    Follow mode returns when `limit_lines` lines are collected, `timeout_seconds` elapses, or the
-    container exits, whichever comes first - so the agent can watch live output without blocking
-    forever. `limit_lines`/`timeout_seconds` apply only in follow mode; `until` only in snapshot mode.
-
-    Snapshot mode is capped at 32 MiB, so a noisy container can't exhaust the server's memory;
-    `service_logs` caps the same way and lets the caller raise it.
-    Prefer an integer `tail`, or `since`, over `tail="all"` on a long-running container: "all" is
-    safe but will abort on the cap rather than returning a partial answer, and a large result can
-    still exceed the agent's context.
-
-    Caveat for `ssh://` daemons: docker-py can't cancel an SSH stream, so in follow mode the
-    `timeout_seconds` watchdog can't interrupt a fully silent container - use the snapshot mode
-    there if you need a hard time bound.
-
-    Args:
-        tail: Number of lines from the end, or the literal "all" for everything
-        since: Only return logs created after this unix timestamp
-        until: Only return logs created before this unix timestamp (snapshot mode only)
-        follow: Follow the live log stream instead of returning a snapshot
-        limit_lines: Follow mode: max lines to collect before returning
-        timeout_seconds: Follow mode: max wall-clock seconds before returning what was collected
-
-    Returns:
-        str: Decoded log output (up to `limit_lines` lines in follow mode)
-    """
-    container = _get_client(host).containers.get(id_or_name)
-    if not follow:
-        return _read_bounded_container_logs(
-            container,
-            f"logs of container {id_or_name}",
-            stdout=stdout,
-            stderr=stderr,
-            timestamps=timestamps,
-            tail=tail,
-            since=since,
-            until=until,
-        )
-    stream = container.logs(
-        stdout=stdout,
-        stderr=stderr,
-        stream=True,
-        follow=True,
-        timestamps=timestamps,
-        tail=tail,
-        since=since,
-    )
-    collected: list[str] = []
-    # container.logs(stream=True) returns a CancellableStream; a watchdog timer closes its socket
-    # on the deadline, which unblocks the iteration even when the container emits nothing.
-    timer = threading.Timer(timeout_seconds, lambda: close_stream_quietly(stream))
-    timer.start()
-    try:
-        for chunk in stream:
-            text = chunk.decode("utf-8", errors="replace") if isinstance(chunk, bytes) else str(chunk)
-            for line in text.splitlines():
-                collected.append(line)
-                if len(collected) >= limit_lines:
-                    return "\n".join(collected)
-    finally:
-        timer.cancel()
-        close_stream_quietly(stream)
-    return "\n".join(collected)
-
-
-def container_stats(id_or_name: str, one_shot: bool = False, host: str | None = None) -> dict:  # noqa: DOC101,DOC103
-    """
-    Get one point-in-time resource-usage snapshot for a container (non-streaming).
-
-    Returns the raw engine stats payload; CPU percent must be computed from the delta between
-    `cpu_stats` and `precpu_stats`. By default the daemon collects two cycles before answering,
-    which is what fills `precpu_stats` - so the call takes about a second. `one_shot=True` returns
-    after a single collection instead, leaving `precpu_stats` zeroed and CPU percent uncomputable;
-    use it when only `memory_stats`/`pids_stats` matter. For a pre-computed human-readable summary
-    prefer the `docker-stats://{id_or_name}` resource; for a process listing use `container_top`.
-
-    Args:
-        one_shot: Skip the second collection cycle for a faster answer, at the cost of an empty
-            `precpu_stats` (so no CPU percent); needs daemon API v1.41+
-
-    Returns:
-        dict: Engine stats payload (read, cpu_stats, precpu_stats, memory_stats, networks, pids_stats, ...)
-    """
-    container = _get_client(host).containers.get(id_or_name)
-    # `decode` is only valid with stream=True; a one-shot stream=False read already returns a dict.
-    # `one_shot` is passed only when set: docker-py version-checks the parameter on `is not None`,
-    # so a literal one_shot=False would newly raise InvalidVersion against a pre-v1.41 daemon that
-    # the default call has always worked on.
-    extra = {"one_shot": True} if one_shot else {}
-    return cast(dict, container.stats(stream=False, **extra))
-
-
-# --- bounded reads, for a caller that wants a summary ---
-
-# Default line cap for a one-shot log read so it can't flood the agent's context.
-_LOG_TAIL_LINES = 200
-
-
-def _read_log_tail(id_or_name: str, tail: int = _LOG_TAIL_LINES, host: str | None = None) -> str:
-    """Return a bounded tail of a container's combined stdout/stderr logs.
-
-    `tail` bounds the line count, but a single pathological line is unbounded on its own, so the
-    read also goes through the same MAX_PAYLOAD_BYTES cap as `container_logs`.
-
-    Args:
-        id_or_name: the container to read
-        tail: how many lines to return
-        host: the host label to target, or None for the default
-
-    Returns:
-        str: the combined stdout and stderr tail, bounded
-    """
-    container = _get_client(host).containers.get(id_or_name)
-    return _read_bounded_container_logs(
-        container, f"logs of container {id_or_name}", stdout=True, stderr=True, timestamps=False, tail=tail
-    )
-
-
-def _div_mb(value: float) -> float:
-    """Bytes -> MiB.
-
-    Args:
-        value: a size in bytes
-
-    Returns:
-        float: the same size in MiB
-    """
-    return value / (1024 * 1024)
-
-
-def _summarize_stats(name: str | None, snapshot: dict) -> dict:
-    """Reduce a one-shot `container.stats` snapshot to a small human-readable summary.
-
-    CPU% is computed from the snapshot's own `cpu_stats`/`precpu_stats` delta (a single stream=False
-    read already carries both), matching how `docker stats` derives it. Every field is read
-    defensively because the stats shape varies across cgroup v1/v2 and platforms; anything missing
-    degrades to 0 rather than raising.
-
-    Args:
-        name: the container's name, or None
-        snapshot: one ``container.stats`` sample
-
-    Returns:
-        dict: a small human-readable summary of that sample
-    """
-    cpu = snapshot.get("cpu_stats", {}) or {}
-    precpu = snapshot.get("precpu_stats", {}) or {}
-    cpu_total = (cpu.get("cpu_usage", {}) or {}).get("total_usage", 0) or 0
-    precpu_total = (precpu.get("cpu_usage", {}) or {}).get("total_usage", 0) or 0
-    cpu_delta = cpu_total - precpu_total
-    system_delta = (cpu.get("system_cpu_usage", 0) or 0) - (precpu.get("system_cpu_usage", 0) or 0)
-    online = cpu.get("online_cpus") or len((cpu.get("cpu_usage", {}) or {}).get("percpu_usage") or []) or 1
-    cpu_percent = (cpu_delta / system_delta) * online * 100.0 if system_delta > 0 and cpu_delta > 0 else 0.0
-
-    mem = snapshot.get("memory_stats", {}) or {}
-    usage = mem.get("usage", 0) or 0
-    # Match `docker stats`: subtract reclaimable page cache (cgroup v2 inactive_file, v1 cache).
-    detail = mem.get("stats", {}) or {}
-    cache = detail.get("inactive_file", detail.get("cache", 0)) or 0
-    mem_used = max(usage - cache, 0)
-    mem_limit = mem.get("limit", 0) or 0
-    mem_percent = (mem_used / mem_limit * 100.0) if mem_limit > 0 else 0.0
-
-    nets = snapshot.get("networks", {}) or {}
-    net_rx = sum((n.get("rx_bytes", 0) or 0) for n in nets.values())
-    net_tx = sum((n.get("tx_bytes", 0) or 0) for n in nets.values())
-
-    blk = (snapshot.get("blkio_stats", {}) or {}).get("io_service_bytes_recursive") or []
-    blk_read = sum((e.get("value", 0) or 0) for e in blk if str(e.get("op", "")).lower() == "read")
-    blk_write = sum((e.get("value", 0) or 0) for e in blk if str(e.get("op", "")).lower() == "write")
-
-    return {
-        "container": name,
-        "cpu_percent": round(cpu_percent, 2),
-        "mem_used_mb": round(_div_mb(mem_used), 1),
-        "mem_limit_mb": round(_div_mb(mem_limit), 1),
-        "mem_percent": round(mem_percent, 1),
-        "net_rx_mb": round(_div_mb(net_rx), 2),
-        "net_tx_mb": round(_div_mb(net_tx), 2),
-        "blk_read_mb": round(_div_mb(blk_read), 2),
-        "blk_write_mb": round(_div_mb(blk_write), 2),
-    }
-
-
-def _read_stats_summary(id_or_name: str, host: str | None = None) -> dict:
-    """Return a computed resource-usage summary for a running container.
-
-    Raises ToolInputError if the container isn't running - there is no live cgroup to sample on a
-    stopped container, so the caller gets a clean message instead of a raw daemon error.
-
-    Args:
-        id_or_name: the container to sample
-        host: the host label to target, or None for the default
-
-    Returns:
-        dict: the computed resource-usage summary
-
-    Raises:
-        ToolInputError: the container is not running, so there is nothing to sample.
-    """
-    container = _get_client(host).containers.get(id_or_name)
-    container.reload()
-    status = (container.attrs.get("State", {}) or {}).get("Status")
-    if status != "running":
-        raise ToolInputError(
-            f"Container {id_or_name!r} is not running (status: {status or 'unknown'}); "
-            f"resource-usage stats require a running container."
-        )
-    snapshot = cast(dict, container.stats(stream=False))
-    return _summarize_stats(container.name, snapshot)
-
-
-def container_top(id_or_name: str, ps_args: str | None = None, host: str | None = None) -> dict:  # noqa: DOC101,DOC103
-    """
-    List the processes running inside a container (the daemon runs `ps` on the host).
-
-    Works on any running container without executing anything in it, so it needs no shell or `ps`
-    binary in the image - unlike `container_exec` with `ps`. Use `container_stats` for resource
-    usage rather than process lists. Fails if the container is not running.
-
-    Args:
-        ps_args: Extra ps arguments (e.g. "aux"); default is the daemon's standard ps invocation
-
-    Returns:
-        dict: {"Titles": [ps column names], "Processes": [[one row of values per process]]}
-    """
-    container = _get_client(host).containers.get(id_or_name)
-    return cast(dict, container.top(ps_args=ps_args))
 
 
 # container_exec's default bound. A command run this way is expected to finish; anything longer passes its
@@ -1100,21 +1414,6 @@ def container_commit(  # noqa: DOC101,DOC103
         conf=conf,
     )
     return image.attrs
-
-
-def container_diff(id_or_name: str, host: str | None = None) -> list:  # noqa: DOC101,DOC103
-    """
-    List filesystem changes a container has made relative to its image.
-
-    Use it to audit what a container wrote before `container_commit` or `container_archive_get`,
-    or to debug unexpected writes. Only the writable container layer is compared - files in
-    volumes and bind mounts never show up.
-
-    Returns:
-        list: Dicts of {"Path", "Kind"}; Kind 0=modified, 1=added, 2=deleted
-    """
-    container = _get_client(host).containers.get(id_or_name)
-    return container.diff()
 
 
 def container_rename(id_or_name: str, name: str, host: str | None = None) -> dict:  # noqa: DOC101,DOC103

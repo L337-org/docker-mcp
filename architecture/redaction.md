@@ -18,7 +18,9 @@ module per concern:
   (`DOCKER_MCP_SERVER_REDACT_NAMES`), and which hosts are redacted.  `load()` runs in
   `docker_mcp/__init__.py` after `_hosts.load()`, because `host_redacted` reads each host's `redact`
   option, and before the tools import.  `redacts(host)` is the one place the global switch and a
-  host's own option are combined; `host_redacted(label)` resolves a label and calls it.  A malformed
+  host's own option are combined; `host_redacted(label)` resolves a label and calls it.
+  `REDACT_BY_DEFAULT` is the one place the default is decided.  The extension and the plugin always send the
+  setting, so theirs has to agree, which `tests/test_docs.py` checks.  An unrecognised switch value or a malformed
   names value fails fast with `SystemExit(1)`, like a malformed `DOCKER_MCP_SERVER_HOSTS`.
 
 - **`store.py`** - `ValueStore`, every value redacted, once per host, with its tier (harvested or
@@ -49,7 +51,7 @@ module per concern:
   outside it), and `REDACTOR`, the process's one `Redactor`.  It also holds `NO_DAEMON_TOOLS`,
   `BYTE_TOOLS`, `FILE_TOOLS`, the Compose `.env` harvest and `disable_core_dumps` (called from `main()`).
   A harvest that fails with a library failure refuses the call, with the error translated as
-  `_LIBRARY_FAILURES` does it: output that might hold a value the harvest could not read is not
+  `LIBRARY_FAILURES` does it: output that might hold a value the harvest could not read is not
   returned.  The connection-control tools are not held up by a harvest, so `system_reconnect` still
   recovers a host whose client is wedged.
 - **`redactor.py`** - `Redactor`: `remember` (store a harvested value), `redact` (walk a result and

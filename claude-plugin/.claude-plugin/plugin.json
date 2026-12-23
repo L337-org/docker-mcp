@@ -54,8 +54,8 @@
     "redact": {
       "type": "boolean",
       "title": "Redact credentials",
-      "description": "Replace credentials in everything the server returns with [REDACTED:...] markers, on every host. Reduces accidental exposure only: it is not access control, and an agent that can run commands in a container can still read a credential. Use it with read-only mode. Read https://github.com/L337-org/docker-mcp/blob/main/REDACTION.md first.",
-      "default": false
+      "description": "Replace credentials in everything the server returns with [REDACTED:...] markers, on every host. Turn it off to redact only the hosts marked (redact), or none. Reduces accidental exposure only: it is not access control, and an agent that can run commands in a container can still read a credential. Use it with read-only mode. Read https://github.com/L337-org/docker-mcp/blob/main/REDACTION.md first.",
+      "default": true
     },
     "redact_names": {
       "type": "string",

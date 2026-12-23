@@ -31,7 +31,7 @@ class ToolInputError(DockerMcpError):
 
     Unknown, malformed, out of range, or a required combination not supplied.
 
-    Includes a daemon `NotFound`, which `_LIBRARY_FAILURES` maps here: the caller named a Docker
+    Includes a daemon `NotFound`, which `LIBRARY_FAILURES` maps here: the caller named a Docker
     object the daemon does not have - a container, image, network, volume, plugin, service or any
     other type docker-py reports this way - and the remedy is a different argument. A daemon
     rejection belongs here rather than being left to carry its own error, because the SDK withholds

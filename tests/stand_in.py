@@ -7,12 +7,15 @@ suite, and a test that starts a child process imports it there.  A test of what 
 start a child that does not.
 """
 
+import ast
 import importlib
 import pkgutil
 from collections.abc import Callable
+from pathlib import Path
 from typing import Any
 
 import docker_mcp.backend as backend
+import docker_mcp.tools
 from docker_mcp._json_text import compact_json
 from docker_mcp.redaction.wire import Scope
 from docker_mcp.server import TOOL_CATEGORIES, finalize_instructions, prompt, resource, tool
@@ -31,6 +34,22 @@ def operations() -> dict[str, Callable[..., Any]]:
             if name in TOOL_CATEGORIES and callable(value) and value.__module__ == module.__name__:
                 found[name] = value
     return found
+
+
+def called_by_a_tool() -> set[str]:
+    """The operations a tool in `docker_mcp/tools/` calls, whose docstrings are for whoever writes that tool.
+
+    One no tool calls yet still has the docstring a client was sent, which the checks on those hold it to.
+
+    Returns:
+        set: their names
+    """
+    return {
+        node.attr
+        for path in Path(docker_mcp.tools.__file__).parent.glob("*.py")
+        for node in ast.walk(ast.parse(path.read_text(encoding="utf-8")))
+        if isinstance(node, ast.Attribute) and node.attr in TOOL_CATEGORIES
+    }
 
 
 # What `@tool()` returned for each, which is the guarded function when the hosts call for a guard.

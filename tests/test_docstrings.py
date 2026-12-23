@@ -21,10 +21,12 @@ import tokenize
 
 from docker_mcp.server import _CLI_DOMAINS, _tool_registry
 from tests.conftest import repository_files
+from tests.stand_in import called_by_a_tool
 
 PACKAGE = pathlib.Path(__file__).resolve().parent.parent / "docker_mcp"
 NOQA = re.compile(r"#\s*noqa:\s*([\w,]+)")
 ROOT = PACKAGE.parent
+_CALLED_BY_A_TOOL = called_by_a_tool()
 
 
 def _python_files():
@@ -114,9 +116,9 @@ def _is_tool(node):
         node: the function or method
 
     Returns:
-        bool: True when a decorator is `tool`, or it is a back-end function a tool is registered from
+        bool: True when a decorator is `tool`, or it is a back-end function no tool calls yet
     """
-    return "tool" in _decorator_names(node) or node.name in _tool_registry
+    return "tool" in _decorator_names(node) or node.name in _tool_registry.keys() - _CALLED_BY_A_TOOL
 
 
 def _is_advertised(node):
@@ -411,10 +413,25 @@ def test_every_doc_marker_sits_on_the_line_pydoclint_reads():
             if token.type != tokenize.COMMENT or not marker.search(token.string):
                 continue
             line = lines[token.start[0] - 1]
-            if not re.match(r"\s*(async\s+)?def\s", line):
+            if not re.match(r"\s*(async\s+)?def\s|class\s", line):
                 stray.append(f"{path.relative_to(ROOT)}:{token.start[0]} {line.strip()[:70]}")
 
     assert not stray, "these DOC markers are not on a definition line:\n  " + "\n  ".join(stray)
+
+
+def test_the_attribute_exemption_sits_only_on_typed_dicts():
+    """A result's `TypedDict` is published as its schema, docstring and all, so its keys are described there."""
+    import importlib
+    import typing
+
+    wrong = []
+    for path in sorted(PACKAGE.rglob("*.py")):
+        lines = path.read_text(encoding="utf-8").splitlines()
+        marked = [match.group(1) for line in lines if (match := re.match(r"class (\w+).*# noqa: DOC601,DOC603$", line))]
+        if marked:
+            module = importlib.import_module(".".join(path.relative_to(ROOT).with_suffix("").parts))
+            wrong += [f"{path.name} {name}" for name in marked if not typing.is_typeddict(getattr(module, name))]
+    assert not wrong, f"only a TypedDict may leave its keys out of its docstring: {wrong}"
 
 
 def test_no_args_entry_carries_its_type_in_the_dash_form():
@@ -511,7 +528,8 @@ def test_every_sibling_reference_names_a_registered_tool():
     A token matching one of the function's own parameters is skipped: `plugin_data_dir` and
     `compose_files` are parameters that happen to share the domain-prefixed shape.
     """
-    names = _tool_names()
+    # An operation a tool now calls is still what these docstrings can name until they are rewritten for that tool.
+    names = _tool_names() | _CALLED_BY_A_TOOL
     prefixes = {name.split("_")[0] for name in names}
     token = re.compile(r"`([a-z][a-z0-9_]*)\s*(?:\([^`]*\))?`")
     wrong = []

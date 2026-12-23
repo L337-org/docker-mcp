@@ -26,6 +26,7 @@ from pathlib import Path
 from typing import Any, cast
 
 from docker_mcp import _hosts
+from docker_mcp._failures import LIBRARY_FAILURE_TYPES, explain
 from docker_mcp._json_text import compact_json
 from docker_mcp.exceptions import DockerMcpError
 from docker_mcp.redaction import disk, settings, swap
@@ -88,7 +89,7 @@ FILE_TOOLS = ("container_archive_get_to_file", "container_export", "image_save")
 _MAX_ENV_FILE_BYTES = 1024 * 1024
 # Keys under which a result names a container or service, for asking the harvest about ones it has not
 # seen.
-_ID_KEYS = frozenset({"Id", "ID", "ContainerID", "ServiceID", "Container"})
+_ID_KEYS = frozenset({"id", "Id", "ID", "ContainerID", "ServiceID", "Container"})
 _ID_VALUE = re.compile(r"[0-9a-f]{12,64}")
 
 _harvests: dict[str, HostHarvest] = {}
@@ -208,11 +209,9 @@ def _harvest_failure(exc: Exception, label: str, *, ran: bool) -> str | None:
     # A failed harvest refuses the call: going ahead would return output that a value the harvest could
     # not read might be in.  Only the library failures the server translates elsewhere are given a
     # message here; anything else is a bug and propagates as one.
-    from docker_mcp.server import _LIBRARY_FAILURE_TYPES, _as_project_failure
-
-    if not isinstance(exc, _LIBRARY_FAILURE_TYPES):
+    if not isinstance(exc, LIBRARY_FAILURE_TYPES):
         return None
-    reason = REDACTOR.redact(str(_as_project_failure(exc)), label)
+    reason = REDACTOR.redact(explain(exc), label)
     outcome = "the call ran, but its output is withheld" if ran else "so the call was not made"
     return (
         f"Reading the values to redact from host {label!r} failed, {outcome}, since it could not be "
@@ -276,8 +275,9 @@ def _prepare(  # noqa: DOC501,DOC503 - raises the caller's error_cls, which pydo
         if name.startswith("compose_"):
             _harvest_compose_env(arguments, label)
     except DockerMcpError as exc:
-        # A redaction refusal: turned into the client-visible type here, outside the translation.
-        raise error_cls(str(exc)) from None
+        # Turned into the client-visible type here, outside the translation: a redaction refusal, or a daemon
+        # that could not be reached to read what to redact.
+        raise error_cls(explain(exc)) from None
     except Exception as exc:
         if label is None or (message := _harvest_failure(exc, label, ran=False)) is None:
             raise

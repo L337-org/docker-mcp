@@ -290,6 +290,18 @@ def test_every_redaction_setting_warns_and_links_absolutely(path):
     assert "not access control" in options["redact"]["description"]
 
 
+@pytest.mark.parametrize("path", ["manifest.json", "claude-plugin/.claude-plugin/plugin.json"])
+def test_the_extension_and_plugin_redact_by_default_if_the_server_does(path):
+    """Both always send the setting, so theirs is the default their users get."""
+    import json
+
+    from docker_mcp.redaction.settings import REDACT_BY_DEFAULT
+
+    options = json.loads((_REPO_ROOT / path).read_text(encoding="utf-8"))
+    options = options.get("user_config") or options["userConfig"]
+    assert options["redact"]["default"] is REDACT_BY_DEFAULT
+
+
 def test_no_other_shipped_document_mentions_redaction_unwarned():
     """A new mention of the mode has to be added above, with its warning and link."""
     # Every shipped markdown file: the root documents, the architecture notes, the plugin and the skill,
@@ -303,6 +315,7 @@ def test_no_other_shipped_document_mentions_redaction_unwarned():
     assert any("skills" in path.parts for path in candidates), "the skill's files moved; update this scan"
     # REDACTION.md is the full treatment; architecture/redaction.md and hosts.md are its contributor
     # notes, which route to it; docker-sdk.md only names the harvest module among the SDK calls it lists;
+    # adding-a-tool.md only says where in a call redaction comes;
     # AGENTS.md and CLAUDE.md are assistant instructions, not documentation a user reads to decide whether
     # to rely on the mode.
     exempt = {
@@ -312,6 +325,7 @@ def test_no_other_shipped_document_mentions_redaction_unwarned():
         "architecture/redaction.md",
         "architecture/hosts.md",
         "architecture/docker-sdk.md",
+        "architecture/adding-a-tool.md",
     }
     unlisted = [
         rel

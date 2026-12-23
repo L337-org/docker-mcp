@@ -17,9 +17,11 @@ from docker_mcp.backend._results import (
     ResultStore,
     call_identity,
     first_page,
+    first_rows,
     keep_matching,
     matches,
     next_page,
+    next_rows,
     redact_for_host,
     run_docker_to_file,
 )
@@ -363,13 +365,58 @@ def test_a_page_round_trips_through_json():
 def test_every_paging_tool_states_the_expiry_the_store_applies():
     # The expiry is written into each paging tool's description; nothing else ties the two together.
     import docker_mcp  # noqa: F401 - registers every tool
+    from docker_mcp._output import WAY_OUT
     from docker_mcp.server import mcp
 
     expiry = f"{IDLE_EXPIRY_SECONDS // 60} minutes after"
     paging = {
         name: tool.description or ""
         for name, tool in mcp._tool_manager._tools.items()
-        if "cursor" in tool.parameters.get("properties", {})
+        # A tool with actions takes `cursor` as every other does, and its refusal of an expired one says the time.
+        if "cursor" in tool.parameters.get("properties", {}) and not hasattr(tool.fn, WAY_OUT)
     }
     assert {"scout_sbom", "scout_cves", "scout_compare"} <= set(paging)
     assert not [name for name, text in paging.items() if expiry not in text], f"missing {expiry!r}"
+
+
+# --- rows of a tool with actions -------------------------------------------------------------------
+
+
+def test_rows_that_fit_are_one_page_and_nothing_is_kept():
+    store = ResultStore()
+    assert first_rows("c", {"a": 1}, [1, 2], name="rows", store=store) == {"a": 1, "rows": [1, 2]}
+    assert first_rows("c", {}, [], name="rows", limit=1, store=store) == {"rows": []}
+    assert not store._results
+
+
+@pytest.mark.parametrize("from_end", [False, True])
+@pytest.mark.parametrize("limit", [None, 7])
+def test_every_row_is_on_exactly_one_page(from_end, limit):
+    store, rows = ResultStore(), [{"n": n, "text": "x" * 90} for n in range(50)]
+    page = first_rows("c", {"a": 1}, rows, name="rows", limit=limit, from_end=from_end, budget=2000, store=store)
+    pages = [page]
+    while cursor := page.get("next_cursor"):
+        page = next_rows("c", cursor, name="rows", store=store)
+        pages.append(page)
+    assert len(pages) > 1
+    for page in pages:
+        assert (page["a"], page["total"]) == (1, 50)
+        assert len(compact_json(page)) <= 2000
+        assert limit is None or len(page["rows"]) <= limit
+    seen = [row for page in (reversed(pages) if from_end else pages) for row in page["rows"]]
+    assert seen == rows
+
+
+def test_a_row_larger_than_a_page_still_gets_one():
+    store = ResultStore()
+    page = first_rows("c", {}, ["x" * 500, "y"], name="rows", budget=100, store=store)
+    assert page["rows"] == ["x" * 500]
+    assert next_rows("c", page["next_cursor"], name="rows", store=store)["rows"] == ["y"]
+
+
+@pytest.mark.parametrize("cursor", ["", "x", "x.", ".0", "nope.0", "{key}.99", "{key}.-1", "{key}.\u0661"])
+def test_a_cursor_not_issued_is_refused(cursor):
+    store = ResultStore()
+    key = first_rows("c", {}, [1, 2], name="rows", limit=1, store=store)["next_cursor"].rpartition(".")[0]
+    with pytest.raises(ToolInputError, match="cursor"):
+        next_rows("c", cursor.replace("{key}", key), name="rows", store=store)

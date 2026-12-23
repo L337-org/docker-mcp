@@ -17,6 +17,7 @@ from mcp.types import CallToolResult, InputRequiredResult, TextContent
 import docker_mcp._hosts as hosts
 from docker_mcp._hosts import parse_registry
 from docker_mcp._json_text import compact_json
+from docker_mcp._output import WAY_OUT
 from docker_mcp.redaction import settings, wire
 from docker_mcp.redaction.redactor import Redactor
 from docker_mcp.redaction.settings import NameRules
@@ -111,6 +112,8 @@ def test_every_registered_tool_renders_its_results_through_its_own_conversion():
     """
     missing = []
     for name, registered in mcp._tool_manager._tools.items():
+        if hasattr(registered.fn, WAY_OUT):
+            continue  # writes its own results, which tests/test_tool_contract.py checks
         conversion = getattr(registered.fn, COMPACTS_RESULTS, None)
         if conversion is None or conversion.get("convert") != registered.fn_metadata.convert_result:
             missing.append(name)
@@ -169,9 +172,9 @@ def test_a_list_result_is_one_compact_array_and_its_structured_content_is_the_sd
 
 def test_a_string_result_reaches_the_client_exactly_as_returned():
     text = 'first line\n{"not": "parsed"}\n'
-    with patch("docker_mcp.backend.containers._get_client") as client:
-        client.return_value.containers.get.return_value.logs.return_value = text.encode()
-        result = _call("container_logs", {"id_or_name": "web"})
+    with patch("docker_mcp.backend.services._get_client") as client:
+        client.return_value.services.get.return_value.logs.return_value = iter([text.encode()])
+        result = _call("service_logs", {"id_or_name": "web"})
     assert _texts(result) == [text]
 
 
@@ -207,11 +210,14 @@ def test_a_result_from_a_redacted_host_is_compact_and_redacted(_redacted_prod):
     secret = 'multi\nline "quoted" credential'
     _redacted_prod.remember(secret, "prod")
     with patch("docker_mcp.backend.containers._get_client") as client:
-        client.return_value.containers.get.return_value.attrs = {"Config": {"Env": [f"PASSWORD={secret}"]}}
+        client.return_value.containers.get.return_value.attrs = {
+            "Id": "a" * 64,
+            "Config": {"Env": [f"PASSWORD={secret}"]},
+        }
         result = _call("container_inspect", {"id_or_name": "web", "host": "prod"})
     [text] = _texts(result)
     _assert_compact(text)
-    assert secret not in json.loads(text)["Config"]["Env"][0]
+    assert secret not in json.loads(text)["raw"]["Config"]["Env"][0]
 
 
 # ---------- resources ----------

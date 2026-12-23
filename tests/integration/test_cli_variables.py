@@ -70,7 +70,7 @@ def test_compose_run_delivers_vars_and_env_without_a_command_line(tmp_path: Path
         assert result["returncode"] == 0, result["stderr"]
         container = result["stdout"].strip()
         system_wait(kind="container", target=container, until="not-running", timeout_seconds=60)
-        logs = container_logs(container)
+        logs = "\n".join(line["text"] for line in container_logs(container)["lines"])
         assert logs == f"{_SECRET}|{env_value}", logs
         container_remove(container, force=True)
         _assert_never_on_a_command_line(argv_log, _SECRET, env_value)

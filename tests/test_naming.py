@@ -33,7 +33,8 @@ _APPROVED_PREFIXES = (
     "system",
 )
 
-_NAME_PATTERN = re.compile(rf"^({'|'.join(_APPROVED_PREFIXES)})_[a-z0-9_]+$")
+# A tool with actions is the noun alone, or the noun and what sets it apart.
+_NAME_PATTERN = re.compile(rf"^({'|'.join(_APPROVED_PREFIXES)})(_[a-z0-9_]+)?$")
 
 # Short-form verbs the convention bans in favor of their long forms. `_ls`/`_rm` must never
 # reappear ( → `_list` / `_remove`); `get_`-style prefixes died with the 1.x names ( → `_inspect`).
@@ -93,8 +94,8 @@ _BANNED_PARAMS = frozenset(
 
 
 def _tool_functions():
-    """Yield (tool_name, function) for every registered tool, from the stand-in."""
-    for name in sorted(_seen_tool_names):
+    """Yield (tool_name, function) for every operation whose docstring is a tool's description, from the stand-in."""
+    for name in sorted(_seen_tool_names - tests.stand_in.called_by_a_tool()):
         func = tests.stand_in.TOOLS.get(name)
         if func is not None:
             yield name, func

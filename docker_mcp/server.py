@@ -14,30 +14,84 @@ AI-consumer rules rather than by the docstring convention.
 
 import functools
 import inspect
-import subprocess
+import logging
 from collections.abc import Callable
 from dataclasses import dataclass
 from enum import Enum
 from typing import Any, NoReturn, cast
 
-import docker.errors
-import httpx
-import paramiko
+from mcp.server.extension import Extension
 from mcp.server.mcpserver import MCPServer
 from mcp.server.mcpserver.exceptions import ResourceError, ToolError
 from mcp.server.mcpserver.utilities.types import Audio, Image
-from mcp.types import CallToolResult, TextContent, ToolAnnotations
+from mcp.types import CallToolRequestParams, CallToolResult, ToolAnnotations
 from pydantic import BaseModel
 
 import docker_mcp._hosts as _hosts
+from docker_mcp._actions import ALL_HOSTS, ToolSpec, check_arguments
 from docker_mcp._env import env_flag, read_env
-from docker_mcp._json_text import compact_json
+from docker_mcp._failures import LIBRARY_FAILURE_TYPES, as_project_failure, explain
+from docker_mcp._output import as_error, as_result, way_out
 from docker_mcp.backend._utils import package_version
-from docker_mcp.exceptions import DockerMcpError, HostGuardError, RemoteFailureError, ToolInputError
+from docker_mcp.exceptions import DockerMcpError, HostGuardError, ToolInputError
 from docker_mcp.redaction import settings as redaction_settings
 from docker_mcp.redaction import wire as redaction_wire
 
-mcp = MCPServer("docker-mcp-server", version=package_version())
+logger = logging.getLogger(__name__)
+
+
+@dataclass(frozen=True)
+class _ArgumentCheck:
+    """What a call's arguments are checked against, for one tool.
+
+    Attributes:
+        spec: what a grouped tool declares, or None for a tool without actions.
+        metadata: the SDK's own, which holds the model of the arguments.
+        hidden: parameters the tool takes and does not advertise.
+    """
+
+    spec: ToolSpec | None
+    metadata: Any
+    hidden: frozenset[str]
+
+
+_argument_checks: dict[str, _ArgumentCheck] = {}
+
+
+class StrictArguments(Extension):
+    """Refuses a call with an argument the tool does not have, which the SDK would drop without saying so.
+
+    Works through the SDK's hook around `tools/call`, so nothing runs before the check.
+
+    Attributes:
+        identifier: the name the SDK advertises it to clients by.
+    """
+
+    identifier = "io.github.l337-org/strict-arguments"
+
+    async def intercept_tool_call(self, params: CallToolRequestParams, ctx: Any, call_next: Any) -> Any:
+        """Check the arguments, then make the call.
+
+        Args:
+            params: the call
+            ctx: the request's context
+            call_next: runs the call
+
+        Returns:
+            Any: the refusal, or the call's own result
+        """
+        check = _argument_checks.get(params.name)
+        if check is not None:
+            # As the SDK is about to read them: some clients send a list as a string of JSON.
+            arguments = check.metadata.pre_parse_json(params.arguments or {})
+            try:
+                check_arguments(params.name, check.spec, check.metadata.arg_model, arguments, check.hidden)
+            except ToolInputError as exc:
+                return as_error(str(exc))
+        return await call_next(ctx)
+
+
+mcp = MCPServer("docker-mcp-server", version=package_version(), extensions=[StrictArguments()])
 
 
 class ToolCategory(Enum):
@@ -59,6 +113,7 @@ class ToolCategory(Enum):
 # tests/test_server.py holds it to the back end in both directions, so an operation cannot be added
 # unclassified or leave a stale entry behind, and fails any registered tool with no entry.
 TOOL_CATEGORIES: dict[str, ToolCategory] = {
+    "container": ToolCategory.READ_ONLY,
     # system
     "system_ping": ToolCategory.READ_ONLY,
     "system_version": ToolCategory.READ_ONLY,
@@ -297,12 +352,14 @@ class ToolRecord:
         domain: the module it came from, or None.
         category: its ToolCategory.
         registered: whether the switches actually registered it.
+        grouped: whether it has actions, and so the parameters every such tool shares.
     """
 
     name: str
     domain: str | None
     category: ToolCategory
     registered: bool
+    grouped: bool = False
 
 
 # Every tool the `@tool()` decorator has processed this run, whether or not it was registered (the
@@ -401,7 +458,7 @@ def _domain_enabled(domain: str, disabled: frozenset[str]) -> bool:
 # A domain's line is emitted only when that domain has a *registered* tool, so DOCKER_MCP_SERVER_DISABLE
 # and the read-only switches never leave the router advertising a domain the client can't actually call.
 _DOMAIN_BLURBS: dict[str, str] = {
-    "containers": "run, logs, stats, exec, cp, commit",
+    "containers": "list, inspect, logs, stats, top, diff, diagnose (why is it failing)",
     "images": "pull/push/build/tag/save/load/import, prune",
     "networks": "connect/disconnect",
     "volumes": "create/remove",
@@ -419,6 +476,16 @@ _DOMAIN_BLURBS: dict[str, str] = {
     "plugins": "install (dry run shows privileges), upgrade",
     "system": "wait (healthy/exited/converged), info, df (disk usage), events, login",
 }
+
+# The parameters that mean the same on every tool with actions, explained here once rather than on each.
+_VOCABULARY = (
+    "The same on every tool:",
+    "- Results leave out empty values, and say what else they left out.",
+    "- `fields`: summary fields, or paths into Docker's own document (`State.Pid`); `full`: that document.",
+    "- `match` (with `regex`, `context`) keeps the rows or lines containing it; `limit`, and `cursor` from "
+    "`next_cursor`, page them.",
+    "- `since`, `until`: `10m` (ago), RFC 3339 or a unix time.",
+)
 
 # CLI- and swarm-tied caveats are only worth emitting when the relevant domains actually registered.
 _CLI_DOMAINS = ("compose", "stack", "buildx", "scout", "context")
@@ -543,6 +610,8 @@ def build_instructions(registered_domains: set[str] | None = None) -> str:
     domain_lines = [f"- {domain} - {blurb}" for domain, blurb in _DOMAIN_BLURBS.items() if domain in present]
     if domain_lines:
         lines += ["Domains (and the words that find them):", *domain_lines]
+    if any(record.registered and record.grouped for record in _tool_registry.values()):
+        lines += ["", *_VOCABULARY]
 
     # Most consequential first: a wrong host or a call that runs on another machine is worse than a
     # large payload or a missed filter.
@@ -858,7 +927,7 @@ def _enforce_host_guard(name: str, category: ToolCategory, host: str | None) -> 
         _raise_non_destructive(name, host, category)
 
 
-def _apply_host_schema(parameters: Any, name: str, category: ToolCategory) -> None:
+def _apply_host_schema(parameters: Any, name: str, category: ToolCategory, *, several: bool = False) -> None:
     """Display-only surgery on a daemon-targeting tool's advertised `host` property.
 
     Runs after _slim_schema; call-time validation runs off the separate fn_metadata, so this never
@@ -873,6 +942,7 @@ def _apply_host_schema(parameters: Any, name: str, category: ToolCategory) -> No
         parameters: the advertised schema, modified in place
         name: the tool's name, for the message
         category: the tool's category
+        several: whether the tool can read several hosts in one call
     """
     if not isinstance(parameters, dict):
         return
@@ -889,6 +959,14 @@ def _apply_host_schema(parameters: Any, name: str, category: ToolCategory) -> No
         return
     host_schema = properties[_HOST_PARAM]
     if not isinstance(host_schema, dict):
+        return
+    if several:
+        labels = _hosts.labels()
+        host_schema["anyOf"] = [
+            {"type": "string", "enum": [*labels, ALL_HOSTS]},
+            {"type": "array", "items": {"type": "string", "enum": labels}},
+        ]
+        host_schema["description"] = f"`{ALL_HOSTS}` for all; omit for {_hosts.default().label!r}."
         return
     host_schema["enum"] = _hosts.labels()
     host_schema["description"] = _host_param_description(name, category)
@@ -969,71 +1047,43 @@ def _wrap_with_host_guard[F: Callable[..., Any]](func: F, name: str, category: T
 TRANSLATES_FAILURES = "docker_mcp_translates_failures"
 
 
-# Failures raised by a library rather than by this code, and the project type whose meaning each
-# one carries. Converting them here rather than at the ~106 call sites that touch the SDK is the
-# whole point: a client only ever sees a message when the exception is a `ToolError`/`ResourceError`,
-# and before this table the daemon's own "No such container: x", a registry's 401, and a CLI timeout
-# all reached the model as `Error executing tool <name>` with the text withheld and a traceback
-# logged at ERROR - the same failure the project-exception translation was written to prevent,
-# left standing for the exceptions this server does not raise itself.
-#
-# Order matters and is load-bearing: `NotFound` subclasses `APIError` subclasses `DockerException`,
-# so the narrower entry has to come first or every missing container reads as a daemon failure. That
-# is the only place a narrow entry earns its keep - everywhere else the base is listed deliberately,
-# because a leaf is only ever the one you happened to think of. `HTTPStatusError` was listed here
-# once and every httpx timeout and connection failure went out generic as a result.
-#
-# So: when adding to this table, name the base of the family unless a subclass genuinely maps to a
-# different project type, and put that subclass first when it does.
-#
-# `docker.errors.APIError` is also an `OSError` (via `requests`), so do not add `OSError` here
-# expecting it to mean "a local file or socket problem": it would capture every daemon error too.
-_LIBRARY_FAILURES: tuple[tuple[type[BaseException], type[DockerMcpError]], ...] = (
-    # The caller named something the daemon does not have: an argument they can correct.
-    (docker.errors.NotFound, ToolInputError),
-    # Anything else the daemon or the SDK reports. Its own text is the useful part, so it travels.
-    (docker.errors.DockerException, RemoteFailureError),
-    # A URL that cannot be formed at all, which here means a caller-supplied registry or reference
-    # that is not usable in one - a fixable argument, and not an `HTTPError` at all (it derives
-    # straight from `Exception`), so it needs its own entry rather than riding the family below.
-    (httpx.InvalidURL, ToolInputError),
-    # Anything httpx reports: a 4xx/5xx from `raise_for_status()`, and equally a connection refused,
-    # a DNS failure or a timeout, which never reach that call at all. The base rather than
-    # `HTTPStatusError`, because both mean the same thing to a caller and naming the narrower one
-    # left every transport failure arriving generic.
-    (httpx.HTTPError, RemoteFailureError),
-    # A CLI call that outran its bound. `run_docker` checks `returncode` itself rather than passing
-    # `check=True`, so `TimeoutExpired` is the only member reached today - the base is named anyway,
-    # for the same reason as above: the leaf is the one you happen to think of while reading the
-    # code that raises it.
-    (subprocess.SubprocessError, RemoteFailureError),
-    # paramiko's failures on an ssh:// host: an unknown host key, refused authentication, a dropped
-    # channel. docker-py lets them through unwrapped, so without this entry an agent saw only
-    # `Error executing tool` for a host key it could have been told to verify.
-    (paramiko.SSHException, RemoteFailureError),
-)
+def _explained[F: Callable[..., Any]](func: F, spec: ToolSpec) -> F:
+    """Word every failure of a grouped tool: what was being done, to what, why it failed and what to do next.
 
-_LIBRARY_FAILURE_TYPES: tuple[type[BaseException], ...] = tuple(exc for exc, _ in _LIBRARY_FAILURES)
-
-
-def _as_project_failure(exc: BaseException) -> DockerMcpError:
-    """The project exception a library failure corresponds to, carrying the library's own message.
-
-    Only called for the types in `_LIBRARY_FAILURE_TYPES`, which is derived from the table above, so
-    the fallback cannot be reached by any edit to the table: adding an entry adds it to both. It
-    exists for the caller that invokes this directly with something outside the table, and names the
-    class in its message rather than silently classifying it as something it is not.
+    An exception nobody anticipated is worded too, because an agent told only that a tool failed can do nothing.
+    Its traceback is logged here, as the SDK's own handling of it is bypassed.  Runs inside the redaction wire,
+    which redacts the text.
 
     Args:
-        exc: the exception raised by the compose or stack call
+        func: the tool function, for one host
+        spec: what it declares
 
     Returns:
-        DockerMcpError: the failure, typed for the project kind it came from
+        F: the function wrapped so every failure is a `ToolError`
     """
-    for library_type, project_type in _LIBRARY_FAILURES:
-        if isinstance(exc, library_type):
-            return project_type(str(exc))
-    return DockerMcpError(f"{type(exc).__name__}: {exc}")
+    signature = inspect.signature(func)
+
+    @functools.wraps(func)
+    def wrapper(*args: Any, **kwargs: Any) -> Any:
+        given = signature.bind(*args, **kwargs).arguments
+        target = given.get(spec.target)
+        doing = f"`{spec.name}` {given['action']}{f' of {target!r}' if target else ''}"
+        if given.get(_HOST_PARAM):
+            doing += f" on host {given[_HOST_PARAM]!r}"
+        try:
+            return func(*args, **kwargs)
+        except (DockerMcpError, *LIBRARY_FAILURE_TYPES) as exc:
+            raise ToolError(f"{doing} failed: {explain(exc, spec.not_found)}") from exc
+        except Exception as exc:
+            logger.exception("%s failed unexpectedly", doing)
+            raise ToolError(
+                f"{doing} failed unexpectedly: {type(exc).__name__}: {exc}. This may be a fault in "
+                "docker-mcp-server: tell the user, whose server log has the details."
+            ) from exc
+
+    wrapper.__signature__ = signature  # pyright: ignore[reportAttributeAccessIssue]
+    setattr(wrapper, TRANSLATES_FAILURES, True)
+    return cast(F, wrapper)
 
 
 def _translate_failures[F: Callable[..., Any]](func: F, error_cls: type[ToolError] | type[ResourceError]) -> F:
@@ -1045,7 +1095,7 @@ def _translate_failures[F: Callable[..., Any]](func: F, error_cls: type[ToolErro
     refusal raised as a bare `RuntimeError` reaches the model saying nothing it can act on.
 
     Two families are translated and nothing else. `DockerMcpError` - what this code raises
-    deliberately. And the named library failures in `_LIBRARY_FAILURES`, because a daemon rejection,
+    deliberately. And the named library failures in `LIBRARY_FAILURES`, because a daemon rejection,
     a registry status or a CLI timeout is equally deliberate from the caller's side and its text is
     equally useful; leaving them out meant the majority of real failures still arrived generic.
     Never `Exception`: a bug dressed as a deliberate refusal loses its traceback and puts internal
@@ -1070,8 +1120,8 @@ def _translate_failures[F: Callable[..., Any]](func: F, error_cls: type[ToolErro
                 return await func(*args, **kwargs)
             except DockerMcpError as exc:
                 raise error_cls(str(exc)) from exc
-            except _LIBRARY_FAILURE_TYPES as exc:
-                raise error_cls(str(_as_project_failure(exc))) from exc
+            except LIBRARY_FAILURE_TYPES as exc:
+                raise error_cls(str(as_project_failure(exc))) from exc
 
         async_wrapper.__signature__ = inspect.signature(func)  # pyright: ignore[reportAttributeAccessIssue]
         # After functools.wraps, which copies the wrapped function's __dict__ and would drop this.
@@ -1086,8 +1136,8 @@ def _translate_failures[F: Callable[..., Any]](func: F, error_cls: type[ToolErro
             return func(*args, **kwargs)
         except DockerMcpError as exc:
             raise error_cls(str(exc)) from exc
-        except _LIBRARY_FAILURE_TYPES as exc:
-            raise error_cls(str(_as_project_failure(exc))) from exc
+        except LIBRARY_FAILURE_TYPES as exc:
+            raise error_cls(str(as_project_failure(exc))) from exc
 
     wrapper.__signature__ = inspect.signature(func)  # pyright: ignore[reportAttributeAccessIssue]
     setattr(wrapper, TRANSLATES_FAILURES, True)
@@ -1145,7 +1195,7 @@ def _compact_results[F: Callable[..., Any]](func: F, conversion: dict[str, Calla
         converted = convert(result)
         if not isinstance(converted, CallToolResult):
             return converted
-        return converted.model_copy(update={"content": [TextContent(type="text", text=compact_json(result))]})
+        return as_result(result, structured=converted.structured_content)
 
     if inspect.iscoroutinefunction(func):
 
@@ -1181,7 +1231,7 @@ def _bytes_only_in_band_under_global_redaction(name: str) -> bool:
     return redaction_settings.enabled_globally() and name in redaction_wire.BYTE_TOOLS
 
 
-def tool[F: Callable[..., Any]](**kwargs: Any) -> Callable[[F], F]:
+def tool[F: Callable[..., Any]](*, spec: ToolSpec | None = None, **kwargs: Any) -> Callable[[F], F]:
     """Register an @mcp.tool with central classification - the drop-in `@tool()` every tool module uses.
 
     The tool's category comes from TOOL_CATEGORIES (defaulting to MUTATING, the safe assumption, for
@@ -1190,6 +1240,7 @@ def tool[F: Callable[..., Any]](**kwargs: Any) -> Callable[[F], F]:
     attach the matching ToolAnnotations.
 
     Args:
+        spec: what a tool with actions declares about them; its results then leave through `_output.way_out`
         **kwargs: passed to the SDK's own tool decorator
 
     Returns:
@@ -1211,6 +1262,7 @@ def tool[F: Callable[..., Any]](**kwargs: Any) -> Callable[[F], F]:
             domain=domain,
             category=category,
             registered=registered,
+            grouped=spec is not None,
         )
         if not registered:
             return func
@@ -1234,28 +1286,26 @@ def tool[F: Callable[..., Any]](**kwargs: Any) -> Callable[[F], F]:
             if name in redaction_wire.NO_DAEMON_TOOLS
             else redaction_wire.Scope.HOST_ARGUMENT
         )
-        # Outermost of all, the compact rendering: data becomes text only once redaction has finished with it.
+        call = redaction_wire.wrap(
+            _translate_failures(target, ToolError) if spec is None else _explained(target, spec),
+            name,
+            scope,
+            ToolError,
+            # A connection-control tool must work on a host whose client is wedged, which a harvest
+            # first would fail on, and returns no daemon data a harvest could add to.
+            harvest=name not in _CONNECTION_CONTROL,
+            # Every tool that is not read-only has markers in its arguments swapped back, connection
+            # control included: logging in with a credential read from the daemon is legitimate.
+            writes=category is not ToolCategory.READ_ONLY,
+            guarded=_is_host_write(name, category),
+            # A CLI-backed tool puts its arguments on the docker CLI's command line, where a credential
+            # is refused unless it reaches the CLI through its environment.
+            command_line=domain in _CLI_DOMAINS,
+        )
+        # Outermost of all, the rendering: data becomes text only once redaction has finished with it.
         conversion: dict[str, Callable[[Any], Any]] = {}
         mcp.tool(annotations=_annotations_for(name, category), **kwargs)(
-            _compact_results(
-                redaction_wire.wrap(
-                    _translate_failures(target, ToolError),
-                    name,
-                    scope,
-                    ToolError,
-                    # A connection-control tool must work on a host whose client is wedged, which a harvest
-                    # first would fail on, and returns no daemon data a harvest could add to.
-                    harvest=name not in _CONNECTION_CONTROL,
-                    # Every tool that is not read-only has markers in its arguments swapped back, connection
-                    # control included: logging in with a credential read from the daemon is legitimate.
-                    writes=category is not ToolCategory.READ_ONLY,
-                    guarded=_is_host_write(name, category),
-                    # A CLI-backed tool puts its arguments on the docker CLI's command line, where a credential
-                    # is refused unless it reaches the CLI through its environment.
-                    command_line=domain in _CLI_DOMAINS,
-                ),
-                conversion,
-            )
+            _compact_results(call, conversion) if spec is None else way_out(call, spec)
         )
         # Slim the advertised input schema (drop information-free titles, nullable-anyOf null branches,
         # and redundant `additionalProperties: true`), then apply the host-param surgery (enum + required
@@ -1273,7 +1323,13 @@ def tool[F: Callable[..., Any]](**kwargs: Any) -> Callable[[F], F]:
         parameters = registered_tool.parameters if registered_tool is not None else None
         if isinstance(parameters, dict):
             _slim_schema(parameters)
-            _apply_host_schema(parameters, name, category)
+            _apply_host_schema(parameters, name, category, several=spec is not None and spec.several_hosts)
+            # What `StrictArguments` holds every call to.
+            parameters["additionalProperties"] = False
+        if registered_tool is not None:
+            _slim_schema(registered_tool.output_schema)
+            hidden = {_HOST_PARAM} if _has_host_param(func) and not _hosts.is_multi() else set()
+            _argument_checks[name] = _ArgumentCheck(spec, registered_tool.fn_metadata, frozenset(hidden))
         return target
 
     return decorator

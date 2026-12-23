@@ -41,5 +41,5 @@ def main() -> None:
         from docker_mcp.redaction.wire import disable_core_dumps
 
         disable_core_dumps()
-    startup_preflight(configuration_warnings())
+    startup_preflight([*configuration_warnings(), *_redaction_settings.unredacted_notice()])
     mcp.run(transport="stdio")

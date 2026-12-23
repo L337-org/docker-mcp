@@ -31,6 +31,7 @@ Read the linked file before judging a substantive change to that area.
 | Area | Read | Watch for |
 |---|---|---|
 | `docker_mcp/backend/` | [architecture/server.md](architecture/server.md) | an import of `docker_mcp.server`, `docker_mcp.tools` or `mcp`; an operation with no `TOOL_CATEGORIES` entry |
+| `docker_mcp/tools/`, `_actions.py`, `_output.py`, `_fields.py` | [architecture/adding-a-tool.md](architecture/adding-a-tool.md) | a tool that writes JSON, pages, searches or names its host itself; an error that repeats an argument's value; `several_hosts` on a tool that changes anything |
 | `server.py`, `docker_mcp/tools/` | [architecture/server.md](architecture/server.md) | `_slim_schema` or `_apply_host_schema` changing validation rather than display; a disabled capability registered-then-refusing instead of absent |
 | `_hosts.py`, host selection | [architecture/hosts.md](architecture/hosts.md) | `use_context=False` dropped; `system_reconnect` gaining the ability to retarget an arbitrary URL; a write path that no longer requires an explicit `host` in multi-host mode |
 | `docker_mcp/redaction/`, the `redact` host option | [architecture/redaction.md](architecture/redaction.md) | `Host.redact` read directly instead of `settings.redacts` / `settings.host_redacted` (misses the global switch); a malformed setting accepted rather than failing at startup; a setting's error message repeating the value it was given |
@@ -183,7 +184,11 @@ coverage audit.
 
 ## Tool function format
 
-Every `@tool()` docstring is a one-line summary, a blank line, a usage-guidance paragraph, then
+**A tool with actions follows [architecture/adding-a-tool.md](architecture/adding-a-tool.md)**: its docstring says
+what it is for and what each action does, its parameters are described in their annotations, and it has no `Args:`
+or `Returns:`, because both schemas are published.  The rest of this section is for a function without actions.
+
+Every other `@tool()` docstring is a one-line summary, a blank line, a usage-guidance paragraph, then
 `Args:` (`name: description`, never the type - the annotation already reaches the client in
 `inputSchema`) and `Returns:` (which does keep its type; the return shape is not in the schema).
 
@@ -195,7 +200,8 @@ discovery layers. Four cleanup rounds have chased the same failure.
 
 ## Conventions
 
-- **Tool naming convention (2.0, permanent):** every tool is named `<management-command>_<verb>`, anchored
+- **Tool naming convention:** a tool with actions is named for its object, in the singular (`container`).  Every
+  other tool, and every back-end operation, is named `<management-command>_<verb>`, anchored
   to the docker CLI's management-command structure (`docker container ls` → `container_list`), with
   **long-form verbs** (`list`/`remove`/`inspect` — never `ls`/`rm`/`get`), applied uniformly even where the
   CLI lacks the long alias. Singular prefixes (`container_`, not `containers_`); read-only fetches may be
@@ -269,7 +275,7 @@ discovery layers. Four cleanup rounds have chased the same failure.
 
 ## Provenance labels
 
-Resources this server **creates** are stamped with `docker-mcp-server.*` provenance labels (`.managed=true`, `.version`, `.tool`, `.created`) via `docker_mcp/backend/_labels.py`, so the agent/operator can later enumerate that footprint — the `managed_only=True` arg on `container_list` / `network_list` / `volume_list` / `service_list`, or `--filter label=docker-mcp-server.managed=true`. Stamping is **on by default** and additive (a caller-supplied label always wins on a key collision); `DOCKER_MCP_SERVER_NO_LABELS=1` turns it off. The prefix is the bare project name (deliberately not reverse-DNS) and is a single constant in `_labels.py`.
+Resources this server **creates** are stamped with `docker-mcp-server.*` provenance labels (`.managed=true`, `.version`, `.tool`, `.created`) via `docker_mcp/backend/_labels.py`, so the agent/operator can later enumerate that footprint — the `managed_only=True` arg on `network_list` / `volume_list` / `service_list`, or `--filter label=docker-mcp-server.managed=true`. Stamping is **on by default** and additive (a caller-supplied label always wins on a key collision); `DOCKER_MCP_SERVER_NO_LABELS=1` turns it off. The prefix is the bare project name (deliberately not reverse-DNS) and is a single constant in `_labels.py`.
 
 When adding a new create tool that accepts a `labels` dict, route it through `_labels.py:with_provenance(labels, "<tool_name>")` (it accepts the dict/list/None shapes the SDK accepts and returns `None` — feed it through `drop_none` — when stamping is off and the caller passed nothing). The seven stamped creators today are `container_run`, `container_create`, `network_create`, `volume_create`, `service_create` (service-level `labels` only, not `container_labels`), `config_create`, `secret_create`. **Image builds are intentionally NOT stamped** — a build label changes the resulting image digest. Compose/stack containers (created via CLI shell-out) are also unstamped. The rule is conditional on the tool *accepting a `labels` dict*: a creator with nowhere to put a label is an expected exception, not an oversight, and should say so in its docstring. New `managed_only`-style label filters go through `_labels.py:managed_filter`.
 
@@ -284,17 +290,19 @@ and no obvious symptom.
   `ToolError`, whose message survives, and anything else is reported as `Error executing tool
   <name>` with the text withheld and a traceback logged. Get this backwards and either a refusal
   arrives saying nothing actionable, or a bug's internals go on the wire untraced. Never widen the
-  translation to `Exception`.
+  translation to `Exception`.  A tool with actions differs in one way (`_explained` in `server.py`): an
+  exception nobody anticipated is still logged with its traceback, but the client is given its text, redacted,
+  because an agent told nothing can only try again.
 - **Pick the subclass by what the caller does next**, since that is the only thing the distinction
   buys: `ToolInputError` (fix the argument), `ToolRefusalError` (this server declined; do not retry
   as-is), `RemoteFailureError` (the far end failed and said why; may be transient),
   `CapabilityError` (this host or install cannot, ever). Each type's docstring in
   `docker_mcp/exceptions.py` is the authority; a state error that says nothing a caller can use
   stays a builtin.
-- **A failure raised by a library, not by us, is classified in `_LIBRARY_FAILURES`** (`server.py`).
+- **A failure raised by a library, not by us, is classified in `LIBRARY_FAILURES`** (`docker_mcp/_failures.py`).
   A daemon rejection, a registry status or a CLI timeout is as deliberate from the caller's side as
-  anything this code raises, and its text is the useful part, passed through with any request URL
-  removed - without the table they reached the
+  anything this code raises, and its text is the useful part, passed through with the request URL docker-py
+  and `requests` put in it removed - without the table they reached the
   model as `Error executing tool <name>` with the explanation withheld. Order in that table is
   load-bearing: `NotFound` subclasses `APIError` subclasses `DockerException`, so the narrow entry
   goes first. Do not add `OSError`: `docker.errors.APIError` is one, so it would capture every
@@ -334,7 +342,7 @@ and no obvious symptom.
   place and filtered in lowercase elsewhere matches nothing, silently. Stamping the server's label
   would misattribute the skill's resources to the server.
 - **A tool iterating a potentially endless stream needs a wall-clock bound** - the `threading.Timer`
-  plus `CancellableStream.close()` watchdog in `system_events` and `container_logs` follow mode.
+  plus `CancellableStream.close()` watchdog in `system_events`.
 - **Archive extraction uses `tarfile`'s `filter="data"`.** That, not the size and count bounds, is what
   stops an escaping member.
 - **`buildx_build` must refuse a filesystem `dest=` in `output`/`cache_to`, a local `src=` in

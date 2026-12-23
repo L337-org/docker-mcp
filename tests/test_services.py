@@ -818,7 +818,7 @@ def test_service_logs_for_a_task_releases_the_connection_on_both_paths():
 def test_service_logs_for_a_task_refuses_a_task_document_with_no_id():
     # Falling back to the caller's reference here would reinstate the unresolved-identifier bug on
     # the one path where the daemon has already misbehaved, and a bare KeyError is not in
-    # `_LIBRARY_FAILURES`, so it would reach the client as "Error executing tool" with no detail.
+    # `LIBRARY_FAILURES`, so it would reach the client as "Error executing tool" with no detail.
     api = _task_api()
     api.inspect_task.return_value = {"Spec": {"ContainerSpec": {"TTY": False}}}
     with _patch() as mock_client:

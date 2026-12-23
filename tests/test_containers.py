@@ -6,27 +6,20 @@ import docker.errors
 import pytest
 import requests.exceptions
 import urllib3.exceptions
-from docker.errors import APIError, DockerException
+from docker.errors import APIError
 from mcp.server.mcpserver.exceptions import ToolError
 
 from docker_mcp.backend._utils import MAX_PAYLOAD_BYTES
 from docker_mcp.backend.containers import (
-    _read_log_tail,
-    _read_stats_summary,
-    _summarize_stats,
     _wait_container,
     container_archive_get,
     container_archive_get_to_file,
     container_archive_put,
     container_commit,
     container_create,
-    container_diff,
     container_exec,
     container_export,
-    container_inspect,
     container_kill,
-    container_list,
-    container_logs,
     container_pause,
     container_prune,
     container_remove,
@@ -34,9 +27,7 @@ from docker_mcp.backend.containers import (
     container_restart,
     container_run,
     container_start,
-    container_stats,
     container_stop,
-    container_top,
     container_unpause,
     container_update,
 )
@@ -386,99 +377,6 @@ def test_container_create():
     mock_client.return_value.containers.create.assert_called_once()
 
 
-def test_container_inspect():
-    container = MagicMock()
-    container.attrs = {"Id": "abc"}
-    with _patch() as mock_client:
-        mock_client.return_value.containers.get.return_value = container
-        assert container_inspect("web") == {"Id": "abc"}
-
-
-def test_list_containers_default_args():
-    container = MagicMock()
-    container.attrs = {"Id": "abc"}
-    with _patch() as mock_client:
-        mock_client.return_value.containers.list.return_value = [container]
-        result = container_list()
-    assert result == [{"Id": "abc"}]
-    # The default is the daemon's list entry: docker-py inspects nothing when `sparse=True`.
-    mock_client.return_value.containers.list.assert_called_once_with(all=False, sparse=True, ignore_removed=False)
-
-
-def test_list_containers_verbose_inspects_each_container():
-    with _patch() as mock_client:
-        mock_client.return_value.containers.list.return_value = []
-        container_list(verbose=True, ignore_removed=True)
-    mock_client.return_value.containers.list.assert_called_once_with(all=False, sparse=False, ignore_removed=True)
-
-
-def test_list_containers_with_filters():
-    with _patch() as mock_client:
-        mock_client.return_value.containers.list.return_value = []
-        container_list(all=True, limit=5, filters={"status": "running"})
-    kwargs = mock_client.return_value.containers.list.call_args.kwargs
-    assert kwargs["all"] is True
-    assert kwargs["limit"] == 5
-    assert kwargs["filters"] == {"status": "running"}
-
-
-def test_list_containers_sends_since_and_before_as_filters():
-    """
-    The anchors must ride `filters`, never the same-named top-level kwargs.
-
-    docker-py forwards `since=`/`before=` to `GET /containers/json` as query params, but moby's
-    `getContainersJSON` reads only `all`, `size`, `limit` and `filters` - so the top-level spelling
-    is dropped on the floor and the caller silently gets an unfiltered list.
-    """
-    with _patch() as mock_client:
-        mock_client.return_value.containers.list.return_value = []
-        container_list(since="abc", before="def", filters={"status": "running"})
-    kwargs = mock_client.return_value.containers.list.call_args.kwargs
-    assert kwargs["filters"] == {"status": "running", "since": "abc", "before": "def"}
-    assert "since" not in kwargs
-    assert "before" not in kwargs
-
-
-def test_list_containers_leaves_filters_alone_without_anchors():
-    with _patch() as mock_client:
-        mock_client.return_value.containers.list.return_value = []
-        container_list(filters={"status": "running"})
-    kwargs = mock_client.return_value.containers.list.call_args.kwargs
-    assert kwargs["filters"] == {"status": "running"}
-
-
-def test_list_containers_does_not_mutate_the_callers_filters():
-    caller_filters = {"status": "running"}
-    with _patch() as mock_client:
-        mock_client.return_value.containers.list.return_value = []
-        container_list(since="abc", filters=caller_filters)
-    assert caller_filters == {"status": "running"}
-
-
-def test_list_containers_refuses_an_anchor_that_contradicts_filters():
-    with _patch() as mock_client:
-        mock_client.return_value.containers.list.return_value = []
-        with pytest.raises(ToolInputError, match="given twice"):
-            container_list(since="abc", filters={"since": "def"})
-    mock_client.return_value.containers.list.assert_not_called()
-
-
-def test_list_containers_accepts_an_anchor_that_agrees_with_filters():
-    with _patch() as mock_client:
-        mock_client.return_value.containers.list.return_value = []
-        container_list(before="abc", filters={"before": "abc"})
-    assert mock_client.return_value.containers.list.call_args.kwargs["filters"] == {"before": "abc"}
-
-
-def test_list_containers_managed_only_injects_label_filter():
-    with _patch() as mock_client:
-        mock_client.return_value.containers.list.return_value = []
-        container_list(managed_only=True, filters={"status": "running"})
-    kwargs = mock_client.return_value.containers.list.call_args.kwargs
-    assert kwargs["filters"]["status"] == "running"
-    assert kwargs["filters"]["label"] == "docker-mcp-server.managed=true"
-
-
 def test_run_container_stamps_provenance_label():
     container = MagicMock()
     container.attrs = {"Id": "abc"}
@@ -600,169 +498,6 @@ def test_container_remove():
         mock_client.return_value.containers.get.return_value = container
         assert container_remove("web", volumes=True, force=True) is True
     container.remove.assert_called_once_with(v=True, link=False, force=True)
-
-
-def test_container_logs_decodes_bytes():
-    container = MagicMock()
-    container.logs.return_value = b"line1\nline2\n"
-    with _patch() as mock_client:
-        mock_client.return_value.containers.get.return_value = container
-        assert container_logs("web") == "line1\nline2\n"
-
-
-def test_container_logs_snapshot_streams_without_following():
-    """The cap can only abort part-way through if docker-py hands back a generator, not one blob."""
-    container = MagicMock()
-    container.logs.return_value = iter([b"line1\n", b"line2\n"])
-    with _patch() as mock_client:
-        mock_client.return_value.containers.get.return_value = container
-        assert container_logs("web") == "line1\nline2\n"
-    kwargs = container.logs.call_args.kwargs
-    assert kwargs["stream"] is True
-    assert kwargs["follow"] is False
-
-
-def test_container_logs_snapshot_aborts_when_exceeding_the_cap():
-    container = MagicMock()
-    oversized = MAX_PAYLOAD_BYTES + 1
-    container.logs.return_value = iter([b"x" * oversized])
-    with _patch() as mock_client:
-        mock_client.return_value.containers.get.return_value = container
-        with pytest.raises(ToolInputError, match="exceeded max_bytes"):
-            container_logs("web")
-
-
-def test_container_logs_snapshot_cap_does_not_buffer_past_the_limit():
-    """
-    The abort must happen while consuming, not after: a generator that would yield far more than
-    the cap is only pulled from until the limit is passed.
-    """
-    chunk = b"x" * (1024 * 1024)
-    pulled = 0
-
-    def endless():
-        nonlocal pulled
-        while True:
-            pulled += 1
-            yield chunk
-
-    container = MagicMock()
-    container.logs.return_value = endless()
-    with _patch() as mock_client:
-        mock_client.return_value.containers.get.return_value = container
-        with pytest.raises(ToolInputError, match="exceeded max_bytes"):
-            container_logs("web")
-    # 32 MiB cap, 1 MiB chunks: stops on the chunk that would breach it, not after draining forever.
-    assert pulled == (MAX_PAYLOAD_BYTES // len(chunk)) + 1
-
-
-def test_container_logs_snapshot_handles_bytearray_chunks():
-    """A bytearray chunk must not decode to the text "bytearray(b'...')"."""
-    container = MagicMock()
-    container.logs.return_value = iter([bytearray(b"line1\n"), b"line2\n"])
-    with _patch() as mock_client:
-        mock_client.return_value.containers.get.return_value = container
-        assert container_logs("web") == "line1\nline2\n"
-
-
-def test_container_logs_snapshot_handles_a_bytearray_whole_payload():
-    container = MagicMock()
-    container.logs.return_value = bytearray(b"whole\n")
-    with _patch() as mock_client:
-        mock_client.return_value.containers.get.return_value = container
-        assert container_logs("web") == "whole\n"
-
-
-def test_container_logs_snapshot_coerces_str_chunks():
-    container = MagicMock()
-    container.logs.return_value = iter(["already-text\n"])
-    with _patch() as mock_client:
-        mock_client.return_value.containers.get.return_value = container
-        assert container_logs("web") == "already-text\n"
-
-
-def test_read_log_tail_is_capped_for_the_logs_resource():
-    """`tail` bounds lines, not bytes, so the resource backend needs the same byte cap."""
-    container = MagicMock()
-    container.logs.return_value = iter([b"y" * (MAX_PAYLOAD_BYTES + 1)])
-    with _patch() as mock_client:
-        mock_client.return_value.containers.get.return_value = container
-        with pytest.raises(ToolInputError, match="exceeded max_bytes"):
-            _read_log_tail("web")
-
-
-def test_container_logs_follow_stops_at_limit():
-    container = MagicMock()
-    container.logs.return_value = iter([b"a\nb\n", b"c\nd\n", b"e\nf\n"])
-    with _patch() as mock_client:
-        mock_client.return_value.containers.get.return_value = container
-        result = container_logs("web", follow=True, limit_lines=3)
-    assert result == "a\nb\nc"
-    kwargs = container.logs.call_args.kwargs
-    assert kwargs["stream"] is True
-    assert kwargs["follow"] is True
-
-
-def test_container_logs_follow_returns_all_when_stream_ends_first():
-    container = MagicMock()
-    container.logs.return_value = iter([b"only\n"])
-    with _patch() as mock_client:
-        mock_client.return_value.containers.get.return_value = container
-        assert container_logs("web", follow=True, limit_lines=200) == "only"
-
-
-def test_container_logs_follow_returns_on_timeout_when_quiet():
-    # A long-lived container that emits nothing would block forever; the watchdog closes the
-    # CancellableStream after timeout_seconds so the call returns what it has.
-    closed = threading.Event()
-
-    class _BlockingLogStream:
-        def __iter__(self):
-            return self
-
-        def __next__(self):
-            closed.wait(timeout=5)
-            raise StopIteration
-
-        def close(self):
-            closed.set()
-
-    container = MagicMock()
-    container.logs.return_value = _BlockingLogStream()
-    with _patch() as mock_client:
-        mock_client.return_value.containers.get.return_value = container
-        result = container_logs("web", follow=True, timeout_seconds=0.1)
-    assert result == ""
-    assert closed.is_set()
-
-
-def test_container_stats():
-    container = MagicMock()
-    container.stats.return_value = {"cpu": 1}
-    with _patch() as mock_client:
-        mock_client.return_value.containers.get.return_value = container
-        assert container_stats("web") == {"cpu": 1}
-    # `decode` is only valid with stream=True; a one-shot stream=False read already returns a dict.
-    # No `one_shot` at all by default: docker-py version-checks it on `is not None`, so passing
-    # False would newly raise InvalidVersion against a pre-v1.41 daemon.
-    container.stats.assert_called_once_with(stream=False)
-
-
-def test_container_stats_one_shot_is_passed_only_when_set():
-    container = MagicMock()
-    container.stats.return_value = {"memory_stats": {}}
-    with _patch() as mock_client:
-        mock_client.return_value.containers.get.return_value = container
-        assert container_stats("web", one_shot=True) == {"memory_stats": {}}
-    container.stats.assert_called_once_with(stream=False, one_shot=True)
-
-
-def test_container_top():
-    container = MagicMock()
-    container.top.return_value = {"Processes": []}
-    with _patch() as mock_client:
-        mock_client.return_value.containers.get.return_value = container
-        assert container_top("web") == {"Processes": []}
 
 
 class _ExecStream:
@@ -978,14 +713,6 @@ def test_container_commit():
     )
 
 
-def test_container_diff():
-    container = MagicMock()
-    container.diff.return_value = [{"Path": "/etc"}]
-    with _patch() as mock_client:
-        mock_client.return_value.containers.get.return_value = container
-        assert container_diff("web") == [{"Path": "/etc"}]
-
-
 def test_container_rename():
     container = MagicMock()
     with _patch() as mock_client:
@@ -1183,30 +910,6 @@ def test_container_archive_put_from_file_streams_handle(tmp_path):
     assert hasattr(call.args[1], "read")  # an open file handle, not raw bytes
 
 
-def test_container_logs_follow_returns_collected_when_stream_close_raises():
-    # ssh:// daemons: CancellableStream.close() raises in the finally — the collected lines must
-    # still be returned rather than the close error replacing them.
-    class _FiniteRaisingCloseStream:
-        def __init__(self):
-            self._it = iter([b"line1\n", b"line2\n"])
-
-        def __iter__(self):
-            return self
-
-        def __next__(self):
-            return next(self._it)
-
-        def close(self):
-            raise DockerException("Cancellable streams not supported for the SSH protocol")
-
-    container = MagicMock()
-    container.logs.return_value = _FiniteRaisingCloseStream()
-    with _patch() as mock_client:
-        mock_client.return_value.containers.get.return_value = container
-        result = container_logs("web", follow=True, limit_lines=200)
-    assert result == "line1\nline2"
-
-
 # ---------- wait_container(until="healthy") ----------
 
 
@@ -1395,72 +1098,6 @@ def test_wait_container_log_match_requires_pattern():
 def test_wait_container_log_match_rejects_nonpositive_poll_interval():
     with pytest.raises(ToolInputError, match="poll_interval"):
         wait_container("web", until="log-match", pattern="x", poll_interval=0)
-
-
-# ---------- shared resource helpers: log tail + computed stats summary ----------
-
-
-def test_read_log_tail_decodes_and_bounds_the_read():
-    container = MagicMock()
-    container.logs.return_value = iter([b"hello\n", b"world\n"])
-    with _patch() as mock_client:
-        mock_client.return_value.containers.get.return_value = container
-        assert _read_log_tail("web") == "hello\nworld\n"
-    kwargs = container.logs.call_args.kwargs
-    # Streamed without following, which is what lets the byte cap abort part-way through; the
-    # previous `stream is False` assertion pinned the unbounded read this test claimed to check.
-    assert kwargs["stream"] is True
-    assert kwargs["follow"] is False
-    assert kwargs["tail"] == 200  # bounded by default so a resource read can't flood context
-
-
-def test_read_stats_summary_raises_when_not_running():
-    container = MagicMock()
-    container.attrs = {"State": {"Status": "exited"}}
-    with _patch() as mock_client:
-        mock_client.return_value.containers.get.return_value = container
-        with pytest.raises(ToolInputError, match="not running"):
-            _read_stats_summary("job")
-
-
-def test_summarize_stats_computes_cpu_mem_net_blk():
-    mb = 1024 * 1024
-    snapshot = {
-        "cpu_stats": {
-            "cpu_usage": {"total_usage": 200, "percpu_usage": [1, 1]},
-            "system_cpu_usage": 2000,
-            "online_cpus": 2,
-        },
-        "precpu_stats": {"cpu_usage": {"total_usage": 100}, "system_cpu_usage": 1000},
-        "memory_stats": {"usage": 200 * mb, "limit": 500 * mb, "stats": {"inactive_file": 50 * mb}},
-        "networks": {"eth0": {"rx_bytes": 10 * mb, "tx_bytes": 2 * mb}},
-        "blkio_stats": {
-            "io_service_bytes_recursive": [
-                {"op": "Read", "value": 8 * mb},
-                {"op": "Write", "value": 4 * mb},
-            ]
-        },
-    }
-    summary = _summarize_stats("web", snapshot)
-    assert summary["container"] == "web"
-    # cpu_delta=100, system_delta=1000, 2 cpus -> (100/1000)*2*100 = 20.0
-    assert summary["cpu_percent"] == 20.0
-    # usage 200MB minus 50MB reclaimable cache -> 150MB used of 500MB -> 30%
-    assert summary["mem_used_mb"] == 150.0
-    assert summary["mem_limit_mb"] == 500.0
-    assert summary["mem_percent"] == 30.0
-    assert summary["net_rx_mb"] == 10.0
-    assert summary["net_tx_mb"] == 2.0
-    assert summary["blk_read_mb"] == 8.0
-    assert summary["blk_write_mb"] == 4.0
-
-
-def test_summarize_stats_degrades_to_zero_on_empty_snapshot():
-    # A stats shape missing the usual keys (cgroup quirks) must not raise.
-    summary = _summarize_stats("web", {})
-    assert summary["cpu_percent"] == 0.0
-    assert summary["mem_percent"] == 0.0
-    assert summary["blk_read_mb"] == 0.0
 
 
 def test_a_bad_timeout_says_what_is_wrong_on_the_wire(on_the_wire):

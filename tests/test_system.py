@@ -904,6 +904,10 @@ def test_docker_py_still_builds_and_connects_its_ssh_adapter_the_way_the_subclas
     adapter = system_module._FamilyFallbackSSHAdapter("ssh://bob@example.invalid:2222")
     assert calls == [{"hostname": "example.invalid", "port": 2222, "username": "bob", "sock": sock}]
     assert vars(adapter)["ssh_params"] == {"hostname": "example.invalid", "port": 2222, "username": "bob"}
+    # One pool of a few connections whatever the URL: one each, as docker-py keeps them, uses up sshd's sessions.
+    pool = adapter.get_connection("http+docker://ssh/v1.51/containers/json")
+    assert adapter.get_connection("http+docker://ssh/v1.51/events?since=1") is pool
+    assert pool.pool.maxsize == system_module._SSH_IDLE_CONNECTIONS
 
 
 def test_the_ssh_adapter_defaults_to_port_22(monkeypatch):

@@ -218,6 +218,6 @@ def test_a_one_shot_compose_run_gives_its_exit_code_and_output_afterwards(compos
     try:
         done = system_wait(kind="container", target=container, until="not-running", timeout_seconds=60)
         assert (done["met"], done["detail"]["status_code"]) == (True, 4)
-        assert container_logs(container).strip() == "compose-one-shot"
+        assert [line["text"] for line in container_logs(container)["lines"]] == ["compose-one-shot"]
     finally:
         container_remove(container, force=True)

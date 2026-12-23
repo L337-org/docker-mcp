@@ -20,11 +20,16 @@ The practical mental model for finding your way around:
 │   ├── __init__.py        # defines `main()`; side-effect-imports `server` and `tools`
 │   ├── __main__.py        # calls `main()` so `python -m docker_mcp` works
 │   ├── server.py          # the `MCPServer` singleton and the `@tool()`, `@resource()` and `@prompt()` registration decorators
+│   ├── _actions.py        # what a tool declares about its actions, and the check on every call's arguments (private)
+│   ├── _failures.py       # library failures given a project type, and what to do about each (private)
+│   ├── _fields.py         # `fields` and `full`: which parts of an object a result carries (private)
+│   ├── _output.py         # the one way a tool's result reaches a client: hosts, search, paging, shape, JSON (private)
+│   ├── _together.py       # calls made at the same time, with a limit for each host (private)
 │   ├── _env.py            # environment-variable lookup with alias support (private)
 │   ├── _hosts.py          # DOCKER_MCP_SERVER_HOSTS registry: label -> pinned daemon URL (private)
 │   ├── _json_text.py      # compact JSON for tool results and resource bodies (private)
 │   ├── exceptions.py      # the project's exception types
-│   ├── redaction/         # opt-in credential redaction of what the server returns; not access control (see REDACTION.md)
+│   ├── redaction/         # credential redaction of what the server returns; not access control (see REDACTION.md)
 │   ├── backend/           # everything that reaches Docker, one file per Docker feature area; knows nothing about MCP
 │   │   ├── _cli.py        # cross-platform subprocess helper for docker CLI shell-outs (private)
 │   │   ├── _labels.py     # provenance labels stamped on the objects the server creates (private)
@@ -50,6 +55,7 @@ The practical mental model for finding your way around:
 │   │   ├── docs.py        # Docker's reference documentation pages, over HTTPS (no daemon)
 │   │   └── registry.py    # OCI v2 registries + Docker Hub HTTPS APIs (no daemon)
 │   └── tools/             # what the server offers to clients, built on `backend/`
+│       └── containers.py  # the `container` tool
 ├── tests/                 # pytest suite, mirrors `docker_mcp/backend/` and `docker_mcp/tools/`
 │   └── integration/       # tests that hit a real Docker daemon or docker.io
 ├── assets/                # bundle assets (e.g. the .mcpb icon) packed into the Desktop Extension
@@ -62,6 +68,8 @@ Each `docker_mcp/backend/<file>.py` has a matching `tests/test_<file>.py`, excep
 New Docker functionality goes in the matching existing file (e.g. a new volume operation goes in `volumes.py`), not a new file - a new `docker_mcp/backend/<domain>.py` is only for a Docker feature area that doesn't exist in the tree above.
 
 ## Conventions
+
+**Adding a tool, or an action to one: follow [`architecture/adding-a-tool.md`](architecture/adding-a-tool.md).**  The docstring style below is for a function without actions.
 
 Tool functions are decorated with `@tool()` (the project's wrapper around `@mcp.tool()`, imported from `docker_mcp.server`) and follow this docstring style:
 
@@ -93,7 +101,7 @@ is the full format and quality standard - read it before writing or changing a t
 
 - Tool modules import `tool` from `docker_mcp.server`, prompt modules import `prompt`, and resource modules import `resource`. No module imports `mcp` to register with: a bare `@mcp.tool()`, `@mcp.resource()` or `@mcp.prompt()` skips the project's wrappers, and `tests/test_server.py` fails on it.
 - Every tool needs a `TOOL_CATEGORIES` entry in `docker_mcp/server.py` (`READ_ONLY` / `MUTATING` / `DESTRUCTIVE`); the central map drives the tool's `ToolAnnotations` and the read-only env switches, and `tests/test_server.py` fails if it drifts from the registered set. A tool's *domain* (for `DOCKER_MCP_SERVER_DISABLE`) is derived automatically from its module name, so putting a tool in the right `docker_mcp/tools/<domain>.py` file is all that's needed.
-- Tool names follow `<management-command>_<verb>`, anchored to the docker CLI's own management-command structure (`docker container ls` -> `container_list`), with long-form verbs (`list`/`remove`/`inspect`, never `ls`/`rm`/`get`). `tests/test_naming.py` enforces this - a new tool with a short-form verb or an unapproved prefix fails CI. See the "Conventions" section of `AGENTS.md` for the full rule, including identifier parameter naming (`id_or_name`, `name`/`names`, `repository`).
+- A tool with actions is named for its object (`container`). Any other name, and every back-end operation's, follows `<management-command>_<verb>`, anchored to the docker CLI's own management-command structure (`docker container ls` -> `container_list`), with long-form verbs (`list`/`remove`/`inspect`, never `ls`/`rm`/`get`). `tests/test_naming.py` enforces this - a new tool with a short-form verb or an unapproved prefix fails CI. See the "Conventions" section of `AGENTS.md` for the full rule, including identifier parameter naming (`id_or_name`, `name`/`names`, `repository`).
 - Line length is 120 characters, enforced by `tests/test_docstrings.py::test_no_python_line_exceeds_the_documented_limit` over every `.py` file git would commit. Do not rely on ruff for it: its E501 exempts some long lines by design, such as one that is long only because of a trailing `# noqa`.
 - CLI shell-outs must go through `docker_mcp/backend/_cli.py:run_docker` - never call `subprocess.run` directly from a tool module. The helper enforces `shell=False`, resolves the binary via `shutil.which` (cross-platform), decodes output as UTF-8 with replace, caps the captured bytes, scrubs the environment, and suppresses console pop-ups on Windows.
 - A tool with non-obvious behaviour (side effects, preconditions, a non-obvious failure mode, or overlap with another tool) needs more than a one-line summary - add a short paragraph covering when to use it vs. the alternative, side effects/preconditions, and concrete parameter formats. Verify any factual claim against the live docker-py docs / Engine API spec rather than assuming; see [`architecture/tool-descriptions.md`](architecture/tool-descriptions.md) for the full convention, the quality standard it is scored against, and why it matters.
@@ -154,6 +162,8 @@ and are easy to break without noticing:
   (deliberately *not* in the `DOCKER_MCP_SERVER_*` namespace: it configures the test, not the server).
   It overrides the autouse daemon fixture and skips cleanly when unset. Everything it runs remotely is
   read-only.
+- **`tests/integration/test_container_tool.py`** runs every action against the local daemon and, with the same
+  variable set, over SSH. There it creates a container of its own and removes it.
 
 **An integration test skips only for a cause it can name.** `tests/integration/conftest.py` provides
 `fail_unless_environmental` (for a CLI result) and `fail_unless_environmental_error` (for a raised
@@ -168,6 +178,8 @@ and stays; a blanket `except Exception` around a fixture is not. **Widen `_ENVIR
 rather than the skip.**
 
 ## Checklist when adding a new tool module
+
+The tool itself is covered step by step in [`architecture/adding-a-tool.md`](architecture/adding-a-tool.md); this is what a new Docker feature area needs around it.
 
 When you add a new `docker_mcp/backend/<domain>.py` (especially for a CLI feature outside docker-py),
 update **all** of these. Several fail CI if missed, but not all of them do:

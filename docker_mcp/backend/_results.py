@@ -198,6 +198,25 @@ def redact_for_host(value: Any, host: str | None) -> Any:
     return REDACTOR.redact(value, label)
 
 
+def redact_lines_for_host(lines: list[str], host: str | None) -> list[tuple[int, str]]:
+    """Lines redacted as the one text they came from, as `redact_for_host` redacts a value.
+
+    Args:
+        lines: the lines, without their line ends
+        host: the host label the call targets, or None for the default host
+
+    Returns:
+        list: each line left, with its position in `lines`; a credential written over several leaves one
+    """
+    from docker_mcp.redaction import settings
+    from docker_mcp.redaction.wire import REDACTOR
+
+    label = _hosts.resolve(host).label
+    if not settings.host_redacted(label):
+        return list(enumerate(lines))
+    return REDACTOR.redact_lines(lines, label)
+
+
 # --- search filters ---------------------------------------------------------------------------------
 
 
@@ -253,6 +272,9 @@ class _Stored:
     lengths: list[int]
     size: int
     last_read: float = field(default=0.0)
+    limit: int | None = None
+    from_end: bool = False
+    budget: int = PAGE_BUDGET_CHARS
 
 
 class ResultStore:
@@ -480,3 +502,109 @@ def next_page(call: str, cursor: str, *, store: ResultStore | None = None) -> di
         raise ToolInputError(f"{cursor!r} is not a cursor this server issued: pass a `next_cursor` value unchanged.")
     offset = int(offset_text)
     return _page(stored, offset, key)
+
+
+# --- rows of a grouped tool's result --------------------------------------------------------------------
+
+
+def _rows(stored: _Stored, name: str, at: int, key: str | None) -> dict[str, Any]:
+    """One page of rows, saying how many there are only when it is not all of them.
+
+    Args:
+        stored: the result
+        name: the key its rows go under
+        at: the row the page starts from, or ends before when paged from the end
+        key: the stored result's identifier, or None before it is stored
+
+    Returns:
+        dict: the page
+    """
+    total = len(stored.items)
+    start = end = at
+    used, most = stored.reserve, stored.limit or total
+    while end - start < most and (start > 0 if stored.from_end else end < total):
+        used += stored.lengths[start - 1 if stored.from_end else end] + 1
+        # A row larger than a page is still returned, alone, so paging always ends.
+        if end > start and used > stored.budget:
+            break
+        if stored.from_end:
+            start -= 1
+        else:
+            end += 1
+    page = {**stored.header, name: stored.items[start:end]}
+    if end - start < total:
+        page["total"] = total
+    onward, more = (start, start > 0) if stored.from_end else (end, end < total)
+    if more:
+        page["next_cursor"] = f"{key or ''}{_CURSOR_SEPARATOR}{onward}"
+    return page
+
+
+def first_rows(  # noqa: DOC502 - the refusal is raised by ResultStore.put
+    call: str,
+    header: dict[str, Any],
+    rows: list[Any],
+    *,
+    name: str,
+    limit: int | None = None,
+    from_end: bool = False,
+    budget: int = PAGE_BUDGET_CHARS,
+    store: ResultStore | None = None,
+) -> dict[str, Any]:
+    """The first page of a grouped tool's rows, keeping them for later pages when they do not fit.
+
+    Args:
+        call: the call's identity, from `call_identity`
+        header: the rest of the result, repeated on every page
+        rows: every row, as the client will see it: searched and redacted
+        name: the key the rows go under
+        limit: the most rows on a page, or None for as many as fit
+        from_end: start with the last rows and page towards the first
+        budget: the most characters of JSON on a page
+        store: where to keep the rows; `RESULTS` when None
+
+    Returns:
+        dict: the page, with `total` when it is not every row and `next_cursor` when more follow
+
+    Raises:
+        ToolRefusalError: the rows do not fit one page and are too large to keep
+    """
+    lengths = [len(compact_json(row)) for row in rows]
+    stored = _Stored(
+        call=call,
+        header=header,
+        reserve=_reserve(header, len(rows)),
+        items=rows,
+        lengths=lengths,
+        size=sum(lengths),
+        limit=limit,
+        from_end=from_end,
+        budget=budget,
+    )
+    at = len(rows) if from_end else 0
+    page = _rows(stored, name, at, None)
+    if "next_cursor" not in page:
+        return page
+    return _rows(stored, name, at, (store or RESULTS).put(stored))
+
+
+def next_rows(call: str, cursor: str, *, name: str, store: ResultStore | None = None) -> dict[str, Any]:
+    """The page of rows a cursor from `first_rows` or an earlier `next_rows` names.
+
+    Args:
+        call: the call's identity, which must match the call that started the result
+        cursor: the `next_cursor` of the previous page
+        name: the key the rows go under
+        store: where the rows are kept; `RESULTS` when None
+
+    Returns:
+        dict: the page
+
+    Raises:
+        ToolInputError: the cursor is malformed, expired or unknown, or was issued for different arguments
+    """
+    key, _, at = cursor.rpartition(_CURSOR_SEPARATOR)
+    stored = (store or RESULTS).get(key, call) if key and at.isascii() and at.isdigit() else None
+    if stored is None or not 0 <= int(at) <= len(stored.items):
+        raise ToolInputError("`cursor` is not one this server issued: pass a `next_cursor` value unchanged.")
+    return _rows(stored, name, int(at), key)

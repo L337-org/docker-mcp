@@ -180,6 +180,43 @@ class Redactor:
             self._rotate(state)
             raise RedactionResetError(_RESET_MESSAGE) from None
 
+    def redact_lines(self, lines: list[str], host: str) -> list[tuple[int, str]]:
+        """Redact lines as the one text they came from, so a credential written over several is found.
+
+        Args:
+            lines: the lines, without their line ends
+            host: the host the call targeted
+
+        Returns:
+            list: each line left, with its position in `lines`; those a credential ran on into are part of the
+                line it started on
+
+        Raises:
+            RedactionBudgetError: the overall budget is reached
+            RedactionResetError: the redactor started a new generation partway through
+        """
+        text = "\n".join(lines)
+        if self.budget_reached():
+            raise RedactionBudgetError(BUDGET_MESSAGE)
+        index = self._host_index(host)
+        state = self._state
+        try:
+            chosen = self._candidates(state, text, shape_rules=True)
+            redacted = self._replaced(state, text, index, chosen).split("\n")
+        except IdentifiersExhaustedError, CounterExhaustedError:
+            self._rotate(state)
+            raise RedactionResetError(_RESET_MESSAGE) from None
+        kept, at, spans = [], 0, iter(chosen)
+        span = next(spans, None)
+        for position, line in enumerate(lines):
+            end_before = at - 1  # the line end that starts this line
+            while span is not None and span.end <= end_before:
+                span = next(spans, None)
+            if position == 0 or span is None or not span.start <= end_before:
+                kept.append(position)
+            at += len(line) + 1
+        return list(zip(kept, redacted, strict=True))
+
     def _walk(self, state: _State, value: Any, index: int, *, shape_rules: bool) -> Any:
         if isinstance(value, str):
             return self._redact_text(state, value, index, shape_rules=shape_rules)
@@ -215,6 +252,10 @@ class Redactor:
         return self._render(state, text, index, [_Candidate(0, len(text), known, forms.RAW)])
 
     def _redact_text(self, state: _State, text: str, index: int, *, shape_rules: bool) -> str:
+        return self._replaced(state, text, index, self._candidates(state, text, shape_rules=shape_rules))
+
+    def _candidates(self, state: _State, text: str, *, shape_rules: bool) -> list[_Candidate]:
+        # What is to be replaced, in order, none overlapping another or a marker this process issued.
         candidates = [
             _Candidate(hit.start, hit.end, entry, hit.form_id)
             for hit in state.matcher.find(text)
@@ -223,17 +264,18 @@ class Redactor:
         ]
         if shape_rules:
             candidates.extend(_Candidate(span.start, span.end, None, forms.RAW) for span in rules.find(text))
-        if not candidates:
-            return text
-        return self._render(state, text, index, _choose(candidates))
+        return _outside_markers(text, _choose(candidates), _own_marker_spans(state, text)) if candidates else []
 
     def _render(self, state: _State, text: str, index: int, chosen: list[_Candidate]) -> str:
         # `chosen` is non-overlapping and in order.  A marker this process issued is never replaced: doing so
         # would make it unreadable, so a write could no longer swap it back.  Output should never hold one,
         # since markers are swapped back before a write reaches the daemon, but redacting text twice would.
+        return self._replaced(state, text, index, _outside_markers(text, chosen, _own_marker_spans(state, text)))
+
+    def _replaced(self, state: _State, text: str, index: int, chosen: list[_Candidate]) -> str:
         pieces: list[str] = []
         position = 0
-        for candidate in _outside_markers(text, chosen, _own_marker_spans(state, text)):
+        for candidate in chosen:
             pieces.append(text[position : candidate.start])
             pieces.append(self._marker_for(state, candidate, text[candidate.start : candidate.end], index))
             position = candidate.end

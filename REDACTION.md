@@ -7,13 +7,14 @@ container (`container_exec`, `compose_exec`) can print a credential in a form no
 Run it with `DOCKER_MCP_SERVER_READONLY`, or mark a redacted host `(ro,redact)`, which removes those
 routes.
 
-## Turning it on
+## Turning it on or off
 
-Redaction is off by default.  There are two ways to turn it on, and they combine.
+Redaction is on by default, for every host.  There are two ways to change that.
 
-- **Every host:** `DOCKER_MCP_SERVER_REDACT=1` (also `true`, `yes` or `on`).
+- **No host:** `DOCKER_MCP_SERVER_REDACT=0` (also `false`, `no` or `off`).  Every credential in what the
+  server returns then reaches the agent, and whoever runs its model, as it is.
 - **Chosen hosts:** the `redact` option on a host in `DOCKER_MCP_SERVER_HOSTS`, so that a production
-  daemon is redacted while a local one stays unfiltered:
+  daemon is redacted while a local one stays unfiltered.  Marking any host leaves the others unredacted:
 
   ```text
   DOCKER_MCP_SERVER_HOSTS=dev=local, prod=ssh://ops@prod.example.com(ro,redact)
@@ -26,7 +27,12 @@ Redaction is off by default.  There are two ways to turn it on, and they combine
   `(ro,redact,tls=/etc/docker/prod)`.  A malformed bracket, such as `(ro,)` or one that is never
   closed, stops the server at startup with an error naming the host.
 
-With the global switch on, every host is redacted whatever its own options say.
+With `DOCKER_MCP_SERVER_REDACT=1` (also `true`, `yes` or `on`), every host is redacted whatever its own
+options say.  With `0`, only the hosts marked `redact` are.  Any other value stops the server at startup
+rather than leave it to guess.  The startup log names each host that is not redacted.
+
+The Claude Desktop extension and the Claude plugin have their own setting for this, on by default, and it
+covers every host: turn it off to redact only the hosts marked `redact`.
 
 ## Which names are treated as credentials
 
@@ -341,8 +347,8 @@ every call to a redacted host is refused with an error suggesting a restart; it 
 
 The server warns:
 
-- for each redacted host that is neither marked `ro` nor covered by `DOCKER_MCP_SERVER_READONLY`,
-  whether it is redacted by its own option or by `DOCKER_MCP_SERVER_REDACT`.  On such a host exec and
+- for each host marked `redact` that is neither marked `ro` nor covered by `DOCKER_MCP_SERVER_READONLY`.
+  Redaction that covers every host is the default, so it does not warn.  On a host that accepts writes exec and
   the tools that write daemon data to files stay available, and either can show an agent a credential
   that redaction cannot catch;
 - when `DOCKER_MCP_SERVER_REDACT_NAMES` is set but redaction is on for no host.

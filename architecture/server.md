@@ -40,6 +40,10 @@ logged at ERROR. So `@tool()` wraps each registration in `_translate_failures`, 
 crash it is. The pair is the whole contract: a refusal the model cannot read is one it will retry,
 and a bug dressed as a refusal loses its traceback while putting internals on the wire.
 
+**A tool with actions** is wrapped in `_explained` instead, which adds what was being done and to what, and what to
+do next (`docker_mcp/_failures.py:explain`).  An exception nobody anticipated is logged with its traceback there
+too, and the client is given its text, which redaction, outside this, still covers.
+
 Outside the translation sits `redaction_wire.wrap` (`docker_mcp/redaction/wire.py`), registered
 outside it because a failure only becomes client-visible text at the translation: it redacts
 results and error text from a redacted host.  `@resource()` therefore takes a required `scope=`, saying
@@ -47,7 +51,13 @@ which host a resource's output belongs to.  `architecture/redaction.md` covers t
 reduces accidental exposure only; it is not access control.  What it does for users is in
 [../REDACTION.md](../REDACTION.md).
 
-**Results are compact JSON.** Outermost of all, `_compact_results` turns a tool's returned data into
+**Arguments are checked before the call.** The SDK drops an argument a tool does not have without saying so, and
+the agent then reads an answer to a question it did not ask.  `StrictArguments` works through the SDK's hook around
+`tools/call`, so it runs only for a call that comes over the protocol: `mcp.call_tool` goes round it, and a test of a
+refusal needs a client (the `ask` fixture).
+
+**Results are compact JSON.** A tool with actions writes its own through `docker_mcp/_output.py:way_out`, described
+in [adding-a-tool.md](adding-a-tool.md).  For any other, outermost of all, `_compact_results` turns a tool's returned data into
 the result a client receives. Left to itself the SDK renders a list as one text block per
 item, with nothing to say they are one list. So the wrapper calls the registered tool's own
 `fn_metadata.convert_result`, keeping the SDK's structured content and its output-schema check exactly
@@ -76,7 +86,7 @@ failure identically. This too needs mcp 2.1.0 or later: 2.0.0
 flattened even a deliberately raised `ResourceError`, so a resource could not explain itself at all.
 
 **Two families are translated, and the second is the larger one.** `DockerMcpError` covers what this
-code raises deliberately. `_LIBRARY_FAILURES` covers what a library raises through it: a
+code raises deliberately. `LIBRARY_FAILURES` covers what a library raises through it: a
 `docker.errors.NotFound` for any Docker object the caller named that the daemon does not have - a container, image, network, volume or plugin alike (a fixable argument) - any other
 `DockerException`, any `httpx.HTTPError` from a registry or the docs endpoints (a 4xx/5xx, and
 equally a connection refused or a timeout, which never reach a status check), and any
@@ -107,7 +117,8 @@ from above, such as the configuration warnings `startup_preflight` prints, is pa
 `tests/test_backend.py` holds this: it imports every back-end module with MCP, the server and the tools blocked,
 and fails on an import of them inside a function.
 
-A back-end function may carry a tool's description as its docstring, as the starting point for the tool built on it.
+A back-end function no tool calls may carry a tool's description as its docstring, as the starting point for the
+tool built on it.  Once one calls it, its docstring is for whoever writes that tool.
 `TOOL_CATEGORIES`, and the tables in `docker_mcp/redaction/`, are keyed by back-end function name, and
 tests hold them to the back end.
 
