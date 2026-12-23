@@ -204,8 +204,9 @@ discovery layers. Four cleanup rounds have chased the same failure.
   to the docker CLI's management-command structure (`docker container ls` → `container_list`), with
   **long-form verbs** (`list`/`remove`/`inspect` — never `ls`/`rm`/`get`), applied uniformly even where the
   CLI lacks the long alias. Singular prefixes (`container_`, not `containers_`); read-only fetches may be
-  noun-form (`container_logs`, `registry_tags`). Names never encode the backend (SDK vs CLI). Identifier
-  params use one rule: `id_or_name` (daemon objects addressable by either), `name`/`names` (name-only
+  noun-form (`container_logs`, `registry_tags`). Names never encode the backend (SDK vs CLI). An action names an
+  object with the word for its kind (`container`), since its tool has parameters for several. A back-end operation's
+  identifier params use one rule: `id_or_name` (daemon objects addressable by either), `name`/`names` (name-only
   resources: volumes, contexts, plugins, stacks, builders), `repository` (remote repo refs); durations are
   `timeout_seconds`. `tests/test_naming.py` enforces all of this (approved prefixes, banned short forms and
   1.x spellings, canonical shared-param descriptions) — a violating tool fails CI.

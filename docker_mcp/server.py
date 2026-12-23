@@ -467,17 +467,17 @@ def _slim_schema(node: Any) -> None:
     Applied recursively, and to annotations that only restate a default. All three transforms
     are display-only - call-time validation runs off
     the tool's separate `fn_metadata`, so none changes behaviour - and were measured to be
-    information-free, together ~18% of the advertised schema tokens:
+    information-free:
 
-    - **`title`** (~10%): pydantic stamps one on every property/`$def` (the title-cased field name,
+    - **`title`**: pydantic stamps one on every property/`$def` (the title-cased field name,
       e.g. `cache_from` -> "Cache From") plus a top-level `<tool>Arguments` title - it duplicates the
       property name.
-    - **nullable `anyOf`** (~7%): an `X | None` param emits `anyOf: [<X>, {"type": "null"}]`; the null
+    - **nullable `anyOf`**: an `X | None` param emits `anyOf: [<X>, {"type": "null"}]`; the null
       branch is redundant with the field's optionality (absence from `required` + its `default`), so
       drop it - hoisting the sole remaining branch, or keeping a multi-branch `anyOf` minus the null.
       Gated on a sibling `default` so a (hypothetical) required nullable with no default is never
       collapsed to look non-nullable.
-    - **`additionalProperties: true`** (~1%): the JSON Schema default - an explicit `true` says nothing
+    - **`additionalProperties: true`**: the JSON Schema default - an explicit `true` says nothing
       an omitted key wouldn't. A *schema-valued* `additionalProperties` (e.g. `dict[str, str]`) is
       meaningful and kept.
 

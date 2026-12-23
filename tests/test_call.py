@@ -10,6 +10,7 @@ from docker_mcp import _call
 from docker_mcp._actions import Tool, action
 from docker_mcp._call import Route
 from docker_mcp._output import Result, Rows
+from docker_mcp.exceptions import RedactionBudgetError, RedactionResetError, RemoteFailureError
 
 HOSTS = "dev=ssh://dev, prod=ssh://prod"
 
@@ -157,3 +158,32 @@ def test_rows_in_time_order_are_given_by_host(configure_hosts):
 
     found = Route(Tool("container", "", {"list": events}))(action="list", host="*").structured_content
     assert found == {"results": [{"host": of, "tags": ["old", "new"]} for of in ("dev", "prod")]}
+
+
+@pytest.mark.parametrize("refusal", [RedactionResetError("start again"), RedactionBudgetError("restart the server")])
+def test_a_refusal_to_redact_on_one_host_fails_the_call_on_them_all(configure_hosts, refusal):
+    configure_hosts(HOSTS)
+
+    @action(rows="tags")
+    def tags(host: str | None) -> Tags:
+        if host == "prod":
+            raise refusal
+        return Tags(tags=["latest"])
+
+    with pytest.raises(ToolError, match=f"`image` list on host 'prod' failed: {refusal}"):
+        Route(Tool("image", "", {"list": tags}))(action="list", host="*")
+
+
+def test_any_other_failure_on_one_host_leaves_the_rest(configure_hosts):
+    configure_hosts(HOSTS)
+
+    @action(rows="tags")
+    def tags(host: str | None) -> Tags:
+        if host == "prod":
+            raise RemoteFailureError("gone")
+        return Tags(tags=["latest"])
+
+    found = Route(Tool("image", "", {"list": tags}))(action="list", host="*").structured_content
+    assert found is not None
+    assert "gone" in found["unavailable"]["prod"]
+    assert "latest" in str(found)

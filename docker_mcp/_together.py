@@ -16,7 +16,7 @@ _PER_HOST = 4
 _WORKERS = 16
 
 # A call that cannot be redacted is refused whole, so neither is ever one part's failure.
-_NEVER_TOLERATED = (RedactionBudgetError, RedactionResetError)
+NEVER_TOLERATED = (RedactionBudgetError, RedactionResetError)
 
 _slots: dict[str, threading.BoundedSemaphore] = {}
 _slots_lock = threading.Lock()
@@ -64,7 +64,7 @@ def together[K](  # noqa: DOC502,DOC503 - what a call raises
             try:
                 results[name] = future.result()
             except tolerated as exc:
-                if not isinstance(exc, Exception) or isinstance(exc, _NEVER_TOLERATED):
+                if not isinstance(exc, Exception) or isinstance(exc, NEVER_TOLERATED):
                     raise
                 failures[name] = exc
     return results, failures

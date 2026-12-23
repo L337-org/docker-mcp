@@ -228,6 +228,18 @@ def test_the_instruction_file_names_a_check_that_exists():
     assert not missing, f"named in AGENTS.md but not defined here: {missing}"
 
 
+def test_every_test_the_docs_name_exists():
+    tests = "\n".join((_REPO_ROOT / path).read_text(encoding="utf-8") for path in repository_files("tests/*.py"))
+    known = set(re.findall(r"def (test_\w+)", tests)) | {Path(p).stem for p in repository_files("tests/*.py")}
+    named = {
+        (path, name)
+        for path in _DOC_FILES
+        for name in re.findall(r"`(test_\w+)`", (_REPO_ROOT / path).read_text(encoding="utf-8"))
+    }
+    assert named
+    assert not sorted((path, name) for path, name in named if name not in known)
+
+
 def test_the_pre_commit_hook_the_docs_tell_contributors_to_install_exists_and_is_committable():
     # CONTRIBUTING.md and AGENTS.md tell contributors to run `uv run pre-commit install`, so the config must be
     # committed. The root `/.*` rule in .gitignore hides every dotfile it does not re-include, so the config

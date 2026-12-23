@@ -236,7 +236,7 @@ Each is a single table, so adding a case is a one-line change plus its test.
 1. A name a built-in pattern matches but whose value is public goes in `BUILTIN_EXCLUDED_PATTERNS` in
    `docker_mcp/redaction/settings.py`, as narrowly as possible: an exact name where a glob would also
    catch private material (`GPG_KEY`, not `GPG_KEY*`, which would catch `GPG_KEY_PASSPHRASE`).
-2. Add it to `test_public_keys_are_left_alone_by_default`, and a private name it must not catch to
+2. Add it to `test_names_whose_values_are_public_are_left_alone_by_default`, and a private name it must not catch to
    `test_the_public_key_exclusions_leave_private_material_harvested`, in
    `tests/test_redaction_settings.py`.
 3. Add it to the exclusion list in `REDACTION.md`, in the same order;

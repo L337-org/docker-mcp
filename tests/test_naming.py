@@ -93,6 +93,27 @@ _BANNED_PARAMS = frozenset(
 )
 
 
+# An action's parameters stand among those of the tool's others, so one that names an object says which kind.
+_BANNED_IN_ACTIONS = _BANNED_PARAMS | {"id_or_name", "name_or_id"}
+
+
+def _offered():
+    """Yield (name, tool) for every tool the server offers, which leaves out the stand-in's."""
+    for name in sorted(set(_tool_registry) - set(tests.stand_in.TOOLS)):
+        yield name, _tool_registry[name].tool
+
+
+def _parameters():
+    """Yield (where, parameter, the names banned there) for each action of a tool, and each operation without one."""
+    for name, tool in _offered():
+        for action, does in tool.actions.items():
+            for param in does.takes:
+                yield f"{name} {action}", param, _BANNED_IN_ACTIONS
+    for name, func in _tool_functions():
+        for param in inspect.signature(func).parameters:
+            yield name, param, _BANNED_PARAMS
+
+
 def _tool_functions():
     """Yield (tool_name, function) for every operation whose docstring is a tool's description, from the stand-in."""
     operations = tests.stand_in.operations()
@@ -179,13 +200,17 @@ def test_the_echo_check_flags_an_echo_and_passes_a_line_with_meaning():
 
 
 def test_no_tool_uses_a_banned_parameter_spelling():
-    offenders = [
-        f"{name}({param})"
-        for name, func in _tool_functions()
-        for param in inspect.signature(func).parameters
-        if param in _BANNED_PARAMS
-    ]
+    offenders = [f"{where}({param})" for where, param, banned in _parameters() if param in banned]
     assert offenders == [], f"banned parameter spellings: {offenders}"
+
+
+def test_the_object_a_tool_acts_on_is_named_for_its_kind():
+    offenders = [f"{name}({tool.target})" for name, tool in _offered() if tool.target in {"name", "id"}]
+    assert offenders == [], f"say what kind of object it is: {offenders}"
+
+
+def test_the_parameter_checks_reach_the_tools_offered():
+    assert ("container logs", "container") in {(where, param) for where, param, _ in _parameters()}
 
 
 # Durations are `timeout_seconds`, or `stop_timeout_seconds` for Docker's stop grace (AGENTS.md, naming
@@ -195,9 +220,8 @@ _DURATION_NAMES = frozenset({"timeout_seconds", "stop_timeout_seconds"})
 
 def test_every_duration_parameter_is_timeout_seconds():
     offenders = [
-        f"{name}({param})"
-        for name, func in _tool_functions()
-        for param in inspect.signature(func).parameters
+        f"{where}({param})"
+        for where, param, _ in _parameters()
         if param.endswith("_seconds") and param not in _DURATION_NAMES
     ]
     assert offenders == [], f"durations must be timeout_seconds or stop_timeout_seconds: {offenders}"

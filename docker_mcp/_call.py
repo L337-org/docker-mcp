@@ -17,11 +17,15 @@ from docker_mcp._failures import ANTICIPATED, explain
 from docker_mcp._operations import guard
 from docker_mcp._output import Shapes, tidy
 from docker_mcp._rows import joined, page
-from docker_mcp._together import together
+from docker_mcp._together import NEVER_TOLERATED, together
 from docker_mcp.backend._results import call_identity, next_rows
 from docker_mcp.redaction import wire
 
 logger = logging.getLogger(__name__)
+
+
+class _NotRedactedError(ToolError):
+    """A call that could not be redacted, which fails for every host it was made on."""
 
 
 class Route:
@@ -70,6 +74,10 @@ class Route:
             if len(labels) == 1:
                 return self._shapes.finish(name, page(action, read(labels[0]), shared, identity(*labels)))
             answers, failures = together({label: functools.partial(read, label) for label in labels}, (ToolError,))
+            # What the other hosts said may have been redacted without the values just forgotten.
+            for exc in failures.values():
+                if isinstance(exc, _NotRedactedError):
+                    raise exc
             reasons = {label: str(exc) for label, exc in failures.items()}
             if not answers:
                 raise ToolError("No host could be read. " + " ".join(f"{of}: {why}" for of, why in reasons.items()))
@@ -102,6 +110,7 @@ class Route:
 
         Raises:
             ToolError: it failed
+            _NotRedactedError: it failed because its answer could not be redacted
         """
         action, operation = self.tool.actions[name], self.tool.operation(name)
         target = arguments.get(self.tool.target)
@@ -119,8 +128,12 @@ class Route:
             # What is missing may be something else the call names, such as the image of a container to run.
             missing = target and str(target) in str(exc)
             message = _worded(doing, exc, self.tool.not_found if missing else "")
+            not_redacted = isinstance(exc, NEVER_TOLERATED)
         # Outside the handler, so the cause, whose text is not redacted, is not chained to this one.
-        raise ToolError(wire.redact_message(operation, message, host))
+        message = wire.redact_message(operation, message, host)
+        if not_redacted:
+            raise _NotRedactedError(message)
+        raise ToolError(message)
 
     def _later_page(self, name: str, labels: list[Any], identity: str, cursor: str) -> CallToolResult:
         rows = self.tool.actions[name].rows or ""
