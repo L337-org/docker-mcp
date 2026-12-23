@@ -322,8 +322,7 @@ def test_streaming_commands_are_bounded_in_every_snippet(skill_files, command, r
 
 
 # --------------------------------------------------------------------------------------------
-# Coverage of the server's domains.  MCP_VS_SKILLS.md itself describes the released 2.x tools, and is
-# checked against the tools again once the 3.0 ones are here
+# Coverage of the server's domains
 # --------------------------------------------------------------------------------------------
 
 

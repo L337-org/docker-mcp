@@ -1,5 +1,7 @@
 """Docker's reference documentation: the docker-py SDK's, and pages for what is reached without it."""
 
+from collections.abc import Collection
+
 import httpx
 
 from docker_mcp.backend._utils import package_version
@@ -87,6 +89,49 @@ EXTERNAL_SECTIONS: dict[str, str] = {
     "engine-security": "https://docs.docker.com/engine/security/",
     "engine-api": "https://docs.docker.com/reference/api/engine/",
 }
+
+# The domain each section documents, for `enabled_sections`.  A section with no entry documents no one domain.
+SECTION_DOMAINS: dict[str, str] = {
+    "containers": "containers",
+    "images": "images",
+    "networks": "networks",
+    "volumes": "volumes",
+    "configs": "configs",
+    "secrets": "secrets",
+    "nodes": "nodes",
+    "services": "services",
+    "swarm": "swarm",
+    "plugins": "plugins",
+    "compose": "compose",
+    "compose-cli": "compose",
+    "compose-file": "compose",
+    "context": "context",
+    "context-cli": "context",
+    "stack": "stack",
+    "stack-cli": "stack",
+    "registry-api": "registry",
+    "oci-distribution-spec": "registry",
+    "hub-api": "registry",
+    "buildx": "buildx",
+    "buildx-cli": "buildx",
+    "buildx-bake": "buildx",
+    "scout": "scout",
+    "scout-cli": "scout",
+}
+
+
+def enabled_sections(disabled: Collection[str]) -> list[str]:
+    """The sections to offer when some domains are disabled.
+
+    A tool that offers these pages offers only these, so a disabled domain's are absent rather than refused.
+
+    Args:
+        disabled: the disabled domains
+
+    Returns:
+        list: the section names, without those that document a disabled domain
+    """
+    return [s for s in (*SDK_SECTIONS, *EXTERNAL_SECTIONS) if SECTION_DOMAINS.get(s) not in disabled]
 
 
 def section_url(section: str) -> str:

@@ -14,7 +14,7 @@ import sys
 import threading
 import time
 import urllib.parse
-from collections.abc import Generator, Sequence
+from collections.abc import Collection, Generator, Sequence
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Literal
@@ -762,8 +762,7 @@ def system_events(  # noqa: DOC101,DOC103
 # Each kind is answered by a helper in the module of the domain it belongs to, imported when called:
 # those modules import `_get_client` from here, so importing them at the top would be circular. `WaitKind`
 # and `WaitUntil` spell out what `_WAIT_KINDS` holds, since a type cannot be built from it; a test keeps them
-# equal. The domain beside each kind is for the tool that offers these waits: it must leave out the kinds of a
-# disabled domain, rather than advertise and refuse them.
+# equal. The domain beside each kind is for `enabled_wait_kinds`.
 WaitKind = Literal["container", "service", "node", "stack", "compose", "registry_tag"]
 WaitUntil = Literal[
     "not-running",
@@ -789,6 +788,22 @@ _WAIT_KINDS: dict[str, tuple[str, tuple[str, ...]]] = {
     "compose": ("compose", ("running", "healthy", "exited")),
     "registry_tag": ("registry", ("present",)),
 }
+
+
+def enabled_wait_kinds(disabled: Collection[str]) -> dict[str, tuple[str, ...]]:
+    """The waits to offer when some domains are disabled.
+
+    A tool that offers these waits offers only these, so a disabled domain's are absent rather than refused.
+
+    Args:
+        disabled: the disabled domains
+
+    Returns:
+        dict: each kind whose domain is enabled, and the conditions it can wait for
+    """
+    return {kind: untils for kind, (domain, untils) in _WAIT_KINDS.items() if domain not in disabled}
+
+
 # The registry is polled over HTTPS and may rate-limit; everything else is a local daemon read.
 _WAIT_DEFAULT_POLL = {"registry_tag": 5.0}
 # A socket timeout ends up in a `timeval`, whose seconds are a 32-bit `long` on Windows (Winsock), so this is
@@ -1131,7 +1146,7 @@ def _connection_summary(client: docker.DockerClient, host: Host) -> str:
     return f"docker-mcp-server: connected to default host {host.label!r} - {os_name}{suffix}{note}.{roster}"
 
 
-def startup_preflight(warnings: Sequence[str] = ()) -> None:
+def startup_preflight(warnings: Sequence[str]) -> None:
     """Best-effort startup diagnostics, written only to stderr (stdout is the MCP stdio channel).
 
     Pings the default host; on failure prints OS-aware connection guidance and returns without raising,

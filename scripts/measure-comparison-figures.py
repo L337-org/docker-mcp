@@ -16,8 +16,7 @@ needed by this script alone, so a developer who never runs it pays nothing for i
 bump becomes a visible one-line edit here rather than a silent lockfile change that moves every
 figure at once.
 
-RUN IT FROM THE 2.3.1 TAG.  It needs that version's tools and tool catalogue, which this branch no longer
-has, and the document it serves still describes 2.x.
+RUN IT FROM THE 2.3.1 TAG.  It needs the 2.x tools and tool catalogue.
 
 REPORT ONLY, BY DESIGN.  This script never edits `MCP_VS_SKILLS.md`.  A tool that can rewrite the
 figures is a tool that can quietly launder a wrong number into the document, so correcting the

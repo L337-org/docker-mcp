@@ -109,7 +109,7 @@ uv run pre-commit install
 # structured form). Self-contained: pins its own tiktoken, installs the working tree editable.
 # --work also measures what each task's calls return, which the per-task table and summary ratios
 # need; it starts and removes a throwaway privileged dind daemon, so it needs Docker.
-# Run it from the 2.3.1 tag: the document describes 2.x, and this script needs that version's tools.
+# Run it from the 2.3.1 tag: it needs the 2.x tools.
 uv run scripts/measure-comparison-figures.py --work
 
 # Regenerate the measured figures REDACTION.md quotes: what redaction catches and misses (sweep) and
@@ -205,6 +205,8 @@ discovery layers. Four cleanup rounds have chased the same failure.
   `timeout_seconds`. `tests/test_naming.py` enforces all of this (approved prefixes, banned short forms and
   1.x spellings, canonical shared-param descriptions) — a violating tool fails CI.
 - New Docker functionality goes in the matching `docker_mcp/backend/<domain>.py` file, not in a new file.
+- **A disabled domain's waits and documentation sections are not offered.** A tool that offers either takes
+  them from `system.enabled_wait_kinds` or `docs.enabled_sections`.
 - **Waiting is one tool, `system_wait`.** A new thing to wait for is a new `kind` or `until` in `_WAIT_KINDS`
   (`system.py`) with its helper in the owning domain's module, never a new `*_wait` tool and never a blocking
   option on an action tool: action tools return once their work is started. The exceptions are
@@ -218,6 +220,8 @@ discovery layers. Four cleanup rounds have chased the same failure.
 - Every new `docker_mcp/tools/` file must be imported in `docker_mcp/tools/__init__.py` (private `_*.py` helpers excluded).
 - The back end never imports `mcp`, `docker_mcp.server` or `docker_mcp.tools` (`tests/test_backend.py`).
 - Every new `docker_mcp/backend/<module>.py` must have a matching `tests/test_<module>.py`.
+  `docs.py` is the exception: its tests are in `tests/test_backend_docs.py`, because `tests/test_docs.py`
+  checks the documentation.
 - Tool functions are decorated with `@tool()` (imported from `docker_mcp.server`) and must have a `TOOL_CATEGORIES` entry in `docker_mcp/server.py`.
 - **Bound any externally-sourced bytes before buffering/parsing them, and parse safely.** CLI output is capped in `run_docker` (`MAX_CLI_OUTPUT_BYTES`); registry HTTP bodies are streamed and capped at `_MAX_RESPONSE_BYTES` (`registry.py`) since registries are agent-pointed/untrusted (the cap is on the *decoded* stream, so it also stops a decompression bomb). New code that reads an untrusted file or network body must apply a similar bound. Always `json.loads` (never `eval`); if YAML is ever parsed in Python use `yaml.safe_load` only — today no module parses YAML (Compose YAML is read by the `docker` CLI, not us).
 - **A URL taken from a response body is pinned to the origin it came from; a URL the caller named is not.** The distinction is who chose the destination. A registry host in a tool argument is the caller's choice and the whole point of the `registry_*`/`hub_*` tools, so it is not restricted. A `next`/`Link` URL is the *response's* choice, so `_validate_hub_next` requires Hub pagination to stay on `_HUB_API_BASE`'s scheme/host/port, and the OCI tag-list path keeps only the path from a `Link` header and re-applies the registry already being queried. A new paginating or link-following tool does the same. **Cross-host redirects are deliberately followed** and must not be "hardened" away: registries answer blob fetches with a redirect to a CDN on another host as normal operation (Docker Hub answers a config-blob GET with `307` to `production.cloudfront.docker.com`), so refusing them breaks `registry_image_config`; httpx strips `Authorization` on any cross-origin redirect, and a redirect reaches nothing a tool argument could not reach directly. Note the read-only/no-destructive switches are **not** egress controls (the registry tools are read-only); `DOCKER_MCP_SERVER_DISABLE=registry` is.

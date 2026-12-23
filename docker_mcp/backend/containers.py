@@ -786,7 +786,7 @@ def container_stats(id_or_name: str, one_shot: bool = False, host: str | None = 
     return cast(dict, container.stats(stream=False, **extra))
 
 
-# --- bounded reads for a caller that wants a summary; nothing calls these two until a 3.0 tool does ---
+# --- bounded reads, for a caller that wants a summary ---
 
 # Default line cap for a one-shot log read so it can't flood the agent's context.
 _LOG_TAIL_LINES = 200

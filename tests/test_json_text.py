@@ -167,6 +167,14 @@ def test_a_list_result_is_one_compact_array_and_its_structured_content_is_the_sd
     assert result.structured_content == sdk_own.structured_content == {"result": expected}
 
 
+def test_a_string_result_reaches_the_client_exactly_as_returned():
+    text = 'first line\n{"not": "parsed"}\n'
+    with patch("docker_mcp.backend.containers._get_client") as client:
+        client.return_value.containers.get.return_value.logs.return_value = text.encode()
+        result = _call("container_logs", {"id_or_name": "web"})
+    assert _texts(result) == [text]
+
+
 def test_an_empty_list_result_is_an_empty_array_rather_than_no_text_at_all():
     with patch("docker_mcp.backend.containers._get_client") as client:
         client.return_value.containers.list.return_value = []

@@ -131,9 +131,25 @@ ignore-decorators = [
 # Tests legitimately use assert (S101), hardcoded fixture secrets (S105/S106),
 # and /tmp paths as plain string fixtures, not real file operations (S108).
 "tests/**" = ["S101", "S105", "S106", "S108", "D"]
-# A back-end function that was a 2.x tool still carries its description as its docstring, which follows the
-# tool format, until the 3.0 tool that replaces it takes the text over.
-"docker_mcp/backend/*.py" = ["D212", "D301", "D417"]
+# Functions in these files hold a tool's description as their docstring, which follows the tool format. Each
+# file lists only the rules it needs, and a file whose docstrings are its own has no line here.
+"docker_mcp/backend/buildx.py" = ["D212", "D417"]
+"docker_mcp/backend/compose.py" = ["D212", "D417"]
+"docker_mcp/backend/configs.py" = ["D212", "D417"]
+"docker_mcp/backend/containers.py" = ["D212", "D301", "D417"]
+"docker_mcp/backend/context.py" = ["D212", "D417"]
+"docker_mcp/backend/images.py" = ["D212", "D417"]
+"docker_mcp/backend/networks.py" = ["D212", "D417"]
+"docker_mcp/backend/nodes.py" = ["D212", "D417"]
+"docker_mcp/backend/plugins.py" = ["D212", "D417"]
+"docker_mcp/backend/registry.py" = ["D212"]
+"docker_mcp/backend/scout.py" = ["D212", "D417"]
+"docker_mcp/backend/secrets.py" = ["D212", "D417"]
+"docker_mcp/backend/services.py" = ["D212", "D417"]
+"docker_mcp/backend/stack.py" = ["D212", "D417"]
+"docker_mcp/backend/swarm.py" = ["D212", "D417"]
+"docker_mcp/backend/system.py" = ["D212", "D417"]
+"docker_mcp/backend/volumes.py" = ["D212", "D417"]
 
 # pydoclint checks the docstring against the signature; ruff's D417 only checks a section that
 # already exists, so a function documenting no parameters passes it. Run over `docker_mcp` only:

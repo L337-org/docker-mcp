@@ -25,8 +25,7 @@ import subprocess
 import sys
 from dataclasses import dataclass
 
-# What the server offers now, which is nothing: the 2.x tools are gone and the 3.0 ones are not here yet.  Each
-# tool, prompt or resource added raises its ceiling to what it measures plus about two per cent: enough that
+# Each tool, prompt or resource added raises its ceiling to what it measures plus about two per cent: enough that
 # ordinary rewording does not trip the gate, little enough that real growth does.
 MAX_SINGLE_TOOL_WIRE_BYTES = 0
 MAX_TOOL_WIRE_BYTES = 0
@@ -34,7 +33,7 @@ MAX_PROMPT_WIRE_BYTES = 0
 MAX_RESOURCE_WIRE_BYTES = 0  # resources and templates together
 # The default rendering only: the host caveat adds to it, and `tests/test_server.py` checks the longest
 # rendering against `INSTRUCTIONS_CHAR_LIMIT`, so this ceiling only has to stop the default creeping up.
-MAX_INSTRUCTIONS_BYTES = 64  # 63
+MAX_INSTRUCTIONS_BYTES = 64
 MAX_TOTAL_WIRE_BYTES = 64
 
 # Measured in a child, because this process also has the tools `tests/stand_in.py` registers.

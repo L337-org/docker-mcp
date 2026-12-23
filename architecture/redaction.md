@@ -159,15 +159,14 @@ end:
   model usage (`--model`, `--budget` per request), so run it after a change to what the agent is told
   or refused, not routinely.
 
-All three drive the server's tools, so they need a version that has them: run them from the 2.3.1 tag until
-the 3.0 tools are here.  They run against a throwaway dind daemon; `sweep` alone can take `--docker-host`.  Run `sweep` and
+All three drive the 2.x tools, so run them from the 2.3.1 tag.  They run against a throwaway dind daemon; `sweep` alone can take `--docker-host`.  Run `sweep` and
 `cost` after a change to the rules, the harvest or the wire, and correct `REDACTION.md` from their
 output; the script reports only and is not a CI gate.  It never prints a replaced value, since on a
 real daemon one may be a real credential.
 
 ## Where the settings surface
 
-- `settings.report()` gives the effective settings, for a tool to report; none does at present.
+- `settings.report()` gives the effective settings, for a tool to report.
 - The startup roster of other hosts reports `redact` per host from `settings.redacts`,
   the global switch or the host's own option.  `Host.redact` is the per-host option only; never read
   it directly to decide whether a call is redacted.

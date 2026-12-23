@@ -300,7 +300,7 @@ def test_redaction_md_names_exactly_the_tools_that_reach_no_daemon():
 
     bullet = _redaction_md_section("## Where redaction applies", "**Tools that reach no daemon")
     patterns = set(re.findall(r"`([a-z_*]+)`", bullet))
-    # REDACTION.md describes the released 2.x, which also had these three.
+    # Three 2.x tools that reach no daemon and have no back-end operation.
     tools = wire.NO_DAEMON_TOOLS | {"docs_lookup", "host_list", "tool_list"}
     assert all(any(fnmatch.fnmatch(tool, p) for p in patterns) for tool in tools)
     assert all(any(fnmatch.fnmatch(tool, p) for tool in tools) for p in patterns)

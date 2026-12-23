@@ -28,7 +28,7 @@ After registering each tool the decorator also calls `_slim_schema` on the tool'
 
 The decorator also records each tool's **domain** - the leaf of its defining module (`docker_mcp.backend.containers` -> `containers`) - so the orthogonal `DOCKER_MCP_SERVER_DISABLE=<domains>` switch can drop a whole feature area (e.g. `swarm,plugins`) from the registered surface regardless of category. A tool registers only if its category survives the read-only switches *and* its domain is not disabled. `DOCKER_MCP_SERVER_DISABLE` reaches beyond tools: the `prompt(domain=...)` helper skips a disabled domain's prompts too. **`system` and `containers` cannot be disabled** (`ALWAYS_ON_DOMAINS`): `DISABLED_DOMAINS` is the *effective* set with them removed, so no gate needs a special case, while `IGNORED_DISABLED_DOMAINS` keeps what was asked for and refused. `disable_switch_warnings()` turns both that and an unknown domain name into operator-worded sentences. `configuration_warnings()` joins those to the redaction settings' warnings (see [redaction.md](redaction.md)) and is the single source for the startup `WARNING` lines (`startup_preflight`) and a fixed pointer line at the very top of the instructions router, which tells the agent to tell the user. The pointer is fixed text, not the warnings: the operator's names would make its length unbounded, and the longest rendering, misconfigured switch included, is held under `INSTRUCTIONS_CHAR_LIMIT` by `test_instructions_fit_claude_codes_cut_off_at_their_longest_end_to_end`.
 
-A tool may have **no domain at all** - `_NO_DOMAIN_TOOLS`, empty at present - because their value isn't tied to any single Docker feature area being enabled or disabled. `_domain_for` returns `None` for these, and `None` short-circuits the `_domain_enabled` check entirely, so `DOCKER_MCP_SERVER_DISABLE` can never drop them (not even by their own name). This mirrors `@prompt(domain=None)`'s identical "cross-cutting, always available" semantics for prompts. They still register/deregister normally under `DOCKER_MCP_SERVER_READONLY`/`_NO_DESTRUCTIVE` based on their own category (a domain-less tool should still be `READ_ONLY` for this to matter in practice).
+A tool may have **no domain at all** - `_NO_DOMAIN_TOOLS` - because their value isn't tied to any single Docker feature area being enabled or disabled. `_domain_for` returns `None` for these, and `None` short-circuits the `_domain_enabled` check entirely, so `DOCKER_MCP_SERVER_DISABLE` can never drop them (not even by their own name). This mirrors `@prompt(domain=None)`'s identical "cross-cutting, always available" semantics for prompts. They still register/deregister normally under `DOCKER_MCP_SERVER_READONLY`/`_NO_DESTRUCTIVE` based on their own category (a domain-less tool should still be `READ_ONLY` for this to matter in practice).
 
 **Server `instructions` router.** `server.py` also builds the MCPServer `instructions` string - the text a client pre-loads into context alongside the server name and tool names, *before* any per-tool schema. For a lazy-loading client (e.g. Claude Code, which fetches tool schemas on demand) that's the main always-in-context surface we control, so it's written as a **router**, not docs: a per-domain one-liner mapping user vocabulary onto the domain keyword a tool search will hit, then a few tool-selection caveats. It deliberately does not enumerate tools. **Order it by what is worst to lose, and keep it under `INSTRUCTIONS_CHAR_LIMIT`** (the client cut-off, documented at the constant): the domain words first, caveats last; `tests/test_server.py` enforces both. **Name a job that has no tool of its own in the blurb of the domain whose tool does it** (every task in the swarm goes under `services`), because tool names alone would send a searching agent elsewhere. It's built dynamically by `build_instructions()` from `_DOMAIN_BLURBS`, emitting a domain's line **only when that domain has a registered tool** - so `DOCKER_MCP_SERVER_DISABLE` / `_READONLY` / `_NO_DESTRUCTIVE` are all honoured through the one registration flag, and the router never advertises a domain whose tools didn't register. `finalize_instructions()` (called from `docker_mcp/__init__.py` *after* every tool module imports) writes the result through to `mcp._lowlevel_server.instructions` - MCPServer's `instructions` is a read-only property whose value is read at `run()` time, so a late write propagates to the MCP initialize handshake; the `_lowlevel_server` reach-in is guarded like `_slim_schema`. **A new tool *domain* needs a `_DOMAIN_BLURBS` entry** or the router silently omits it (`tests/test_server.py` checks the router tracks the registered domain set).
 
@@ -107,9 +107,8 @@ from above, such as the configuration warnings `startup_preflight` prints, is pa
 `tests/test_backend.py` holds this: it imports every back-end module with MCP, the server and the tools blocked,
 and fails on an import of them inside a function.
 
-The 2.x tools have been removed and the 3.0 ones are not here yet, so the server offers nothing.  A back-end function
-that was a 2.x tool still carries that tool's description as its docstring, as the starting point for the tool that
-replaces it.  `TOOL_CATEGORIES`, and the tables in `docker_mcp/redaction/`, are keyed by back-end function name, and
+A back-end function may carry a tool's description as its docstring, as the starting point for the tool built on it.
+`TOOL_CATEGORIES`, and the tables in `docker_mcp/redaction/`, are keyed by back-end function name, and
 tests hold them to the back end.
 
 `tests/stand_in.py` registers every back-end operation as a tool, so the guards, switches, redaction and schema
@@ -198,12 +197,11 @@ default, and `verbose=True` for compact items, paged:
 
 ## MCP resources
 
-The server registers none.  `@resource(uri, scope=...)` is there for one that is added: it translates failures as
-`@tool()` does, and `scope` says which host the body belongs to, for redaction.  The documentation pages the 2.x
-resources served are fetched by `docker_mcp/backend/docs.py`.
+Use `@resource(uri, scope=...)` from `docker_mcp.server`: it translates failures as `@tool()` does, and `scope` says
+which host the body belongs to, for redaction.
 
 ## MCP prompts
 
-The server registers none yet.  Use `@prompt(description=..., domain=...)` from `docker_mcp.server`, **not**
+Use `@prompt(description=..., domain=...)` from `docker_mcp.server`, **not**
 `@mcp.prompt`: it skips a prompt whose `domain` is disabled, and with `multi_host=True` registers one only when
 several hosts are configured.  Use `domain=None` for a prompt about no one domain.

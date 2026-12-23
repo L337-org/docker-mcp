@@ -27,9 +27,10 @@ def test_main_without_version_flag_runs_server():
     with (
         patch.object(docker_mcp.mcp, "run") as mock_run,
         patch("docker_mcp.backend.system.startup_preflight") as mock_preflight,
+        patch("docker_mcp.configuration_warnings", return_value=["a warning"]),
     ):
         docker_mcp.main()
-    mock_preflight.assert_called_once()
+    mock_preflight.assert_called_once_with(["a warning"])
     mock_run.assert_called_once_with(transport="stdio")
 
 

@@ -86,8 +86,6 @@ def _global_node_counts(service: docker.models.services.Service, client: docker.
 def _read_service_log_tail(id_or_name: str, tail: int = 200, host: str | None = None) -> str:
     """Return a bounded, non-streaming tail of a swarm service's combined stdout/stderr logs.
 
-    Nothing calls this until a 3.0 tool does.
-
     Args:
         id_or_name: the service to read
         tail: how many lines to return

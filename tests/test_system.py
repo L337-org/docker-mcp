@@ -525,7 +525,7 @@ def test_startup_preflight_unreachable_prints_help_and_does_not_raise(monkeypatc
     monkeypatch.setattr(system_module, "_self_container_id", None)
     monkeypatch.setattr(system_module, "in_container", lambda: False)
     monkeypatch.setattr(system_module, "_get_client", lambda *a, **k: (_ for _ in ()).throw(RuntimeError("no daemon")))
-    system_module.startup_preflight()  # must not raise
+    system_module.startup_preflight([])  # must not raise
     err = capsys.readouterr().err
     assert "cannot reach the Docker daemon" in err
     assert system_module._self_container_id is None
@@ -535,7 +535,7 @@ def test_startup_preflight_in_container_help_is_os_aware(monkeypatch, capsys):
     monkeypatch.setattr(system_module, "in_container", lambda: True)
     monkeypatch.setattr(system_module, "classify_host_kernel", lambda: "docker-desktop")
     monkeypatch.setattr(system_module, "_get_client", lambda *a, **k: (_ for _ in ()).throw(RuntimeError("no daemon")))
-    system_module.startup_preflight()
+    system_module.startup_preflight([])
     err = capsys.readouterr().err
     assert "Docker Desktop (macOS)" in err
     assert "docker.sock" in err
@@ -548,7 +548,7 @@ def test_startup_preflight_success_on_host_pins_nothing(monkeypatch, capsys):
     mock_client.ping.return_value = True
     mock_client.info.return_value = {"OperatingSystem": "Ubuntu 22.04", "SecurityOptions": []}
     monkeypatch.setattr(system_module, "_get_client", lambda *a, **k: mock_client)
-    system_module.startup_preflight()
+    system_module.startup_preflight([])
     assert system_module._self_container_id is None
     assert "connected to default host 'default' - Ubuntu 22.04" in capsys.readouterr().err
 
@@ -568,7 +568,7 @@ def test_startup_preflight_success_in_container_pins_self(monkeypatch, capsys):
         "SecurityOptions": ["name=seccomp", "name=rootless"],
     }
     monkeypatch.setattr(system_module, "_get_client", lambda *a, **k: mock_client)
-    system_module.startup_preflight()
+    system_module.startup_preflight([])
     assert system_module._self_container_id == "cafe1234fullid"
     assert system_module._self_host_label == "default"
     err = capsys.readouterr().err
@@ -608,7 +608,7 @@ def test_startup_preflight_scrubs_unresolved_docker_host(monkeypatch):
     mock_client.ping.return_value = True
     mock_client.info.return_value = {"OperatingSystem": "Ubuntu 22.04", "SecurityOptions": []}
     monkeypatch.setattr(system_module, "_get_client", lambda *a, **k: mock_client)
-    system_module.startup_preflight()
+    system_module.startup_preflight([])
     assert "DOCKER_HOST" not in os.environ  # cleared before the daemon connection is attempted
 
 
@@ -1108,6 +1108,18 @@ def test_system_wait_description_fits_what_claude_code_shows():
     # Held while no tool advertises it, because the 3.0 tool starts from this text.
     description = inspect.cleandoc(system_module.system_wait.__doc__ or "")
     assert description and len(description.encode("utf-16-le")) // 2 <= 2048
+
+
+def test_the_waits_of_a_disabled_domain_are_left_out():
+    everything = system_module.enabled_wait_kinds(frozenset())
+    assert set(everything) == set(system_module._WAIT_KINDS)
+    offered = system_module.enabled_wait_kinds(frozenset({"services", "registry"}))
+    assert set(everything) - set(offered) == {"service", "registry_tag"}
+    assert "update-converged" not in {until for untils in offered.values() for until in untils}
+    # Each kind's domain is a real one, or the switch would never match it.
+    from docker_mcp.server import _DOMAIN_BLURBS
+
+    assert {domain for domain, _ in system_module._WAIT_KINDS.values()} <= set(_DOMAIN_BLURBS)
 
 
 def test_the_wait_types_spell_out_exactly_what_the_wait_table_holds():

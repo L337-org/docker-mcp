@@ -49,7 +49,7 @@ The practical mental model for finding your way around:
 │   │   ├── scout.py       # `docker scout` CLI plugin (shells out via _cli.py)
 │   │   ├── docs.py        # Docker's reference documentation pages, over HTTPS (no daemon)
 │   │   └── registry.py    # OCI v2 registries + Docker Hub HTTPS APIs (no daemon)
-│   └── tools/             # what the server offers to clients, built on `backend/`; empty until the 3.0 tools
+│   └── tools/             # what the server offers to clients, built on `backend/`
 ├── tests/                 # pytest suite, mirrors `docker_mcp/backend/` and `docker_mcp/tools/`
 │   └── integration/       # tests that hit a real Docker daemon or docker.io
 ├── assets/                # bundle assets (e.g. the .mcpb icon) packed into the Desktop Extension
@@ -57,7 +57,7 @@ The practical mental model for finding your way around:
 └── dist/                  # build output (git-ignored) - local .mcpb test bundles land here
 ```
 
-Each `docker_mcp/backend/<file>.py` has a matching `tests/test_<file>.py`. `tests/test_backend.py` fails if the back end imports MCP, the server or the tools. Back-end modules that wrap CLI features must funnel every subprocess call through `docker_mcp/backend/_cli.py` so the cross-platform safety concerns (binary discovery, no shell, UTF-8 decoding, output capping, Windows console suppression, env scrubbing) live in one place.
+Each `docker_mcp/backend/<file>.py` has a matching `tests/test_<file>.py`, except `docs.py`, whose tests are in `tests/test_backend_docs.py` because `tests/test_docs.py` checks the documentation. `tests/test_backend.py` fails if the back end imports MCP, the server or the tools. Back-end modules that wrap CLI features must funnel every subprocess call through `docker_mcp/backend/_cli.py` so the cross-platform safety concerns (binary discovery, no shell, UTF-8 decoding, output capping, Windows console suppression, env scrubbing) live in one place.
 
 New Docker functionality goes in the matching existing file (e.g. a new volume operation goes in `volumes.py`), not a new file - a new `docker_mcp/backend/<domain>.py` is only for a Docker feature area that doesn't exist in the tree above.
 
@@ -176,15 +176,15 @@ update **all** of these. Several fail CI if missed, but not all of them do:
 2. **`docker_mcp/server.py`** - a `TOOL_CATEGORIES` entry for every new operation (`READ_ONLY` / `MUTATING` / `DESTRUCTIVE`), or `tests/test_server.py` fails. Tool names must follow the naming convention (`tests/test_naming.py` fails otherwise; a new domain also adds its prefix to that test's approved list). A new module is a new **domain**, so it also needs a `_DOMAIN_BLURBS` entry - a one-line router blurb - or the `instructions` router omits it; `tests/test_server.py` fails and names the missing domain.
 3. **`tests/test_<domain>.py`** - unit tests using mocks (no real daemon).
 4. **`tests/integration/test_<domain>.py`** - at least one happy-path test against a real daemon (or override the `skip_if_no_daemon` fixture if the module doesn't need one).
-5. **`docker_mcp/backend/docs.py`** - a section under `SDK_SECTIONS` or `EXTERNAL_SECTIONS` pointing at the authoritative docs.
+5. **`docker_mcp/backend/docs.py`** - a section under `SDK_SECTIONS` or `EXTERNAL_SECTIONS` pointing at the authoritative docs, and its domain in `SECTION_DOMAINS`.
 6. **`README.md`** - append to "What the agent can do", and to "Security considerations" if the module introduces a new class of risk.
 7. **`SECURITY.md`** - only if that new class of risk goes beyond what is already documented.
-8. **`MCP_VS_SKILLS.md`** - it describes the released 2.x tools, so leave its counts alone until it is rewritten for 3.0. Do add a `reference/` entry to the skill covering the CLI equivalent; a genuinely uncoverable tool is recorded under "Structural gaps" rather than left out silently.
+8. **`MCP_VS_SKILLS.md`** - it describes the released 2.x tools, so its counts stay as they are. Do add a `reference/` entry to the skill covering the CLI equivalent; a genuinely uncoverable tool is recorded under "Structural gaps" rather than left out silently.
 9. **`AGENTS.md` and the matching `architecture/` file** - carry the architecture or convention change into whichever of them holds the rule. `AGENTS.md` is what every assistant loads, including the reviewer on each pull request, so a rule that never reaches it is a rule nobody applies.
 
 If you are only adding a tool or two to an *existing* domain file rather than a whole new module,
 items 1 and 7 don't apply, but the rest still do wherever relevant: a new tool still needs its
-`TOOL_CATEGORIES` entry, unit and integration test cases, and the `MCP_VS_SKILLS.md` count bump, even
+`TOOL_CATEGORIES` entry, and unit and integration test cases, even
 where the files themselves already exist.
 
 ## Local development

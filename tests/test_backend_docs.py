@@ -76,3 +76,28 @@ def test_fetch_section_rejects_a_response_over_the_byte_cap():
 def test_fetch_section_rejects_unknown_section():
     with pytest.raises(ToolInputError, match="Unknown documentation section"):
         fetch_section("not-a-section")
+
+
+def test_the_sections_of_a_disabled_domain_are_left_out():
+    import docker_mcp.backend.docs as backend_docs
+    from docker_mcp.server import _DOMAIN_BLURBS
+
+    everything = backend_docs.enabled_sections(frozenset())
+    assert everything == [*backend_docs.SDK_SECTIONS, *backend_docs.EXTERNAL_SECTIONS]
+    assert set(everything) - set(backend_docs.enabled_sections({"scout", "volumes"})) == {
+        "scout",
+        "scout-cli",
+        "volumes",
+    }
+    # A section or domain spelt wrongly in the map would quietly stay on offer.
+    assert set(backend_docs.SECTION_DOMAINS) <= set(everything)
+    assert set(backend_docs.SECTION_DOMAINS.values()) <= set(_DOMAIN_BLURBS)
+    # Every section outside the map is a decision: a page about a domain belongs in it.
+    assert set(everything) - set(backend_docs.SECTION_DOMAINS) == {
+        "index",
+        "client",
+        "dockerfile",
+        "build-best-practices",
+        "engine-security",
+        "engine-api",
+    }

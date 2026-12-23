@@ -356,8 +356,10 @@ def test_every_registered_tool_is_classified():
 
 # Public functions of the back end that are not an operation on Docker a tool would offer, each with what it is.
 _NOT_OPERATIONS = {
-    "docs.fetch_section": "fetches a documentation page; no tool offers it yet",
+    "docs.enabled_sections": "says which sections to offer",
+    "docs.fetch_section": "fetches a documentation page, and reaches no daemon",
     "docs.section_url": "a lookup `fetch_section` uses",
+    "system.enabled_wait_kinds": "says which waits to offer",
     "system.guard_not_self": "a check other operations make",
     "system.startup_preflight": "run once, by `main()`",
 }

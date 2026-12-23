@@ -164,9 +164,8 @@ jobs:
     # the version, the same tools registered, and the plugin's settings take effect.
     runs-on: ${{ matrix.os }}
     name: Claude plugin rehearsal (smoke, ${{ matrix.os }})
-    # Off for pull requests into release/3.0.0: it checks what the plugin's settings do to the registered
-    # tools, and there are none there until the 3.0 tools are added.  The release's own pull request into
-    # main runs it.
+    # Off for pull requests into release/3.0.0: it checks what the plugin's settings do to the 2.x
+    # tools.  The release's own pull request into main runs it.
     if: github.base_ref != 'release/3.0.0'
     # Two installs and a server session for each settings case.
     timeout-minutes: 30
