@@ -7,6 +7,7 @@ are checked by running the script.
 
 import importlib.util
 import json
+import subprocess
 import sys
 from pathlib import Path
 
@@ -201,3 +202,26 @@ def test_the_report_lists_what_went_wrong_and_leaves_unfinished_runs_out_of_the_
     assert "| container | 2.3.1 | 1 of 2 | 100 | 90 |" in report
     for note in ("no answer within 5 minutes", "no idea", "b -> no"):
         assert f"- crash, 2.3.1: {note}" in report
+
+
+@pytest.mark.parametrize(
+    ("done", "warned"),
+    [
+        (subprocess.CompletedProcess([], 0, "", ""), ""),
+        (subprocess.CompletedProcess([], 1, "", "nothing was there"), ""),
+        (subprocess.CompletedProcess([], 1, "", "daemon not running"), "daemon not running"),
+        (subprocess.TimeoutExpired("docker", 120), "timed out"),
+    ],
+)
+def test_what_could_not_be_cleaned_up_is_named(monkeypatch, capsys, done, warned) -> None:
+    def run(argv):
+        if isinstance(done, Exception):
+            raise done
+        return done
+
+    monkeypatch.setattr(agents, "_run", run)
+    agents._clean_up(["docker", "rm", "it"], "the container it", nothing_there="nothing was there")
+    said = capsys.readouterr().err
+    assert warned in said
+    assert bool(said) == bool(warned)
+    assert not said or "the container it may be left behind; remove it with `docker rm it`" in said

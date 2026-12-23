@@ -80,6 +80,12 @@ def test_a_page_is_the_first_rows_or_the_latest_of_those_in_time_order():
     assert page(_oldest_first, rows, NONE_GIVEN | {"limit": 2}, "call")["lines"] == ["2", "3"]
 
 
+def test_ranked_rows_are_put_in_order_before_the_limit_takes_the_first():
+    ranked = action(rows="lines", largest_first=len)(lambda: Lines(lines=[]))
+    rows = {"lines": ["a", "ccc", "bb"]}
+    assert page(ranked, rows, NONE_GIVEN | {"limit": 2}, "call")["lines"] == ["ccc", "bb"]
+
+
 def test_a_result_without_its_rows_is_left_as_it_is():
     counts = {"counts": {"running": 1}}
     assert page(_newest_first, counts, NONE_GIVEN, "call") is counts

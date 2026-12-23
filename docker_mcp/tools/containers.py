@@ -206,23 +206,25 @@ def _stats_of_all(host: str | None, full: bool) -> StatsOfAll:
         ANTICIPATED,
     )
     unavailable = {rows[at]["name"]: explain(exc) for at, exc in failures.items()}
-    found: list[tuple[int, ContainerUsage]] = []
+    containers: list[ContainerUsage] = []
     for at, sample in samples.items():
         if sample is None:
             unavailable[rows[at]["name"]] = "not running when it was read"
             continue
-        usage = model.usage(sample)
         shown: ContainerUsage = {"name": rows[at]["name"], "id": rows[at]["id"]}
         if full:
             shown["raw"] = sample
         else:
-            shown["usage"] = usage
-        found.append((usage.get("memory_used_bytes", 0), shown))
-    found.sort(key=lambda pair: pair[0], reverse=True)
-    return StatsOfAll(containers=[shown for _, shown in found], **drop_none(unavailable=unavailable or None))
+            shown["usage"] = model.usage(sample)
+        containers.append(shown)
+    return StatsOfAll(containers=containers, **drop_none(unavailable=unavailable or None))
 
 
-@action(rows="containers")
+def _memory_used(row: dict[str, Any]) -> float:
+    return (row.get("usage") or model.usage(row.get("raw") or {})).get("memory_used_bytes", 0)
+
+
+@action(rows="containers", largest_first=_memory_used)
 def _stats(  # noqa: DOC101,DOC103,DOC201
     host: str | None, container: _Name | None = None, full: bool = False
 ) -> Stats | StatsOfAll:

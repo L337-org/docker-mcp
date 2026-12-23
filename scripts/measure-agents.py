@@ -44,9 +44,11 @@ import json
 import os
 import random
 import re
+import shlex
 import shutil
 import statistics
 import subprocess
+import sys
 import tempfile
 import time
 from collections.abc import Callable, Generator
@@ -174,6 +176,18 @@ def _docker(*args: str, url: str | None = None) -> str:
     return result.stdout.strip()
 
 
+def _clean_up(argv: list[str], left: str, nothing_there: str = "") -> None:
+    """Remove something this script made, or say on stderr what is left to remove by hand."""
+    try:
+        result = _run(argv)
+        if result.returncode == 0 or (nothing_there and nothing_there in result.stdout + result.stderr):
+            return
+        why = result.stderr.strip() or f"exit code {result.returncode}"
+    except (OSError, subprocess.SubprocessError) as exc:
+        why = str(exc)
+    print(f"warning: {left} may be left behind; remove it with `{shlex.join(argv)}`: {why}", file=sys.stderr)
+
+
 @contextlib.contextmanager
 def _daemon(image: str) -> Generator[str]:
     """Start a throwaway daemon on a loopback port, and remove it whatever happens."""
@@ -191,7 +205,7 @@ def _daemon(image: str) -> Generator[str]:
             raise SystemExit(f"the throwaway daemon {name} did not answer within a minute")
         yield url
     finally:
-        _run(["docker", "rm", "-f", "-v", name])
+        _clean_up(["docker", "rm", "-f", "-v", name], f"the privileged container {name}, whose API has no password,")
 
 
 def _plant_containers(url: str, facts: Facts) -> None:
@@ -431,7 +445,11 @@ def _ask(server: str, task: Task, number: int, facts: Facts, url: str, out: Path
             return run
         finally:
             # Claude Code keeps a result too long for the model in a folder of its own for this directory.
-            _run(["claude", "purge", "--yes", here])
+            _clean_up(
+                ["claude", "purge", "--yes", here],
+                f"what Claude Code saved for {here}",
+                nothing_there="No Claude Code project data found",
+            )
     (out / f"{server}-{task.name}-{number}.jsonl").write_text(result.stdout, encoding="utf-8")
     _read(result.stdout, run, task)
     if run.failure and result.stderr.strip():

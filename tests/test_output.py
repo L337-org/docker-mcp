@@ -25,7 +25,8 @@ def answering(monkeypatch):
 
 
 def test_a_result_that_does_not_fit_its_shape_is_a_failure_that_shows_no_value(ask, answering):
-    ask("container", action="stats")  # reads the action's own signature first
+    # Reads the action's own signature first; refused, so it does not reach Docker.
+    assert "Nothing was run" in ask("container", action="stats", container="web", limit=1).content[0].text
     answering("stats", {"running": "hunter2"})
     result = ask("container", action="stats", container="web")
     assert result.is_error

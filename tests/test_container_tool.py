@@ -470,13 +470,18 @@ def test_every_other_action_gives_each_host_apart_and_names_one_without_the_cont
     assert "Not Found" in found["unavailable"]["dev"]
 
 
-def test_stats_of_several_hosts_are_one_list(daemons, read):
+def test_stats_of_several_hosts_are_one_list_with_the_most_memory_first(daemons, read):
+    prod = daemons["prod"].found
+    prod["api"].stats.return_value = {"memory_stats": {"usage": 9000, "limit": 9000}}
+    prod["web"].stats.return_value = {"memory_stats": {"usage": 1024, "limit": 4096}}
     found = read("stats", host="*")
     assert [(row["host"], row["name"]) for row in found["containers"]] == [
+        ("prod", "api"),
         ("dev", "web"),
         ("prod", "web"),
-        ("prod", "api"),
     ]
+    assert names(read("stats", host="*", limit=1)) == ["api"]
+    assert names(read("stats", host="*", limit=1, full=True)) == ["api"]
 
 
 def test_counts_are_kept_apart_by_host(daemons, read):

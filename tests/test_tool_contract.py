@@ -45,6 +45,8 @@ EXAMPLES: dict[str, dict[str, dict]] = {
     },
 }
 CALLS = [(tool, action, arguments) for tool, actions in EXAMPLES.items() for action, arguments in actions.items()]
+# An action that covers every object when none is named reads Docker another way and has another shape.
+CALLS += [("container", "stats", {})]
 
 
 @pytest.fixture

@@ -202,8 +202,8 @@ def test_default_results_stay_within_budget(ask) -> None:
             named = {key: "shop-service1-1" if value == "web" else value for key, value in arguments.items()}
             result = ask(tool, action=action, **named)
             assert not result.is_error, result.content[0].text
-            sizes[f"{tool} {action}"] = len(result.content[0].text.encode())
-        sizes["container stats of all"] = len(ask("container", action="stats").content[0].text.encode())
+            call = f"{tool} {action}"
+            sizes[f"{call} of all" if call in sizes else call] = len(result.content[0].text.encode())
     assert set(sizes) == set(MAX_DEFAULT_RESULT_BYTES), "every action needs a ceiling, and only actions there are"
     over = {call: size for call, size in sizes.items() if size > MAX_DEFAULT_RESULT_BYTES[call]}
     assert not over, f"default results over their ceilings: {over}"
