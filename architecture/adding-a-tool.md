@@ -29,7 +29,7 @@ of that works, change the shared module, once.
 
 1. **Back end** (`docker_mcp/backend/<domain>.py`): thin.  A function for each call to Docker, returning what Docker
    said and raising the project's exceptions.  Most exist already.  It decides nothing about what a client sees, so
-   any tool can use it.  Its docstring is for whoever writes the tool.  Changing what an existing one returns means
+   any tool can use it.  A log is the exception, split into lines there by `backend/_log_lines.py`.  Its docstring is for whoever writes the tool.  Changing what an existing one returns means
    moving its tests, and any entry for it in `tests/test_naming.py`.
 
    **Redact what Docker sends as it arrives**: pass it through `redact_arrival`, or lines of text through

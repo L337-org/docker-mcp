@@ -163,7 +163,9 @@ def _inspect(  # noqa: DOC101,DOC103,DOC201
 def _logs(  # noqa: DOC101,DOC103,DOC201
     host: str | None,
     container: _Name,
-    tail: Annotated[int | None, Field(ge=1, description="Lines from the end; 200, or all with `match`")] = None,
+    tail: Annotated[
+        int | None, Field(ge=1, description=f"Lines from the end; {_LOG_LINES}, or all with `match`")
+    ] = None,
     since: str | float | None = None,
     until: str | float | None = None,
     stream: Literal["stdout", "stderr"] | None = None,

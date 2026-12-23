@@ -30,7 +30,7 @@ Read the linked file before judging a substantive change to that area.
 
 | Area | Read | Watch for |
 |---|---|---|
-| `docker_mcp/backend/` | [architecture/server.md](architecture/server.md) | an import of `docker_mcp.server`, `docker_mcp.tools` or `mcp`; a read of Docker that reshapes its answer before `redact_arrival`, or that shapes it for a client at all, which `docker_mcp/objects/` does; an operation with no `OPERATIONS` entry |
+| `docker_mcp/backend/` | [architecture/server.md](architecture/server.md) | an import of `docker_mcp.server`, `docker_mcp.tools` or `mcp`; a read of Docker that reshapes its answer before `redact_arrival`, or that shapes it for a client at all, which `docker_mcp/objects/` does (a log, split by `_log_lines.py`, is the exception); an operation with no `OPERATIONS` entry |
 | `docker_mcp/tools/`, `docker_mcp/objects/`, `_list.py`, `_logs.py`, `_words.py`, `_actions.py`, `_call.py`, `_operations.py`, `_rows.py`, `_output.py`, `_fields.py` | [architecture/adding-a-tool.md](architecture/adding-a-tool.md) | a tool that writes JSON, pages, searches or names its host itself; a refused argument whose value is repeated; a step of a call added anywhere but in `Route` |
 | `server.py`, `docker_mcp/tools/` | [architecture/server.md](architecture/server.md) | `_slim_schema` or `_apply_host_schema` changing validation rather than display; a disabled capability registered-then-refusing instead of absent |
 | `_hosts.py`, host selection | [architecture/hosts.md](architecture/hosts.md) | `use_context=False` dropped; `system_reconnect` gaining the ability to retarget an arbitrary URL; a write path that no longer requires an explicit `host` in multi-host mode |

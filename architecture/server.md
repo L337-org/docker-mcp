@@ -73,7 +73,11 @@ the installed SDK rather than trusting the hierarchy to stay put.
 nothing about MCP: it returns what Docker said and raises the project's own exceptions.  It is thin, so that several
 tools can use one function.  **The front end decides what a client is offered and told**: `docker_mcp/objects/` says
 what is shown of each kind of object, once for every tool that shows one, and `docker_mcp/tools/` has the tools.
-Dependencies run one way, from the tools to the objects to the back end.  What a function needs to know
+Dependencies run one way, from the tools to the objects to the back end.
+
+A log is the exception: the back end splits it into lines and takes the times off (`backend/_log_lines.py`).
+Redaction has to see the lines together and without Docker's times between them, or it misses a credential written
+over several.  What a function needs to know
 from above, such as the configuration warnings `startup_preflight` prints, is passed in.
 `tests/test_backend.py` holds this: it imports every back-end module with MCP, the server, the objects and the tools blocked,
 and fails on an import of them inside a function.
