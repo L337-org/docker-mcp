@@ -18,8 +18,8 @@ def compact_json(value: Any) -> str:
     """Render a value as JSON text with no layout whitespace.
 
     Renders as the MCP SDK does for a tool's text block (`pydantic_core.to_json` with `fallback=str`),
-    reached through pydantic's public API, so a tool result parses to exactly the data it did when the
-    SDK indented it: a type JSON has no form for is written as its `str()`, NaN and Infinity as those
+    reached through pydantic's public API, so a tool result parses to exactly the data the SDK's own
+    text would: a type JSON has no form for is written as its `str()`, NaN and Infinity as those
     literals, and non-ASCII text as itself rather than escaped.  tests/test_json_text.py holds the two
     renderings equal.
 

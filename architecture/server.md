@@ -48,17 +48,16 @@ reduces accidental exposure only; it is not access control.  What it does for us
 [../REDACTION.md](../REDACTION.md).
 
 **Results are compact JSON.** Outermost of all, `_compact_results` turns a tool's returned data into
-the result a client receives. Left to itself the SDK renders data as JSON indented by two spaces, and a
-list as one text block per item, so an empty list arrives as no text at all. Indentation tells an agent
-nothing and costs it context on every call. So the wrapper calls the registered tool's own
+the result a client receives. Left to itself the SDK renders a list as one text block per
+item, with nothing to say they are one list. So the wrapper calls the registered tool's own
 `fn_metadata.convert_result`, keeping the SDK's structured content and its output-schema check exactly
 as they were, and swaps the text for the whole value as one compact block (`docker_mcp/_json_text.py:compact_json`,
-the SDK's own encoder without the indentation). The SDK passes a returned `CallToolResult` through,
+matching the SDK's own encoder). The SDK passes a returned `CallToolResult` through,
 checking it against the output schema again. A string, or any MCP content type, is left for the SDK to
 handle unchanged. The wrapper sits outside redaction because data becomes text only once redaction has
 finished with it. The conversion is looked up with the same guarded `_tool_manager` reach-in as the
-schema slimming, filled in after registration. If that lookup fails, results degrade to indented text
-rather than the server failing to start. `tests/test_json_text.py` walks the built server and fails if
+schema slimming, filled in after registration. If that lookup fails, lists degrade to one block per
+item rather than the server failing to start. `tests/test_json_text.py` walks the built server and fails if
 that has happened to any tool, or if a tool bypassed `@tool()`. JSON resource bodies are written with
 `compact_json` too, including a redacted body that the wire parses and writes back. The same test file
 fails on any `indent=` keyword argument anywhere in the package, and on any JSON resource it does not
@@ -68,12 +67,12 @@ The wrapper is registered but **not** returned - `@tool()` hands the module back
 callable, because translation is a wire concern. An internal caller wants the project type it can
 branch on; only a client needs the SDK's. It composes outside `_wrap_with_host_guard`, so a `(ro)`
 refusal is carried across too, and it preserves the signature and sync/async-ness for the reasons
-that wrapper already does. `mcp>=2.1.0` is a floor rather than a preference: 2.0.0 flattened even a
+that wrapper already does. This needs mcp 2.1.0 or later: 2.0.0 flattened even a
 deliberately raised `ResourceError`, so the translation cannot work there.
 
 `@resource()` is the same wrapper with `ResourceError`, and covers templates as well as static
 resources: the SDK routes both through `read_resource` and classifies a template's own creation
-failure identically. It is a floor rather than a preference that this needs `mcp>=2.1.0` - 2.0.0
+failure identically. This too needs mcp 2.1.0 or later: 2.0.0
 flattened even a deliberately raised `ResourceError`, so a resource could not explain itself at all.
 
 **Two families are translated, and the second is the larger one.** `DockerMcpError` covers what this

@@ -62,11 +62,11 @@ def test_compact_json_has_no_layout_whitespace_and_keeps_whitespace_inside_value
     assert json.loads(text) == value
 
 
-def test_compact_json_renders_exactly_as_the_sdks_encoder_does_without_the_indentation():
+def test_compact_json_renders_exactly_as_the_sdks_encoder_does():
     """The docstring's claim, held: every value parses to the data the SDK's own rendering gave.
 
-    The SDK renders with `pydantic_core.to_json(result, fallback=str, indent=2)`
-    (`mcp/server/mcpserver/utilities/func_metadata.py:_convert_to_content`, mcp 2.3.0).  pydantic's own
+    The SDK renders with `pydantic_core.to_json(result, fallback=str)`
+    (`mcp/server/mcpserver/utilities/func_metadata.py:_convert_to_content`, mcp 2.4.1).  pydantic's own
     default would write NaN and Infinity as `null`, so the floats are what this guards.
     """
     import datetime
@@ -105,20 +105,20 @@ def test_compact_json_writes_non_ascii_as_itself_and_unknown_types_as_their_str(
 def test_every_registered_tool_renders_its_results_through_its_own_conversion():
     """The guard that a bypass of `@tool()`, or an SDK change to where the conversion lives, cannot pass.
 
-    Either leaves a tool whose data reaches the client indented again, and only a walk of the built
-    server sees every tool, including one in a module that does not exist yet.
+    Either leaves a tool whose lists reach the client split into one block per item again, and only a
+    walk of the built server sees every tool, including one in a module that does not exist yet.
     """
     missing = []
     for name, registered in mcp._tool_manager._tools.items():
         conversion = getattr(registered.fn, COMPACTS_RESULTS, None)
         if conversion is None or conversion.get("convert") != registered.fn_metadata.convert_result:
             missing.append(name)
-    assert not missing, f"tools {sorted(missing)} would reach the client as indented JSON"
+    assert not missing, f"tools {sorted(missing)} would send a list as one text block per item"
 
 
 def test_without_its_conversion_a_tool_result_is_handed_to_the_sdk_unchanged():
     """The degrade path the registration comment promises: if the SDK internals the conversion comes
-    from move, results go out indented rather than the call failing."""
+    from move, results go out as the SDK renders them rather than the call failing."""
     from docker_mcp.server import _compact_results
 
     value = {"a": [1, 2]}
