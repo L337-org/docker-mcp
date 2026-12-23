@@ -32,14 +32,14 @@ from tests.test_tool_contract import CALLS
 
 # Each tool, prompt or resource added raises its ceiling to what it measures plus about two per cent: enough that
 # ordinary rewording does not trip the gate, little enough that real growth does.
-MAX_SINGLE_TOOL_WIRE_BYTES = 13_600
-MAX_TOOL_WIRE_BYTES = 13_600
+MAX_SINGLE_TOOL_WIRE_BYTES = 14_000
+MAX_TOOL_WIRE_BYTES = 14_000
 MAX_PROMPT_WIRE_BYTES = 0
 MAX_RESOURCE_WIRE_BYTES = 0  # resources and templates together
 # The default rendering only: the host caveat adds to it, and `tests/test_server.py` checks the longest
 # rendering against `INSTRUCTIONS_CHAR_LIMIT`, so this ceiling only has to stop the default creeping up.
 MAX_INSTRUCTIONS_BYTES = 650
-MAX_TOTAL_WIRE_BYTES = 14_250
+MAX_TOTAL_WIRE_BYTES = 14_650
 # What each action's default result may take on the sample objects below, held to the same two per cent.
 MAX_DEFAULT_RESULT_BYTES = {
     "container list": 5_040,

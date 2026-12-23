@@ -65,8 +65,9 @@ of that works, change the shared module, once.
      others take `<its name> | None = None`;
    - `host: str | None` says it reaches Docker.  It is called once for each host;
    - its return annotation is the shape;
-   - its docstring is the line a client reads about it, so it says what the result is for, and has no `Args:` or
-     `Returns:`: mark it `# noqa: DOC101,DOC103,DOC201`.
+   - its docstring is the line a client reads about it, so it says what the result is for.  The names of its
+     parameters are added after it, so do not list them.  It has no `Args:` or `Returns:`: mark it
+     `# noqa: DOC101,DOC103,DOC201`.
 
    With `rows`, a client can also give `match`, `regex`, `limit` and `cursor`, and with `in_time_order=True`,
    `context`.  Take `match` only where the action itself does something different for a search.

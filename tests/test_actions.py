@@ -107,7 +107,19 @@ def test_a_tool_shows_every_actions_parameters_once_and_needs_only_what_they_all
 
 def test_a_tool_is_described_by_a_line_for_each_action():
     described = Tool("container", "About.", {"list": lists, "inspect": acts}).description
-    assert described == "About.\n\n- list: Lists them.\n- inspect: Does it.\n\n  In more than one line."
+    assert described == (
+        "About.\n\n"
+        "- list: Lists them.\n  Takes name, match, regex, limit, cursor.\n"
+        "- inspect: Does it.\n\n  In more than one line.\n  Needs container; takes force."
+    )
+
+
+def test_an_action_that_takes_nothing_says_so():
+    @action()
+    def info(host: str | None) -> Result:
+        return Result()
+
+    assert info.usage == "Takes nothing else."
 
 
 def test_a_parameter_cannot_mean_two_things():

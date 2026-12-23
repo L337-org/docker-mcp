@@ -4,12 +4,10 @@ import os
 import uuid
 
 import pytest
+import requests
 
 from docker_mcp.backend.containers import container_diff, container_inspect, container_remove, container_run
-from docker_mcp.backend.images import image_list
-from docker_mcp.backend.networks import network_list
 from docker_mcp.backend.system import system_wait
-from docker_mcp.backend.volumes import volume_list
 from docker_mcp.server import _tool_registry
 from tests.integration.conftest import fail_unless_environmental_error
 
@@ -104,21 +102,26 @@ def test_diagnose(read, running):
     assert found["usage"]["processes"] >= 1
 
 
-def test_reading_changes_nothing(read, running, host):
+def test_reading_changes_nothing(read, running, host, monkeypatch):
     def state():
         document = container_inspect(running, host=host)
         document["State"].pop("Health")  # its check runs every second, whoever is looking
-        return (
-            document,
-            container_diff(running, host=host),
-            {entry["Id"] for entry in image_list(all=True, host=host)},
-            {entry["Name"] for entry in volume_list(host=host)},
-            {entry["Id"] for entry in network_list(host=host)},
-        )
+        return document, container_diff(running, host=host)
+
+    # What else is on the daemon may change under other hands, so what is asked of it is checked instead.
+    asked = []
+    send = requests.Session.send
+
+    def recorded(session, request, **options):
+        asked.append(request.method)
+        return send(session, request, **options)
 
     before = state()
+    monkeypatch.setattr(requests.Session, "send", recorded)
     for action in _tool_registry["container"].tool.actions:
+        asked.clear()
         read(action, **({} if action == "list" else {"container": running}))
+        assert set(asked) == {"GET"}, action
     assert state() == before
 
 

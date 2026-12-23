@@ -6,8 +6,9 @@ needs, its return type is the shape of the result, and its docstring is the line
 shown, what a call is checked against and what is run are all read from there.
 
 A tool advertises the parameters of all its actions together, and `check_arguments` refuses a call that does not fit
-before anything runs.  A schema that branches on the action would say which go with which, but at the top level some
-clients show the model an empty one, and inside a parameter of its own it repeats what the actions share.
+before anything runs.  The description lists what each action takes.  A schema that branches on the action would say
+so too, but at the top level some clients show the model an empty one, and inside a parameter of its own it repeats
+what the actions share.
 
 A refusal names what is accepted, so a wrong guess costs one retry.  It never repeats a value, which may be a
 credential put in the wrong place.
@@ -86,6 +87,15 @@ class Action:
         """Every parameter a call to it can give, besides `action` and `host`."""
         shared = {name for name in ROW_PARAMETERS if self.rows and (name != CONTEXT or self.in_time_order)}
         return frozenset(self.takes) - {HOST} | shared
+
+    @property
+    def usage(self) -> str:  # noqa: DOC201 - an attribute
+        """Its parameters as the tool's description lists them, those it needs first."""
+        order = [name for name in (*self.takes, *ROW_PARAMETERS) if name in self.accepts]
+        needed = [name for name in order if name in self.needs]
+        others = [name for name in dict.fromkeys(order) if name not in self.needs]
+        parts = [f"{verb} {', '.join(some)}" for verb, some in (("needs", needed), ("takes", others)) if some]
+        return f"{'; '.join(parts).capitalize()}." if parts else "Takes nothing else."
 
     @cached_property
     def result(self) -> Any:  # noqa: DOC201 - an attribute
@@ -208,7 +218,7 @@ class Tool:
     def description(self) -> str:  # noqa: DOC201 - an attribute
         """What a client is told about it."""
         lines = [
-            f"- {name}: {textwrap.indent(inspect.getdoc(action.run) or '', '  ').strip()}"
+            f"- {name}: {textwrap.indent(inspect.getdoc(action.run) or '', '  ').strip()}\n  {action.usage}"
             for name, action in self.actions.items()
         ]
         return "\n".join([self.about, "", *lines])

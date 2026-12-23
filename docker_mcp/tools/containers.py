@@ -81,7 +81,7 @@ class Diagnosis(Result):  # noqa: DOC601,DOC603
 
 
 # What several actions take, each once so that it means the same to all of them.
-_Name = Annotated[str, Field(description="Name or ID; every action but list needs it")]
+_Name = Annotated[str, Field(description="Name or ID")]
 
 
 # --- list -------------------------------------------------------------------------------------------

@@ -117,6 +117,15 @@ def _values(node):
             yield from _values(value)
 
 
+def test_the_description_lists_what_each_action_takes(advertised):
+    for name, tool in OFFERED.items():
+        described = re.split(r"^- (\w+): ", advertised[name].description, flags=re.M)[1:]
+        for action, text in zip(described[::2], described[1::2], strict=True):
+            words = re.findall(r"\w+", text.strip().splitlines()[-1])
+            listed = set(words) - {"Needs", "Takes", "takes", "nothing", "else"}
+            assert listed == tool.actions[action].accepts
+
+
 def test_schemas_refuse_what_is_not_in_them_and_are_objects(advertised):
     for name in OFFERED:
         assert advertised[name].input_schema["additionalProperties"] is False
