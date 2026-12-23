@@ -7,12 +7,16 @@ from contextlib import AbstractContextManager, nullcontext
 from typing import Any
 
 from docker_mcp import _hosts
+from docker_mcp.exceptions import RedactionBudgetError, RedactionResetError
 
 # Calls to one host at once.  Each is a channel on the one SSH connection to a remote host, and sshd's own default
 # allows ten, which other calls to the server share.
 _PER_HOST = 4
 # Workers for one call; the rest wait their turn.
 _WORKERS = 16
+
+# A call that cannot be redacted is refused whole, so neither is ever one part's failure.
+_NEVER_TOLERATED = (RedactionBudgetError, RedactionResetError)
 
 _slots: dict[str, threading.BoundedSemaphore] = {}
 _slots_lock = threading.Lock()
@@ -33,7 +37,7 @@ def together[K](  # noqa: DOC502,DOC503 - what a call raises
 
     Args:
         calls: what to run, by name
-        tolerated: the failures to return rather than raise; any other propagates
+        tolerated: the failures to return rather than raise; any other propagates, and so does a refusal to redact
         slot: entered around each call, to limit how many run at once
 
     Returns:
@@ -53,13 +57,14 @@ def together[K](  # noqa: DOC502,DOC503 - what a call raises
     results: dict[K, Any] = {}
     failures: dict[K, Exception] = {}
     # A pool of its own, so a call that itself uses this cannot wait for a worker it is holding.
+    # That does not extend to `slot`: a call holding one that waits for another on the same host could wait for ever.
     with ThreadPoolExecutor(max_workers=min(len(calls), _WORKERS)) as pool:
         futures = {name: pool.submit(run, call) for name, call in calls.items()}
         for name, future in futures.items():
             try:
                 results[name] = future.result()
             except tolerated as exc:
-                if not isinstance(exc, Exception):
+                if not isinstance(exc, Exception) or isinstance(exc, _NEVER_TOLERATED):
                     raise
                 failures[name] = exc
     return results, failures

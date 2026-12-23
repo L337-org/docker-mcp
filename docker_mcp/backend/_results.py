@@ -358,7 +358,7 @@ class ResultStore:
             stored = self._results.get(key)
             if stored is None:
                 raise ToolInputError(
-                    f"The cursor {key!r} has expired or is unknown: results are kept for "
+                    f"The cursor has expired or is unknown: results are kept for "
                     f"{self._idle // 60:.0f} minutes after their last page was read, and less when many are "
                     "held. Repeat the call without `cursor` to start again."
                 )

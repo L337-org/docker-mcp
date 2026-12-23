@@ -528,7 +528,7 @@ def test_every_sibling_reference_names_a_registered_tool():
     A token matching one of the function's own parameters is skipped: `plugin_data_dir` and
     `compose_files` are parameters that happen to share the domain-prefixed shape.
     """
-    # An operation a tool now calls is still what these docstrings can name until they are rewritten for that tool.
+    # An operation a tool calls is not one a client can, but another operation's docstring may still name it.
     names = _tool_names() | _CALLED_BY_A_TOOL
     prefixes = {name.split("_")[0] for name in names}
     token = re.compile(r"`([a-z][a-z0-9_]*)\s*(?:\([^`]*\))?`")

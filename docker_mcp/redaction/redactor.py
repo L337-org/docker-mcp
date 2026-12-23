@@ -215,7 +215,8 @@ class Redactor:
             if position == 0 or span is None or not span.start <= end_before:
                 kept.append(position)
             at += len(line) + 1
-        return list(zip(kept, redacted, strict=True))
+        # No lines at all join to the same text as one empty line.
+        return list(zip(kept, redacted, strict=True)) if lines else []
 
     def _walk(self, state: _State, value: Any, index: int, *, shape_rules: bool) -> Any:
         if isinstance(value, str):

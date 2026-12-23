@@ -5,7 +5,6 @@ each action, so a tool or an action added without one fails here.
 """
 
 import asyncio
-import inspect
 import json
 import logging
 import os
@@ -15,17 +14,12 @@ import sys
 import typing
 
 import pytest
-import requests.exceptions
-import urllib3.exceptions
-from docker.errors import APIError, DockerException, InvalidArgument, NotFound, NullResource
+from docker.errors import DockerException
 from mcp import Client
-from mcp.server.mcpserver.exceptions import ToolError
-from mcp.types import TextContent
 
-from docker_mcp import _actions, _hosts, _output, server
-from docker_mcp._actions import ROW_PARAMETERS, Action, ToolSpec
-from docker_mcp._failures import explain
-from docker_mcp.exceptions import CapabilityError, RemoteFailureError, ToolInputError, ToolRefusalError
+from docker_mcp import _hosts, _output, server
+from docker_mcp._actions import ROW_PARAMETERS, ToolSpec
+from docker_mcp.exceptions import RemoteFailureError
 from docker_mcp.redaction import settings, wire
 from tests.conftest import docker_clients
 from tests.stand_in import TOOLS as STAND_INS
@@ -125,76 +119,9 @@ def test_an_unknown_argument_is_refused_and_its_value_not_repeated(ask, tool):
     assert "hunter2" not in result.content[0].text
 
 
-@pytest.mark.parametrize(
-    ("arguments", "message"),
-    [
-        ({"nmae": "x"}, "did you mean `name`?"),
-        ({"zzzzzz": "x"}, "it accepts `action`, `container`"),
-        ({"hosts": "x"}, "has no argument 'hosts': it accepts"),
-        ({"z" * 90: "x"}, "'" + "z" * 40 + "...'"),
-        ({"action": "lst"}, "`action` must be one of 'list', 'inspect'"),
-        ({"action": None}, "`action` must be one of"),
-        ({"status": "exitd"}, "`status` must be one of 'created'"),
-        ({"limit": 0}, "`limit`: input should be greater than or equal to 1."),
-        ({"action": "logs"}, 'action "logs" needs `container`'),
-        ({"action": "logs", "container": ""}, 'action "logs" needs `container`'),
-        ({"count": True, "match": "x", "fields": ["name"]}, "`count` gives no rows, so leave out `fields`, `match`"),
-        ({"action": "stats", "container": "x", "tail": 5}, '`tail` does not apply to action "stats", only to logs'),
-        ({"action": "inspect", "container": "x", "match": "y"}, '"inspect" accepts `container`, `fields`, `full`'),
-        ({"host": "prod"}, "Only one host is configured"),
-    ],
-)
-def test_a_call_that_does_not_fit_says_what_would(ask, arguments, message):
-    result = ask("container", **{"action": "list", **arguments})
-    assert result.is_error
-    assert message in result.content[0].text
-    assert "pydantic" not in result.content[0].text
-
-
-def test_a_missing_action_is_named(ask):
-    assert "`action` is required" in ask("container").content[0].text
-
-
-def test_a_default_given_for_another_action_is_not_a_mistake(daemon, ask):  # noqa: F811
-    # Some clients fill in every default they are shown.
-    assert not ask("container", action="inspect", container="web", all=False, tail=None, context=0).is_error
-
-
-def test_a_list_sent_as_a_string_of_json_is_read_as_the_sdk_reads_it(daemon, ask):  # noqa: F811
-    result = ask("container", action="inspect", container="web", fields='["image"]')
-    assert set(result.structured_content["container"]) == {"name", "id", "image"}
-
-
-def test_an_unknown_host_is_refused_with_the_ones_there_are(daemons, ask):  # noqa: F811
-    for host in ("prd", ["dev", "prd"], []):
-        assert (
-            "one of the configured hosts: `dev`, `prod`" in ask("container", action="list", host=host).content[0].text
-        )
-
-
-def test_a_tool_that_changes_things_acts_on_one_host_at_a_time(configure_hosts):
-    configure_hosts("dev=ssh://dev, prod=ssh://prod")
-    spec = ToolSpec("thing_write", {"stop": Action(_output.Result)})
-    for host in ("*", ["dev", "prod"]):
-        with pytest.raises(ToolInputError, match="one host at a time"):
-            _actions._refuse_hosts(spec, {"action": "stop", "host": host})
-    _actions._refuse_hosts(spec, {"action": "stop", "host": ["dev"]})
-
-
-def test_a_change_that_names_no_host_is_refused_when_there_are_several(configure_hosts):
-    configure_hosts("dev=ssh://dev, prod=ssh://prod")
-    asked = []
-
-    def stop(action, host=None):
-        server._enforce_host_guard("container_stop", server.ToolCategory.DESTRUCTIVE, host)
-        asked.append(host)
-        return {}
-
-    call = _output.way_out(stop, ToolSpec("thing_write", {"stop": Action(_output.Result)}))
-    with pytest.raises(ToolError, match="'host' is required"):
-        call(action="stop")
-    assert call(action="stop", host="prod").structured_content == {"host": "prod"}
-    assert asked == ["prod"]
+def test_a_very_long_name_is_cut_in_the_error(daemon, ask):  # noqa: F811
+    text = ask("container", action="inspect", container="x" * 5000).content[0].text
+    assert f"of '{'x' * 64}...' failed" in text
 
 
 def test_a_tool_that_acts_on_something_says_how_to_find_it():
@@ -213,37 +140,6 @@ def test_what_several_hosts_join_can_be_joined():
 # --- failures ---------------------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize(
-    ("failure", "step"),
-    [
-        (NotFound("no such thing"), "LIST THEM"),
-        (APIError("conflict"), "Correct the call"),
-        (NullResource("Resource ID was not provided"), "Resource ID was not provided"),
-        (InvalidArgument("since must be positive"), "since must be positive"),
-        (DockerException("refused"), "Check that Docker is running"),
-        (requests.exceptions.ConnectionError("aborted"), "Check that Docker is running"),
-        (urllib3.exceptions.ProtocolError("aborted"), "Check that Docker is running"),
-        (RemoteFailureError("exit 1"), "Try again if"),
-        (CapabilityError("no plugin"), "will not help"),
-        (ToolRefusalError("no"), "will not help"),
-        (ToolInputError("`x` must be y."), "`x` must be y."),
-    ],
-)
-def test_every_kind_of_failure_says_what_to_do_next(failure, step):
-    message = explain(failure, not_found="LIST THEM.")
-    assert step in message
-    assert ".." not in message
-    assert ("Docker is running" in message) is ("Docker is running" in step)
-
-
-def test_the_request_docker_py_made_is_not_shown():
-    for text in (
-        '404 Client Error for http+docker://localhost/v1.51/containers/x/json: Not Found ("No such container: x")',
-        '404 Client Error: Not Found for url: http://10.0.0.1:2375/v1.51/containers/x/json ("No such container: x")',
-    ):
-        assert explain(NotFound(text)).startswith('404 Client Error: Not Found ("No such container: x")')
-
-
 @pytest.mark.parametrize("failure", [DockerException("socket closed"), KeyError("Id")])
 @pytest.mark.parametrize(("tool", "action", "arguments"), CALLS)
 def test_a_failure_names_what_was_done_to_what_and_why(ask, caplog, failure, tool, action, arguments):
@@ -254,21 +150,12 @@ def test_a_failure_names_what_was_done_to_what_and_why(ask, caplog, failure, too
     target = arguments.get(SPECS[tool].target)
     of = f" of {target!r}" if target else ""
     assert f"`{tool}` {action}{of} failed" in text
-    assert str(failure) in text
-    assert "Traceback" not in text
-    # A fault in the server is worded for the client, and its traceback is in the log.
+    # A fault in the server is named for the client, and its text and traceback are in the log.
     unexpected = isinstance(failure, KeyError)
+    assert ("socket closed" in text) is not unexpected
+    assert "Traceback" not in text
     assert ("KeyError" in text) is unexpected
     assert any(record.exc_info for record in caplog.records) is unexpected
-
-
-def test_a_result_that_does_not_fit_its_shape_is_a_failure_that_shows_no_value(ask, monkeypatch):
-    monkeypatch.setattr("docker_mcp.tools.containers._stats", lambda *_: {"running": "hunter2"})
-    result = ask("container", action="stats", container="web")
-    assert result.is_error
-    assert "at running" in result.content[0].text
-    assert "tell the user" in result.content[0].text
-    assert "hunter2" not in result.content[0].text
 
 
 # --- redaction --------------------------------------------------------------------------------------
@@ -358,11 +245,16 @@ def test_reshaping_a_document_or_a_log_does_not_get_a_secret_past_redaction(daem
     assert lines[-1].endswith(" after")
 
 
+def test_an_empty_log_on_a_redacted_host_is_an_answer(daemon, ask, redacted):  # noqa: F811
+    daemon.found["web"].logs.side_effect = lambda **_: iter([])
+    assert ask("container", action="logs", container="web").structured_content == {"lines": []}
+
+
 @pytest.mark.parametrize(("tool", "action", "arguments"), CALLS)
-def test_a_failures_text_is_redacted_even_when_it_was_not_expected(ask, redacted, tool, action, arguments):
-    with docker_clients(side_effect=ValueError(f"bad {redacted}")):
+def test_a_failures_text_is_redacted(ask, redacted, tool, action, arguments):
+    with docker_clients(side_effect=DockerException(f"bad {redacted}")):
         text = ask(tool, action=action, **arguments).content[0].text
-    assert "ValueError: bad [REDACTED:" in text
+    assert "bad [REDACTED:" in text
 
 
 def test_a_value_learnt_after_a_page_was_kept_is_hidden_on_the_next(daemon, ask, redacted):  # noqa: F811
@@ -423,39 +315,6 @@ def test_a_client_is_told_which_tools_only_read(advertised):
     for name in SPECS:
         reads = server.TOOL_CATEGORIES[name] is server.ToolCategory.READ_ONLY
         assert advertised[name].annotations.read_only_hint is reads
-
-
-# --- one place decides ------------------------------------------------------------------------------
-
-
-def test_publishing_schemas_is_one_switch(monkeypatch):
-    spec = SPECS["container"]
-
-    def listed(action, host=None):
-        return {"containers": []}
-
-    published = _output.way_out(listed, spec)
-    assert typing.get_origin(inspect.signature(published).return_annotation) is typing.Annotated
-    monkeypatch.setattr(_output, "PUBLISH_SCHEMAS", False)
-    unpublished = _output.way_out(listed, spec)
-    assert inspect.signature(unpublished).return_annotation is _output.CallToolResult
-    result = unpublished(action="list", match=None, cursor=None, limit=None)
-    [block] = result.content
-    assert isinstance(block, TextContent)
-    assert (block.text, result.structured_content) == ('{"containers":[]}', None)
-    with pytest.raises(ToolError, match="does not have the shape"):
-        _output.way_out(lambda action, host=None: {"container": 1}, spec)(action="list", cursor=None)
-
-
-def test_a_key_no_shape_declares_is_a_failure_and_dockers_own_empty_values_are_kept():
-    class Shape(_output.Result):
-        raw: dict[str, typing.Any]
-
-    spec = ToolSpec("thing", {"read": Action(Shape)})
-    result = _output.way_out(lambda action: {"raw": {"Error": ""}}, spec)(action="read")
-    assert result.structured_content == {"raw": {"Error": ""}}
-    with pytest.raises(ToolError, match="at extra"):
-        _output.way_out(lambda action: {"raw": {}, "extra": 1}, spec)(action="read")
 
 
 def test_with_several_hosts_the_schema_names_them_and_only_a_reading_tool_takes_a_list():

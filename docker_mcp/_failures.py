@@ -21,7 +21,7 @@ from docker_mcp.exceptions import (
 )
 
 # Failures raised by a library rather than by this code, and the project type whose meaning each
-# one carries. Converting them here rather than at the ~106 call sites that touch the SDK is the
+# one carries. Converting them here rather than at every call site that touches the SDK is the
 # whole point: a client only ever sees a message when the exception is a `ToolError`/`ResourceError`,
 # and before this table the daemon's own "No such container: x", a registry's 401, and a CLI timeout
 # all reached the model as `Error executing tool <name>` with the text withheld and a traceback
@@ -57,9 +57,8 @@ LIBRARY_FAILURES: tuple[tuple[type[BaseException], type[DockerMcpError]], ...] =
     # left every transport failure arriving generic.
     (httpx.HTTPError, RemoteFailureError),
     # A CLI call that outran its bound. `run_docker` checks `returncode` itself rather than passing
-    # `check=True`, so `TimeoutExpired` is the only member reached today - the base is named anyway,
-    # for the same reason as above: the leaf is the one you happen to think of while reading the
-    # code that raises it.
+    # `check=True`, so only `TimeoutExpired` is expected - the base is named anyway, for the same
+    # reason as above: the leaf is the one you happen to think of while reading the code that raises it.
     (subprocess.SubprocessError, RemoteFailureError),
     # paramiko's failures on an ssh:// host: an unknown host key, refused authentication, a dropped
     # channel. docker-py lets them through unwrapped, so without this entry an agent saw only
@@ -74,7 +73,7 @@ LIBRARY_FAILURES: tuple[tuple[type[BaseException], type[DockerMcpError]], ...] =
 LIBRARY_FAILURE_TYPES: tuple[type[BaseException], ...] = tuple(exc for exc, _ in LIBRARY_FAILURES)
 
 # The request a docker-py or `requests` error names, which is this server's own and means nothing to the caller.
-_REQUEST_URL = re.compile(r" for (?:url: )?\w[\w+.-]*://\S*?(?=:?(?:\s|$))")
+_REQUEST_URL = re.compile(r" for (?:url: )?\w[\w+.-]*://\S*?(?=:?(?:\s|$))| with url: \S+")
 
 _UNREACHABLE = "Check that Docker is running and can be reached there, then try again."
 _REFUSED = "Correct the call if the reason names something in it; otherwise tell the user."

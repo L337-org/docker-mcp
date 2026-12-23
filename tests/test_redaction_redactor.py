@@ -345,3 +345,25 @@ def test_a_marker_shaped_string_this_process_did_not_issue_is_redacted_as_text(r
     redacted = redactor.redact(f"PASSWORD={forged}", "prod")
     assert forged not in redacted
     assert len(find_markers(redacted)) == 1
+
+
+@pytest.mark.parametrize(
+    ("lines", "kept"),
+    [
+        (["a", "b"], [0, 1]),
+        (["a", "one1 two2", "three3 four4", "b"], [0, 1, 3]),
+        (["one1 two2", "three3 four4"], [0]),
+        (["x one1 two2", "three3 four4 one1 two2", "three3 four4 y", "b"], [0, 3]),
+        ([_SECRET, "", _SECRET + " " + _SECRET, "b"], [0, 1, 2, 3]),
+        ([], []),
+    ],
+)
+def test_lines_keep_their_places_and_a_value_over_several_leaves_one(redactor, lines, kept):
+    redactor.remember("one1 two2\nthree3 four4", "prod")
+    redactor.remember(_SECRET, "prod")
+    found = redactor.redact_lines(lines, "prod")
+    assert [position for position, _ in found] == kept
+    text = "\n".join(line for _, line in found)
+    assert "one1" not in text
+    assert "four4" not in text
+    assert _swap_back(redactor, text, "prod") == "\n".join(lines)

@@ -31,7 +31,7 @@ Read the linked file before judging a substantive change to that area.
 | Area | Read | Watch for |
 |---|---|---|
 | `docker_mcp/backend/` | [architecture/server.md](architecture/server.md) | an import of `docker_mcp.server`, `docker_mcp.tools` or `mcp`; an operation with no `TOOL_CATEGORIES` entry |
-| `docker_mcp/tools/`, `_actions.py`, `_output.py`, `_fields.py` | [architecture/adding-a-tool.md](architecture/adding-a-tool.md) | a tool that writes JSON, pages, searches or names its host itself; an error that repeats an argument's value; `several_hosts` on a tool that changes anything |
+| `docker_mcp/tools/`, `_actions.py`, `_output.py`, `_fields.py` | [architecture/adding-a-tool.md](architecture/adding-a-tool.md) | a tool that writes JSON, pages, searches or names its host itself; a refused argument whose value is repeated; `several_hosts` on a tool that changes anything |
 | `server.py`, `docker_mcp/tools/` | [architecture/server.md](architecture/server.md) | `_slim_schema` or `_apply_host_schema` changing validation rather than display; a disabled capability registered-then-refusing instead of absent |
 | `_hosts.py`, host selection | [architecture/hosts.md](architecture/hosts.md) | `use_context=False` dropped; `system_reconnect` gaining the ability to retarget an arbitrary URL; a write path that no longer requires an explicit `host` in multi-host mode |
 | `docker_mcp/redaction/`, the `redact` host option | [architecture/redaction.md](architecture/redaction.md) | `Host.redact` read directly instead of `settings.redacts` / `settings.host_redacted` (misses the global switch); a malformed setting accepted rather than failing at startup; a setting's error message repeating the value it was given |
@@ -291,8 +291,8 @@ and no obvious symptom.
   <name>` with the text withheld and a traceback logged. Get this backwards and either a refusal
   arrives saying nothing actionable, or a bug's internals go on the wire untraced. Never widen the
   translation to `Exception`.  A tool with actions differs in one way (`_explained` in `server.py`): an
-  exception nobody anticipated is still logged with its traceback, but the client is given its text, redacted,
-  because an agent told nothing can only try again.
+  exception nobody anticipated is still logged with its traceback and its text still withheld, but the client is
+  given its type and told to tell the user, because an agent told nothing can only try again.
 - **Pick the subclass by what the caller does next**, since that is the only thing the distinction
   buys: `ToolInputError` (fix the argument), `ToolRefusalError` (this server declined; do not retry
   as-is), `RemoteFailureError` (the far end failed and said why; may be transient),

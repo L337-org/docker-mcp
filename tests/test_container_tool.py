@@ -6,6 +6,7 @@ import docker.errors
 import pytest
 
 from docker_mcp import _output
+from docker_mcp.exceptions import RedactionResetError
 from docker_mcp.tools import containers as tool
 from tests.conftest import docker_clients
 
@@ -330,12 +331,17 @@ def test_diagnose_says_when_events_are_missing(daemon, read, events):
 
 def test_a_part_that_cannot_be_read_does_not_lose_the_others(daemon, read):
     daemon.found["web"].logs.side_effect = docker.errors.APIError("logging driver does not support reading")
-    daemon.found["web"].stats.side_effect = ConnectionResetError  # not anticipated from docker-py, so not tolerated
     daemon.found["web"].stats.side_effect = docker.errors.DockerException("gone")
     found = read("diagnose", container="web")
     assert found["container"]["name"] == "web"
     assert found["unavailable"]["lines"].startswith("logging driver does not support reading. ")
     assert found["unavailable"]["usage"].startswith("gone. Check that Docker is running")
+
+
+@pytest.mark.parametrize("failure", [KeyError("Id"), RedactionResetError("start again")])
+def test_a_fault_or_a_refusal_to_redact_fails_the_whole_diagnosis(daemon, refused, failure):
+    daemon.found["web"].stats.side_effect = failure
+    assert "`container` diagnose of 'web' failed" in refused("diagnose", container="web")
 
 
 def test_events_that_could_not_be_read_are_not_also_called_incomplete(daemon, read):

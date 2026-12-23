@@ -11,8 +11,8 @@ routes.
 
 Redaction is on by default, for every host.  There are two ways to change that.
 
-- **No host:** `DOCKER_MCP_SERVER_REDACT=0` (also `false`, `no` or `off`).  Every credential in what the
-  server returns then reaches the agent, and whoever runs its model, as it is.
+- **Not every host:** `DOCKER_MCP_SERVER_REDACT=0` (also `false`, `no` or `off`).  Every credential in what a
+  host returns then reaches the agent, and whoever runs its model, as it is, unless the host is marked `redact`.
 - **Chosen hosts:** the `redact` option on a host in `DOCKER_MCP_SERVER_HOSTS`, so that a production
   daemon is redacted while a local one stays unfiltered.  Marking any host leaves the others unredacted:
 

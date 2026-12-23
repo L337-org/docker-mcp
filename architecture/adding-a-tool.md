@@ -42,7 +42,7 @@ of that works, change the shared module, once.
    one line for each action.  Describe a parameter in its annotation, with `Field`, and only where the name,
    type and default do not say it.
 5. **`docker_mcp/server.py`**: one entry for the tool in `TOOL_CATEGORIES`, and make the domain's line in
-   `_DOMAIN_BLURBS` say what its tools now do.  A tool that saves files or needs no Docker also goes in the lists
+   `_DOMAIN_BLURBS` say what its tools are for, without listing their actions.  A tool that saves files or needs no Docker also goes in the lists
    by name in `docker_mcp/redaction/wire.py`.
 6. **`docker_mcp/tools/__init__.py`**: import the module.
 7. **Tests**: a working call for each action in `EXAMPLES` in `tests/test_tool_contract.py`, and what those calls

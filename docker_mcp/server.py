@@ -28,7 +28,7 @@ from mcp.types import CallToolRequestParams, CallToolResult, ToolAnnotations
 from pydantic import BaseModel
 
 import docker_mcp._hosts as _hosts
-from docker_mcp._actions import ALL_HOSTS, ToolSpec, check_arguments
+from docker_mcp._actions import ALL_HOSTS, ToolSpec, check_arguments, shown
 from docker_mcp._env import env_flag, read_env
 from docker_mcp._failures import LIBRARY_FAILURE_TYPES, as_project_failure, explain
 from docker_mcp._output import as_error, as_result, way_out
@@ -458,7 +458,7 @@ def _domain_enabled(domain: str, disabled: frozenset[str]) -> bool:
 # A domain's line is emitted only when that domain has a *registered* tool, so DOCKER_MCP_SERVER_DISABLE
 # and the read-only switches never leave the router advertising a domain the client can't actually call.
 _DOMAIN_BLURBS: dict[str, str] = {
-    "containers": "list, inspect, logs, stats, top, diff, diagnose (why is it failing)",
+    "containers": "what is running, logs, resource use, why one is failing",
     "images": "pull/push/build/tag/save/load/import, prune",
     "networks": "connect/disconnect",
     "volumes": "create/remove",
@@ -1050,9 +1050,8 @@ TRANSLATES_FAILURES = "docker_mcp_translates_failures"
 def _explained[F: Callable[..., Any]](func: F, spec: ToolSpec) -> F:
     """Word every failure of a grouped tool: what was being done, to what, why it failed and what to do next.
 
-    An exception nobody anticipated is worded too, because an agent told only that a tool failed can do nothing.
-    Its traceback is logged here, as the SDK's own handling of it is bypassed.  Runs inside the redaction wire,
-    which redacts the text.
+    An exception nobody anticipated is a fault here, so the client gets its type and is told to tell the user.  Its
+    text stays in the log with its traceback, written here as the SDK's own handling of it is bypassed.
 
     Args:
         func: the tool function, for one host
@@ -1067,7 +1066,7 @@ def _explained[F: Callable[..., Any]](func: F, spec: ToolSpec) -> F:
     def wrapper(*args: Any, **kwargs: Any) -> Any:
         given = signature.bind(*args, **kwargs).arguments
         target = given.get(spec.target)
-        doing = f"`{spec.name}` {given['action']}{f' of {target!r}' if target else ''}"
+        doing = f"`{spec.name}` {given['action']}{f' of {shown(str(target))}' if target else ''}"
         if given.get(_HOST_PARAM):
             doing += f" on host {given[_HOST_PARAM]!r}"
         try:
@@ -1077,7 +1076,7 @@ def _explained[F: Callable[..., Any]](func: F, spec: ToolSpec) -> F:
         except Exception as exc:
             logger.exception("%s failed unexpectedly", doing)
             raise ToolError(
-                f"{doing} failed unexpectedly: {type(exc).__name__}: {exc}. This may be a fault in "
+                f"{doing} failed unexpectedly: {type(exc).__name__}. This may be a fault in "
                 "docker-mcp-server: tell the user, whose server log has the details."
             ) from exc
 

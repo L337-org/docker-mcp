@@ -44,7 +44,7 @@ SEARCHING = "searching"
 _OF_ROWS = frozenset({*_SHARED, "fields", "full"})
 
 # A name is the caller's text too, so what an error repeats of it is bounded.
-_NAME_CHARS = 40
+_NAME_CHARS = 64  # a full Docker ID
 
 
 @dataclass(frozen=True)
@@ -151,7 +151,15 @@ def names(accepted: Iterable[str]) -> str:
     return ", ".join(f"`{name}`" for name in accepted)
 
 
-def _shown(name: str) -> str:
+def shown(name: str) -> str:
+    """A caller's own name for something, as an error repeats it.
+
+    Args:
+        name: the name
+
+    Returns:
+        str: it in quotes, cut when it is longer than any name should be
+    """
     return repr(name if len(name) <= _NAME_CHARS else name[:_NAME_CHARS] + "...")
 
 
@@ -161,7 +169,7 @@ def _refuse_unknown(tool: str, arguments: Mapping[str, Any], accepted: list[str]
             continue
         near = closest(name, accepted)
         hint = f"did you mean `{near}`?" if near else f"it accepts {names(accepted)}."
-        raise ToolInputError(f"`{tool}` has no argument {_shown(name)}: {hint} Nothing was run.")
+        raise ToolInputError(f"`{tool}` has no argument {shown(name)}: {hint} Nothing was run.")
 
 
 def _describe(error: Any) -> str:

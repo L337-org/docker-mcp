@@ -1414,8 +1414,8 @@ DELIBERATE_CRASHES = {
     # `SystemExit` on a malformed DOCKER_MCP_SERVER_HOSTS, raised at import before any tool is
     # registered. It ends the process rather than answering a caller; there is no client to tell.
     ("_hosts.py", "load"): 1,
-    # `SystemExit` on a malformed DOCKER_MCP_SERVER_REDACT_NAMES, for the same reason as the
-    # DOCKER_MCP_SERVER_HOSTS one above: raised at import, before there is a client to tell.
+    # `SystemExit` on an unreadable DOCKER_MCP_SERVER_REDACT or DOCKER_MCP_SERVER_REDACT_NAMES, for the same
+    # reason as the DOCKER_MCP_SERVER_HOSTS one above: raised at import, before there is a client to tell.
     ("redaction/settings.py", "load"): 2,
     # Pickling a stored credential would copy it out of this process's memory; only a programming error
     # tries, and no caller can act on the refusal, so its text belongs in the log.
