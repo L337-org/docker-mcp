@@ -77,8 +77,9 @@ Dependencies run one way, from the tools to the objects to the back end.
 
 A log is the exception: the back end splits it into lines and takes the times off (`backend/_log_lines.py`).
 Redaction has to see the lines together and without Docker's times between them, or it misses a credential written
-over several.  What a function needs to know
-from above, such as the configuration warnings `startup_preflight` prints, is passed in.
+over several.
+
+What a back-end function needs to know from above, such as the configuration warnings `startup_preflight` prints, is passed in.
 `tests/test_backend.py` holds this: it imports every back-end module with MCP, the server, the objects and the tools blocked,
 and fails on an import of them inside a function.
 

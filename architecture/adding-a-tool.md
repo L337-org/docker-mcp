@@ -40,7 +40,9 @@ of that works, change the shared module, once.
    exit code and all the output.  A result has no `returncode`.
 2. **The object** (`docker_mcp/objects/<object>s.py`): what a client is shown of one, made from what the back end
    returns: its shape, and the function that makes its summary.  Give it the fields that are useful and leave out
-   defaults.  It is here and not in the tool because several tools show the same object, and each must show it alike.
+   defaults.  It is here and not in the tool because several tools show the same object, and each must show it alike:
+   the one that reads it, the one that changes it, and any whose own object has some, as a Compose project has
+   containers.  One object's module may use another's.
    `docker_mcp/objects/containers.py` is the example.
 3. **What it does to state**: an entry in `OPERATIONS` (`docker_mcp/_operations.py`) for each action, named
    `<object>_<action>`: `remove` of `container_write` is `container_remove`.  The guard, the switches and the tables
@@ -48,7 +50,8 @@ of that works, change the shared module, once.
    rules already, as long as its parameters keep their names too: which files are searched and which arguments may
    hold a marker go by those.  One that saves files, returns bytes or needs no Docker is also listed in
    `docker_mcp/redaction/wire.py`.
-4. **Shapes** (`docker_mcp/tools/<domain>.py`): a `TypedDict` for each action's result, extending `Result`, or
+4. **Shapes** (`docker_mcp/tools/<object>s.py`, which has both the tool that reads the object and the one that
+   changes it, so they share these and their parameters): a `TypedDict` for each action's result, extending `Result`, or
    `Rows` where it is a list of things.  These are the published schema, so describe a key only where its name
    does not say enough.  Mark the class `# noqa: DOC601,DOC603`.  A key whose value can be empty is
    `NotRequired`, since empty values are dropped.  Rows that are joined from several hosts are dicts whose shape has
