@@ -7,20 +7,18 @@ Their lifecycle, and reaching inside a running one for logs, execution, stats an
 
 import math
 import re
-import shlex
 import threading
 import time
 from collections.abc import Iterable
-from datetime import UTC, datetime
-from typing import Annotated, Any, Literal, NotRequired, Required, TypedDict, cast
+from typing import Any, Literal, TypedDict, cast
 
 import docker.errors
 import docker.models.containers
 import requests.exceptions
 import urllib3.exceptions
-from pydantic import Field
 
 from docker_mcp.backend._labels import with_provenance
+from docker_mcp.backend._log_lines import LogReading, read_lines, to_ask_for
 from docker_mcp.backend._utils import (
     MAX_PAYLOAD_BYTES,
     as_byte_chunks,
@@ -33,7 +31,7 @@ from docker_mcp.backend._utils import (
 )
 from docker_mcp.backend.system import _MAX_WAIT_SECONDS, _event_time, _get_client, guard_not_self, system_events
 from docker_mcp.exceptions import RemoteFailureError, ToolInputError
-from docker_mcp.redaction.wire import redact_arrival, redact_arriving_lines
+from docker_mcp.redaction.wire import redact_arrival
 
 
 class RestartPolicy(TypedDict, total=False):  # noqa: DOC601,DOC603
@@ -402,359 +400,14 @@ def container_create(  # noqa: DOC101,DOC103
 
 # --- reading containers -------------------------------------------------------------------------------
 #
-# Each read returns what a client is told, already in words, readable sizes and RFC 3339 times, so no tool formats.
-# Each redacts what Docker sent before anything else: joining, quoting or cutting a credential would hide it.
+# Each gives what Docker said, redacted as it arrives and otherwise as it came.  What a client is shown of it is
+# decided in `docker_mcp/objects/containers.py`.
 
-
-class Limits(TypedDict, total=False):  # noqa: DOC601,DOC603
-    """The limits set on a container; one that is not set is absent."""
-
-    memory_bytes: int
-    memory: str
-    cpus: float
-    cpuset: str
-    pids: int
-
-
-class Container(TypedDict, total=False):  # noqa: DOC601,DOC603
-    """A container, wherever a result shows one.  A list row carries the first part, from `name` to `service`."""
-
-    host: str
-    name: Required[str]
-    id: Required[str]
-    image: str
-    state: Annotated[str, Field(description="created, running, paused, restarting, removing, exited or dead")]
-    state_age: Annotated[str, Field(description="How long it has been running, or stopped")]
-    exit_code: Annotated[int, Field(description="Of the last run, when it is not running")]
-    health: str
-    ports: Annotated[list[str], Field(description="Published as address:port->port/protocol")]
-    networks: Annotated[dict[str, str], Field(description="Each network and its address there")]
-    project: Annotated[str, Field(description="Compose project")]
-    service: Annotated[str, Field(description="Compose or Swarm service")]
-    error: Annotated[str, Field(description="Docker's own error, such as why it could not start")]
-    oom_killed: Annotated[bool, Field(description="Present when it ran out of memory")]
-    created_at: str
-    started_at: str
-    finished_at: str
-    restart_count: Annotated[int, Field(description="By its restart policy")]
-    restart_policy: Annotated[str, Field(description="Absent when it is never restarted")]
-    command: str
-    user: str
-    working_dir: str
-    mounts: Annotated[list[str], Field(description="source:destination:mode")]
-    limits: Limits
-    labels: Annotated[dict[str, str], Field(description="Without Compose's and Swarm's own")]
-    environment: list[str]
-    raw: Annotated[dict[str, Any], Field(description="From Docker's own document")]
-
-
-# What `container_list` fills in without inspecting each container.
-ROW_FIELDS = ("name", "id", "image", "state", "state_age", "exit_code", "health", "ports", "networks", "project")
-ROW_FIELDS += ("service",)
-
-
-class HealthCheck(TypedDict):  # noqa: DOC601,DOC603
-    """One run of a container's health check."""
-
-    at: NotRequired[str]
-    exit_code: int
-    output: NotRequired[str]
-
-
-class ContainerReading(TypedDict):  # noqa: DOC601,DOC603
-    """One container, as its summary, its last health checks and Docker's own document."""
-
-    summary: Container
-    health_checks: list[HealthCheck]
-    raw: dict[str, Any]
-
-
-class LogLine(TypedDict):  # noqa: DOC601,DOC603
-    """One log line; `at` is absent where the logging driver gave no time."""
-
-    at: NotRequired[str]
-    text: str
-
-
-class LogReading(TypedDict):  # noqa: DOC601,DOC603
-    """Log lines, oldest first, and whether the container has earlier ones that were not asked for."""
-
-    lines: list[LogLine]
-    earlier: bool
-
-
-class Usage(TypedDict, total=False):  # noqa: DOC601,DOC603
-    """What a running container is using, as `docker stats` works it out."""
-
-    cpu_percent: Annotated[float, Field(description="100 is one CPU fully used")]
-    memory_used_bytes: int
-    memory_used: str
-    memory_limit_bytes: int
-    memory_limit: str
-    memory_percent: float
-    network_received_bytes: int
-    network_received: str
-    network_sent_bytes: int
-    network_sent: str
-    disk_read_bytes: int
-    disk_read: str
-    disk_written_bytes: int
-    disk_written: str
-    processes: int
-
-
-class ContainerEvent(TypedDict, total=False):  # noqa: DOC601,DOC603
-    """Something that happened to a container."""
-
-    at: Required[str]
-    event: Required[str]
-    exit_code: int
-
-
-# The Engine's filters for a container list (its API reference, `ContainerList`), and the states it accepts.
-LIST_FILTERS = frozenset(
-    "ancestor annotation before expose exited health id isolation is-task label name network publish since status "
-    "volume".split()
-)
-ContainerState = Literal["created", "restarting", "running", "removing", "paused", "exited", "dead"]
 # What `docker ps` counts as running, and so shows by default.
-_RUNNING = frozenset({"running", "paused", "restarting"})
-
-_COMPOSE_LABEL = "com.docker.compose."
-_SWARM_LABEL = "com.docker.swarm."
-_SHORT_ID = 12
-_STATUS_TEXT = re.compile(
-    r"(?:Up |(?:Exited|Restarting) \((?P<code>\d+)\) )(?P<age>.+?)(?: ago)?(?: \((?P<note>[^)]*)\))?$"
-)
-_HEALTH_NOTES = {"healthy": "healthy", "unhealthy": "unhealthy", "health: starting": "starting"}
+RUNNING = frozenset({"running", "paused", "restarting"})
 
 
-def short_id(full: str) -> str:
-    """A Docker ID as the CLI shortens it.
-
-    Args:
-        full: the ID, with or without its algorithm
-
-    Returns:
-        str: its first 12 characters
-    """
-    return full.removeprefix("sha256:")[:_SHORT_ID]
-
-
-def _image_name(image: str) -> str:
-    return short_id(image) if image.startswith("sha256:") else image
-
-
-def _moment(value: Any) -> datetime | None:
-    # Docker writes the zero time for "never".
-    if not isinstance(value, str) or not value or value.startswith("0001-01-01"):
-        return None
-    return datetime.fromisoformat(value).astimezone(UTC)
-
-
-def _written(moment: datetime | None) -> str | None:
-    return None if moment is None else moment.isoformat(timespec="seconds").replace("+00:00", "Z")
-
-
-def _age(since: datetime | None) -> str | None:
-    """How long ago a time was, in the words the Engine uses in a container list, so both read the same.
-
-    Args:
-        since: the time, or None
-
-    Returns:
-        str or None: such as "2 minutes", or None without a time
-    """
-    if since is None:
-        return None
-    seconds = max(int((datetime.now(UTC) - since).total_seconds()), 0)
-    minutes, hours = seconds // 60, round(seconds / 3600)
-    for below, text in (
-        (seconds < 1, "Less than a second"),
-        (seconds == 1, "1 second"),
-        (seconds < 60, f"{seconds} seconds"),
-        (minutes == 1, "About a minute"),
-        (minutes < 60, f"{minutes} minutes"),
-        (hours == 1, "About an hour"),
-        (hours < 48, f"{hours} hours"),
-        (hours < 24 * 14, f"{hours // 24} days"),
-        (hours < 24 * 60, f"{hours // 24 // 7} weeks"),
-        (hours < 24 * 365 * 2, f"{hours // 24 // 30} months"),
-    ):
-        if below:
-            return text
-    return f"{hours // 24 // 365} years"
-
-
-def readable_size(count: float) -> str:
-    """A size for a person to read beside the exact one.
-
-    Args:
-        count: the size in bytes
-
-    Returns:
-        str: such as "512 MiB" or "1.5 GiB"
-    """
-    unit = "B"
-    for larger in ("KiB", "MiB", "GiB", "TiB"):
-        if count < 1024:
-            break
-        count, unit = count / 1024, larger
-    return f"{count:.1f}".removesuffix(".0") + f" {unit}"
-
-
-def _published(address: str, public: Any, private: str) -> str:
-    where = f"[{address}]" if ":" in address else address
-    return f"{where}:{public}->{private}"
-
-
-def _without_ipv6_twins(ports: Iterable[str]) -> list[str]:
-    # Docker lists a port published everywhere once for IPv4 and again for IPv6.
-    seen = sorted(set(ports))
-    everywhere = {port.removeprefix("0.0.0.0:") for port in seen if port.startswith("0.0.0.0:")}  # noqa: S104
-    return [port for port in seen if not (port.startswith("[::]:") and port.removeprefix("[::]:") in everywhere)]
-
-
-def _addresses(networks: dict[str, Any] | None) -> dict[str, str]:
-    found = {}
-    for name, details in (networks or {}).items():
-        given = [(details or {}).get(key) for key in ("IPAddress", "GlobalIPv6Address")]
-        found[name] = ", ".join(address for address in given if address) or "no address"
-    return found
-
-
-def _belongs_to(labels: dict[str, str]) -> dict[str, str]:
-    project = labels.get(f"{_COMPOSE_LABEL}project")
-    service = labels.get(f"{_COMPOSE_LABEL}service") or labels.get(f"{_SWARM_LABEL}service.name")
-    return drop_none(project=project, service=service)
-
-
-def _row(entry: dict[str, Any]) -> Container:
-    """A container from the Engine's list, which has its state only as text for people.
-
-    Args:
-        entry: the list entry
-
-    Returns:
-        Container: the fields in `ROW_FIELDS`
-    """
-    status = _STATUS_TEXT.match(entry.get("Status") or "")
-    code = status and status["code"]
-    ports = [
-        _published(port["IP"], port["PublicPort"], f"{port['PrivatePort']}/{port['Type']}")
-        if port.get("PublicPort")
-        else f"{port['PrivatePort']}/{port['Type']}"
-        for port in entry.get("Ports") or []
-    ]
-    names = [name for name in entry.get("Names") or [] if name]
-    # A linked container also has a name under each container it is linked from; its own has one slash.
-    own = next((name for name in names if name.count("/") == 1), names[0] if names else entry["Id"][:_SHORT_ID])
-    return cast(
-        Container,
-        {
-            "name": own.lstrip("/"),
-            "id": short_id(entry["Id"]),
-            "image": _image_name(entry.get("Image") or ""),
-            "state": entry.get("State"),
-            **drop_none(
-                state_age=status["age"] if status else None,
-                exit_code=int(code) if code else None,
-                health=_HEALTH_NOTES.get(status["note"] or "") if status else None,
-            ),
-            "ports": _without_ipv6_twins(ports),
-            "networks": _addresses((entry.get("NetworkSettings") or {}).get("Networks")),
-            **_belongs_to(entry.get("Labels") or {}),
-        },
-    )
-
-
-def _limits(config: dict[str, Any]) -> Limits:
-    limits: dict[str, Any] = {}
-    if memory := config.get("Memory"):
-        limits |= {"memory_bytes": memory, "memory": readable_size(memory)}
-    if nano := config.get("NanoCpus"):
-        limits["cpus"] = nano / 1e9
-    elif (quota := config.get("CpuQuota") or 0) > 0:
-        limits["cpus"] = quota / (config.get("CpuPeriod") or 100_000)
-    if cpuset := config.get("CpusetCpus"):
-        limits["cpuset"] = cpuset
-    if (pids := config.get("PidsLimit") or 0) > 0:
-        limits["pids"] = pids
-    return cast(Limits, limits)
-
-
-_UNNAMED_VOLUME = re.compile(r"[0-9a-f]{64}")
-
-
-def _mounts(attrs: dict[str, Any]) -> list[str]:
-    found = []
-    for mount in attrs.get("Mounts") or []:
-        source = mount.get("Name") or mount.get("Source") or mount.get("Type")
-        # A volume nobody named; Docker takes only its whole name, which `Mounts` in its own document has.
-        if _UNNAMED_VOLUME.fullmatch(source or ""):
-            source = f"{short_id(source)}..."
-        found.append(f"{source}:{mount.get('Destination')}:{'rw' if mount.get('RW') else 'ro'}")
-    return found + [f"tmpfs:{path}:rw" for path in ((attrs.get("HostConfig") or {}).get("Tmpfs") or {})]
-
-
-def _summary(attrs: dict[str, Any]) -> Container:
-    """A container from its inspect document.
-
-    Args:
-        attrs: the document
-
-    Returns:
-        Container: every field that has a value
-    """
-    state, config, host_config = (attrs.get(key) or {} for key in ("State", "Config", "HostConfig"))
-    settings = attrs.get("NetworkSettings") or {}
-    status = state.get("Status") or "unknown"
-    # Between attempts a restarting container has exited, and its last exit is what matters.
-    running = status in ("running", "paused")
-    started, finished = _moment(state.get("StartedAt")), _moment(state.get("FinishedAt"))
-    policy = host_config.get("RestartPolicy") or {}
-    retries = policy.get("MaximumRetryCount")
-    restarts = policy.get("Name") not in (None, "", "no")
-    labels = config.get("Labels") or {}
-    ports = [
-        _published(binding["HostIp"], binding["HostPort"], private) if binding else private
-        for private, bindings in (settings.get("Ports") or {}).items()
-        for binding in bindings or [None]
-    ]
-    summary = {
-        "name": (attrs.get("Name") or short_id(attrs["Id"])).lstrip("/"),
-        "id": short_id(attrs["Id"]),
-        "image": _image_name(config.get("Image") or ""),
-        "state": status,
-        "state_age": _age(started if running else finished),
-        # Docker reports exit code 0 for a container that has never exited.
-        "exit_code": None if running or started is None and not state.get("ExitCode") else state.get("ExitCode"),
-        "health": (state.get("Health") or {}).get("Status"),
-        "ports": _without_ipv6_twins(ports),
-        "networks": _addresses(settings.get("Networks")),
-        **_belongs_to(labels),
-        "error": state.get("Error") or None,
-        "oom_killed": state.get("OOMKilled") or None,
-        "created_at": _written(_moment(attrs.get("Created"))),
-        "started_at": _written(started),
-        "finished_at": _written(finished),
-        # Without a policy Docker never restarts it, so there is nothing to count.
-        "restart_count": attrs.get("RestartCount") if restarts else None,
-        "restart_policy": f"{policy['Name']}{f':{retries}' if retries else ''}" if restarts else None,
-        "command": shlex.join(filter(None, [attrs.get("Path"), *(attrs.get("Args") or [])])),
-        "user": config.get("User") or None,
-        "working_dir": None if config.get("WorkingDir") in ("", "/") else config.get("WorkingDir"),
-        "mounts": _mounts(attrs),
-        "limits": _limits(host_config),
-        "labels": {k: v for k, v in labels.items() if not k.startswith((_COMPOSE_LABEL, _SWARM_LABEL))},
-        "environment": config.get("Env") or [],
-    }
-    if summary["health"] == "none":
-        summary["health"] = None
-    return cast(Container, drop_none(**summary))
-
-
-def container_inspect(id_or_name: str, host: str | None = None) -> ContainerReading:
+def container_inspect(id_or_name: str, host: str | None = None) -> dict[str, Any]:
     """Read one container.
 
     Args:
@@ -762,25 +415,12 @@ def container_inspect(id_or_name: str, host: str | None = None) -> ContainerRead
         host: the host label to target, or None for the default
 
     Returns:
-        ContainerReading: its summary, its last health checks (Docker keeps five) and Docker's own document
+        dict: Docker's own document
     """
-    attrs = redact_arrival(_get_client(host).containers.get(id_or_name).attrs, host)
-    checks = ((attrs.get("State") or {}).get("Health") or {}).get("Log") or []
-    return {
-        "summary": _summary(attrs),
-        "health_checks": [
-            {
-                "at": _written(_moment(check.get("End"))) or "",
-                "exit_code": check.get("ExitCode") or 0,
-                "output": (check.get("Output") or "").strip(),
-            }
-            for check in checks
-        ],
-        "raw": attrs,
-    }
+    return redact_arrival(_get_client(host).containers.get(id_or_name).attrs, host)
 
 
-def container_list(filters: dict[str, Any] | None = None, host: str | None = None) -> list[Container]:
+def container_list(filters: dict[str, Any] | None = None, host: str | None = None) -> list[dict[str, Any]]:
     """List containers, running or not.
 
     Args:
@@ -788,24 +428,12 @@ def container_list(filters: dict[str, Any] | None = None, host: str | None = Non
         host: the host label to target, or None for the default
 
     Returns:
-        list: a row for each, newest first
+        list: Docker's entry for each, newest first; it says less than an inspect does
     """
     # `since` and `before` belong in `filters` with the rest: docker-py also takes them as arguments and sends
     # them as query parameters, which the Engine no longer reads, so the whole list would come back.
     found = _get_client(host).containers.list(all=True, sparse=True, **drop_none(filters=filters))
-    return [_row(entry) for entry in redact_arrival([container.attrs for container in found], host)]
-
-
-def is_running(container: Container) -> bool:
-    """Whether `docker ps` would show a container without being asked for all of them.
-
-    Args:
-        container: the container
-
-    Returns:
-        bool: True when it is running, paused or restarting
-    """
-    return container.get("state") in _RUNNING
+    return redact_arrival([container.attrs for container in found], host)
 
 
 def _read_bounded_container_logs(container: Any, what: str, **log_kwargs: Any) -> str:
@@ -838,24 +466,6 @@ def _read_bounded_container_logs(container: Any, what: str, **log_kwargs: Any) -
     return raw.decode("utf-8", errors="replace")
 
 
-_LINE_TIME = re.compile(r"(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d)(?:\.\d+)?(Z|[+-]\d\d:\d\d) ")
-
-
-def _timed(line: str) -> tuple[str | None, str]:
-    """Split the time Docker puts before a log line from the line.
-
-    Args:
-        line: the line as Docker sent it
-
-    Returns:
-        tuple: the time in UTC, or None without one, and the line itself
-    """
-    stamp = _LINE_TIME.match(line)
-    if stamp is None:
-        return None, line
-    return _written(_moment(stamp[1] + stamp[2])), line[stamp.end() :]
-
-
 def container_logs(
     id_or_name: str,
     tail: int | None = None,
@@ -884,88 +494,19 @@ def container_logs(
         until=None if until is None else _event_time(until, "until"),
     )
     container = _get_client(host).containers.get(id_or_name)
-    # One line more than asked for, which is how to tell whether there are earlier ones.
     text = _read_bounded_container_logs(
         container,
         f"logs of container {id_or_name}",
         stdout=stream != "stderr",
         stderr=stream != "stdout",
         timestamps=True,
-        tail="all" if tail is None else tail + 1,
+        tail=to_ask_for(tail),
         **window,
     )
-    read = [_timed(line.removesuffix("\r")) for line in text.removesuffix("\n").split("\n")] if text else []
-    earlier = tail is not None and len(read) > tail
-    # Redacted together, without the times between them, so a credential written over several lines is found.  The
-    # extra line is left in for that, and taken off after.
-    lines: list[LogLine] = []
-    for position, line in redact_arriving_lines([line for _, line in read], host):
-        if earlier and tail is not None and position < len(read) - tail:
-            continue
-        at = read[position][0]
-        lines.append({"at": at, "text": line} if at else {"text": line})
-    return {"lines": lines, "earlier": earlier}
+    return read_lines(text, tail, host)
 
 
-def _usage(sample: dict[str, Any]) -> Usage:
-    """Work out usage from one stats sample the way `docker stats` does.
-
-    Read defensively, because the sample's shape differs between cgroup versions and platforms; what is
-    missing counts as zero.
-
-    Args:
-        sample: the Engine's sample, which holds the one before it too
-
-    Returns:
-        Usage: the figures
-    """
-
-    def cpu_times(part: str) -> tuple[int, int]:
-        stats = sample.get(part) or {}
-        return (stats.get("cpu_usage") or {}).get("total_usage") or 0, stats.get("system_cpu_usage") or 0
-
-    (used, system), (used_before, system_before) = cpu_times("cpu_stats"), cpu_times("precpu_stats")
-    cpu = sample.get("cpu_stats") or {}
-    online = cpu.get("online_cpus") or len((cpu.get("cpu_usage") or {}).get("percpu_usage") or []) or 1
-    busy, elapsed = used - used_before, system - system_before
-
-    memory = sample.get("memory_stats") or {}
-    detail = memory.get("stats") or {}
-    # `docker stats` leaves out the page cache the kernel can take back; cgroup v1 also has a figure for the
-    # container's own processes alone, which is not the one.
-    in_use = max((memory.get("usage") or 0) - (detail.get("total_inactive_file", detail.get("inactive_file")) or 0), 0)
-    limit = memory.get("limit") or 0
-
-    interfaces = (sample.get("networks") or {}).values()
-    disk = (sample.get("blkio_stats") or {}).get("io_service_bytes_recursive") or []
-
-    def moved(operation: str) -> int:
-        return sum(entry.get("value") or 0 for entry in disk if str(entry.get("op")).lower() == operation)
-
-    sizes = {
-        "memory_used": in_use,
-        "memory_limit": limit,
-        "network_received": sum(interface.get("rx_bytes") or 0 for interface in interfaces),
-        "network_sent": sum(interface.get("tx_bytes") or 0 for interface in interfaces),
-        "disk_read": moved("read"),
-        "disk_written": moved("write"),
-    }
-    usage: dict[str, Any] = {"cpu_percent": round(busy / elapsed * online * 100, 2) if min(busy, elapsed) > 0 else 0.0}
-    for name, size in sizes.items():
-        usage |= {f"{name}_bytes": size, name: readable_size(size)}
-    usage["memory_percent"] = round(in_use / limit * 100, 1) if limit else 0.0
-    usage["processes"] = (sample.get("pids_stats") or {}).get("current") or 0
-    return cast(Usage, usage)
-
-
-class UsageReading(TypedDict):  # noqa: DOC601,DOC603
-    """What a container is using, as figures and as Docker's own document."""
-
-    usage: Usage
-    raw: dict[str, Any]
-
-
-def container_stats(id_or_name: str, host: str | None = None) -> UsageReading | None:
+def container_stats(id_or_name: str, host: str | None = None) -> dict[str, Any] | None:
     """Sample what a container is using, which takes about a second.
 
     Args:
@@ -973,16 +514,15 @@ def container_stats(id_or_name: str, host: str | None = None) -> UsageReading | 
         host: the host label to target, or None for the default
 
     Returns:
-        UsageReading or None: the sample, or None when the container is not running and so uses nothing
+        dict or None: Docker's sample, or None when the container is not running and so uses nothing
     """
     container = _get_client(host).containers.get(id_or_name)
-    if ((container.attrs.get("State") or {}).get("Status")) not in ("running", "paused"):
+    if (container.attrs.get("State") or {}).get("Status") not in ("running", "paused"):
         return None
-    sample = redact_arrival(cast(dict, container.stats(stream=False)), host)
-    return {"usage": _usage(sample), "raw": sample}
+    return redact_arrival(cast(dict, container.stats(stream=False)), host)
 
 
-def container_top(id_or_name: str, ps_args: str | None = None, host: str | None = None) -> list[dict[str, str]]:
+def container_top(id_or_name: str, ps_args: str | None = None, host: str | None = None) -> dict[str, Any]:
     """List the processes in a container, with the host's `ps`, so nothing is run inside it.
 
     Args:
@@ -991,26 +531,21 @@ def container_top(id_or_name: str, ps_args: str | None = None, host: str | None 
         host: the host label to target, or None for the default
 
     Returns:
-        list: each process, by the column names `ps` printed
+        dict: the table `ps` printed, as `Titles` and `Processes`
 
     Raises:
         ToolInputError: the container is not running, so it has no processes
     """
     container = _get_client(host).containers.get(id_or_name)
     status = (container.attrs.get("State") or {}).get("Status")
-    if status not in _RUNNING:
+    if status not in RUNNING:
         raise ToolInputError(
             f"container {id_or_name!r} is not running ({status}), so it has no processes.  Start it first."
         )
-    table = redact_arrival(cast(dict, container.top(ps_args=ps_args)), host)
-    titles = table.get("Titles") or []
-    return [dict(zip(titles, row, strict=False)) for row in table.get("Processes") or []]
+    return redact_arrival(cast(dict, container.top(ps_args=ps_args)), host)
 
 
-_CHANGES = {0: "changed", 1: "added", 2: "deleted"}
-
-
-def container_diff(id_or_name: str, host: str | None = None) -> list[tuple[str, str]]:
+def container_diff(id_or_name: str, host: str | None = None) -> list[dict[str, Any]]:
     """List what a container has changed in its own file system since it was created; volumes are not part of it.
 
     Args:
@@ -1018,51 +553,42 @@ def container_diff(id_or_name: str, host: str | None = None) -> list[tuple[str, 
         host: the host label to target, or None for the default
 
     Returns:
-        list: ("added", "changed" or "deleted", path) for each
+        list: the `Path` of each change and its `Kind`: 0 changed, 1 added, 2 deleted
     """
     # docker-py's stubs type `Kind` as text or a number; the Engine sends the number.
-    changes = cast(list[dict[str, Any]], _get_client(host).containers.get(id_or_name).diff() or [])
-    return [(_CHANGES[change["Kind"]], change["Path"]) for change in redact_arrival(changes, host)]
+    return redact_arrival(cast(list[dict[str, Any]], _get_client(host).containers.get(id_or_name).diff() or []), host)
 
 
-# What says how a container got to where it is.  The rest, chiefly the exec events of each health check, would
-# push these out.
-_TELLING_EVENTS = "create start restart die oom kill stop pause unpause health_status update rename destroy".split()
 # More than the Engine keeps, so the newest are never the ones cut off.
 _EVENTS_READ = 1000
 _EVENTS_SECONDS = 10.0
 
 
-def container_events(id_or_name: str, since: str, host: str | None = None) -> list[ContainerEvent]:
+def container_events(
+    id_or_name: str, since: str, events: list[str] | None = None, host: str | None = None
+) -> list[dict[str, Any]]:
     """Read what the Engine remembers happening to a container; it keeps only its most recent events.
 
     Args:
         id_or_name: the container
         since: the earliest time to read from, RFC 3339
+        events: only these events, or None for all
         host: the host label to target, or None for the default
 
     Returns:
-        list: the events, oldest first
+        list: Docker's document for each event, oldest first
     """
     # The daemon's own clock, because it waits for `until` to pass, and a stream over SSH cannot be cut short.
     now = _get_client(host).info().get("SystemTime")
-    events = system_events(
+    found = system_events(
         since=since,
         until=now or time.time(),
-        filters={"container": id_or_name, "event": _TELLING_EVENTS},
+        filters=drop_none(container=id_or_name, event=events),
         limit=_EVENTS_READ,
         timeout_seconds=_EVENTS_SECONDS,
         host=host,
     )
-    found: list[ContainerEvent] = []
-    for event in redact_arrival(events, host):
-        at = _written(datetime.fromtimestamp(event["time"], UTC)) or ""
-        entry: ContainerEvent = {"at": at, "event": event.get("Action") or event.get("status") or "unknown"}
-        code = ((event.get("Actor") or {}).get("Attributes") or {}).get("exitCode")
-        if code is not None:
-            entry["exit_code"] = int(code)
-        found.append(entry)
-    return found
+    return redact_arrival(found, host)
 
 
 def container_prune(filters: dict | None = None, host: str | None = None) -> dict:  # noqa: DOC101,DOC103

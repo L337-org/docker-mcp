@@ -24,10 +24,13 @@ The practical mental model for finding your way around:
 │   ├── _call.py           # the one route every call takes, top to bottom (private)
 │   ├── _failures.py       # library failures given a project type, and what to do about each (private)
 │   ├── _fields.py         # `fields` and `full`: which parts of an object a result carries (private)
+│   ├── _list.py           # what every `list` does: filters, counting, more fields for each row (private)
+│   ├── _logs.py           # how every tool shows log lines (private)
 │   ├── _operations.py     # what each operation does to state, and the hosts that refuse it (private)
 │   ├── _output.py         # what a result looks like and how it is published (private)
 │   ├── _rows.py           # the rows of a result: joined over hosts, searched and paged (private)
 │   ├── _together.py       # calls made at the same time, with a limit for each host (private)
+│   ├── _words.py          # how every tool writes sizes, times, ages, IDs and labels (private)
 │   ├── _env.py            # environment-variable lookup with alias support (private)
 │   ├── _hosts.py          # DOCKER_MCP_SERVER_HOSTS registry: label -> pinned daemon URL (private)
 │   ├── _json_text.py      # compact JSON for tool results (private)
@@ -36,6 +39,7 @@ The practical mental model for finding your way around:
 │   ├── backend/           # everything that reaches Docker, one file per Docker feature area; knows nothing about MCP
 │   │   ├── _cli.py        # cross-platform subprocess helper for docker CLI shell-outs (private)
 │   │   ├── _labels.py     # provenance labels stamped on the objects the server creates (private)
+│   │   ├── _log_lines.py  # a log split into its lines, redacted (private)
 │   │   ├── _results.py    # large results: output through a file, search filters, paging from memory (private)
 │   │   ├── _ssh_proxy.py  # paramiko SSH plumbing shared by the CLI-backed tools (private)
 │   │   ├── _utils.py      # shared helpers (drop_none, join_bounded, MAX_PAYLOAD_BYTES) (private)
@@ -57,6 +61,7 @@ The practical mental model for finding your way around:
 │   │   ├── scout.py       # `docker scout` CLI plugin (shells out via _cli.py)
 │   │   ├── docs.py        # Docker's reference documentation pages, over HTTPS (no daemon)
 │   │   └── registry.py    # OCI v2 registries + Docker Hub HTTPS APIs (no daemon)
+│   ├── objects/           # what a client is shown of each kind of Docker object, one module for each
 │   └── tools/             # what the server offers to clients, built on `backend/`
 │       └── containers.py  # the `container` tool
 ├── tests/                 # pytest suite, mirrors `docker_mcp/backend/` and `docker_mcp/tools/`

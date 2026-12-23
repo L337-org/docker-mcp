@@ -9,6 +9,7 @@ import pytest
 from docker_mcp.backend import containers
 from docker_mcp.backend._utils import MAX_PAYLOAD_BYTES
 from docker_mcp.exceptions import ToolInputError
+from docker_mcp.objects import containers as model
 
 FULL_ID = "ab" * 32
 MIB = 1024 * 1024
@@ -33,14 +34,14 @@ def container(client):
 def inspected(client, **parts) -> dict[str, Any]:
     """The summary of an inspect document with these parts."""
     client.containers.get.return_value = MagicMock(attrs={"Id": FULL_ID, "Name": "/web", **parts})
-    return dict(containers.container_inspect("web")["summary"])
+    return dict(model.summary(containers.container_inspect("web")))
 
 
 def listed(client, **entry) -> dict[str, Any]:
     """The row of a list entry with these parts."""
     client.containers.list.return_value = [MagicMock(attrs={"Id": FULL_ID, "Names": ["/web"], **entry})]
-    [row] = containers.container_list()
-    return dict(row)
+    [entry] = containers.container_list()
+    return dict(model.row(entry))
 
 
 def ago(**span):
@@ -50,11 +51,11 @@ def ago(**span):
 # --- inspect -------------------------------------------------------------------------------------
 
 
-def test_inspect_gives_the_summary_and_dockers_own_document(client, container):
-    reading = containers.container_inspect("web")
-    assert reading["raw"] is container.attrs
-    assert reading["summary"]["name"] == "web"
-    assert reading["summary"]["id"] == FULL_ID[:12]
+def test_inspect_gives_dockers_own_document_and_the_summary_is_made_from_it(client, container):
+    document = containers.container_inspect("web")
+    assert document is container.attrs
+    summary = model.summary(document)
+    assert (summary["name"], summary["id"], summary.get("state")) == ("web", FULL_ID[:12], "running")
 
 
 def test_a_running_container_has_no_exit_code_and_a_stopped_one_does(client):
@@ -161,7 +162,7 @@ def test_the_command_is_quoted_as_a_shell_would_need(client):
 def test_the_health_checks_docker_kept_are_given(client):
     log = [{"End": "2026-01-02T03:04:05Z", "ExitCode": 1, "Output": "refused\n"}]
     client.containers.get.return_value = MagicMock(attrs={"Id": FULL_ID, "State": {"Health": {"Log": log}}})
-    checks = containers.container_inspect("web")["health_checks"]
+    checks = model.health_checks(containers.container_inspect("web"))
     assert checks == [{"at": "2026-01-02T03:04:05Z", "exit_code": 1, "output": "refused"}]
 
 
@@ -201,26 +202,6 @@ def test_a_rows_state_is_read_from_dockers_text(client, status, expected):
     assert {key: row[key] for key in ("state_age", "exit_code", "health") if key in row} == expected
 
 
-@pytest.mark.parametrize(
-    ("seconds", "text"),
-    [
-        (0, "Less than a second"),
-        (1, "1 second"),
-        (59, "59 seconds"),
-        (60, "About a minute"),
-        (3599, "59 minutes"),
-        (3600, "About an hour"),
-        (3600 * 47, "47 hours"),
-        (3600 * 48, "2 days"),
-        (86400 * 14, "2 weeks"),
-        (86400 * 60, "2 months"),
-        (86400 * 365 * 2, "2 years"),
-    ],
-)
-def test_an_age_uses_the_words_of_dockers_own_list(seconds, text):
-    assert containers._age(datetime.now(UTC) - timedelta(seconds=seconds)) == text
-
-
 def test_a_port_published_on_ipv4_and_ipv6_is_given_once(client):
     ports = [
         {"IP": "0.0.0.0", "PrivatePort": 80, "PublicPort": 8080, "Type": "tcp"},  # noqa: S104
@@ -252,7 +233,7 @@ def test_a_linked_containers_row_has_its_own_name_and_an_untagged_image_a_short_
 def test_a_row_has_only_the_fields_said_to_be_in_one(client):
     labels = {"com.docker.compose.project": "p", "com.docker.compose.service": "s"}
     row = listed(client, Status="Exited (1) 2 days ago (unhealthy)", State="exited", Image="i", Labels=labels)
-    assert set(row) == set(containers.ROW_FIELDS)
+    assert set(row) == set(model.ROW_FIELDS)
 
 
 # --- logs ----------------------------------------------------------------------------------------
@@ -343,25 +324,23 @@ def test_usage_is_worked_out_as_docker_stats_does(container):
         "pids_stats": {"current": 7},
     }
     reading = containers.container_stats("web")
-    assert reading == {
-        "raw": sample,
-        "usage": {
-            "cpu_percent": 20.0,
-            "memory_used_bytes": 150 * MIB,
-            "memory_used": "150 MiB",
-            "memory_limit_bytes": 500 * MIB,
-            "memory_limit": "500 MiB",
-            "memory_percent": 30.0,
-            "network_received_bytes": 2 * MIB,
-            "network_received": "2 MiB",
-            "network_sent_bytes": 10,
-            "network_sent": "10 B",
-            "disk_read_bytes": 8,
-            "disk_read": "8 B",
-            "disk_written_bytes": 4,
-            "disk_written": "4 B",
-            "processes": 7,
-        },
+    assert reading is sample
+    assert model.usage(sample) == {
+        "cpu_percent": 20.0,
+        "memory_used_bytes": 150 * MIB,
+        "memory_used": "150 MiB",
+        "memory_limit_bytes": 500 * MIB,
+        "memory_limit": "500 MiB",
+        "memory_percent": 30.0,
+        "network_received_bytes": 2 * MIB,
+        "network_received": "2 MiB",
+        "network_sent_bytes": 10,
+        "network_sent": "10 B",
+        "disk_read_bytes": 8,
+        "disk_read": "8 B",
+        "disk_written_bytes": 4,
+        "disk_written": "4 B",
+        "processes": 7,
     }
     # `decode` is only for a stream, and a first sample has no earlier one to compare with.
     container.stats.assert_called_once_with(stream=False)
@@ -372,14 +351,14 @@ def test_memory_on_cgroup_v1_leaves_out_the_cache_docker_stats_does(container):
     container.stats.return_value = {"memory_stats": {"usage": 1000, "limit": 2000, "stats": stats}}
     reading = containers.container_stats("web")
     assert reading is not None
-    assert reading["usage"].get("memory_used_bytes") == 900
+    assert model.usage(reading).get("memory_used_bytes") == 900
 
 
 def test_a_sample_missing_what_a_platform_does_not_report_counts_as_zero(container):
     container.stats.return_value = {}
     reading = containers.container_stats("web")
     assert reading is not None
-    assert {value for value in reading["usage"].values() if not isinstance(value, str)} == {0}
+    assert {value for value in model.usage(reading).values() if not isinstance(value, str)} == {0}
 
 
 def test_a_stopped_container_uses_nothing_and_is_not_sampled(container):
@@ -388,19 +367,15 @@ def test_a_stopped_container_uses_nothing_and_is_not_sampled(container):
     container.stats.assert_not_called()
 
 
-@pytest.mark.parametrize(
-    ("size", "text"), [(0, "0 B"), (1023, "1023 B"), (1024, "1 KiB"), (1536 * MIB, "1.5 GiB"), (2**50, "1024 TiB")]
-)
-def test_sizes_are_readable(size, text):
-    assert containers.readable_size(size) == text
-
-
 # --- top, diff, events ---------------------------------------------------------------------------
 
 
 def test_each_process_is_named_by_its_columns(container):
     container.top.return_value = {"Titles": ["PID", "CMD"], "Processes": [["1", "sh"], ["7", "sleep"]]}
-    assert containers.container_top("web", "aux") == [{"PID": "1", "CMD": "sh"}, {"PID": "7", "CMD": "sleep"}]
+    assert model.processes(containers.container_top("web", "aux")) == [
+        {"PID": "1", "CMD": "sh"},
+        {"PID": "7", "CMD": "sleep"},
+    ]
     container.top.assert_called_once_with(ps_args="aux")
 
 
@@ -412,7 +387,7 @@ def test_a_stopped_container_has_no_processes_to_list(container):
 
 def test_changes_are_words(container):
     container.diff.return_value = [{"Kind": 0, "Path": "/a"}, {"Kind": 1, "Path": "/b"}, {"Kind": 2, "Path": "/c"}]
-    assert containers.container_diff("web") == [("changed", "/a"), ("added", "/b"), ("deleted", "/c")]
+    assert model.changes(containers.container_diff("web")) == ["changed /a", "added /b", "deleted /c"]
     container.diff.return_value = None
     assert containers.container_diff("web") == []
 
@@ -424,7 +399,7 @@ def test_events_are_read_up_to_the_daemons_own_time_and_only_the_telling_ones(cl
         {"time": 1767323046, "status": "start"},
     ]
     with patch("docker_mcp.backend.containers.system_events", return_value=events) as read:
-        assert containers.container_events("web", "2026-01-01T00:00:00Z") == [
+        assert model.events(containers.container_events("web", "2026-01-01T00:00:00Z", model.TELLING_EVENTS)) == [
             {"at": "2026-01-02T03:04:05Z", "event": "die", "exit_code": 3},
             {"at": "2026-01-02T03:04:06Z", "event": "start"},
         ]

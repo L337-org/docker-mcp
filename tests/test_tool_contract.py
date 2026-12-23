@@ -4,6 +4,7 @@ Each test runs over the tools with actions, called as a client calls them.  `EXA
 each action, so a tool or an action added without one fails here.
 """
 
+import ast
 import asyncio
 import json
 import logging
@@ -19,12 +20,12 @@ from mcp import Client
 from mcp.server.mcpserver.exceptions import ToolError
 from mcp.types import CallToolResult
 
-from docker_mcp import _hosts, server
+from docker_mcp import _fields, _hosts, _list, server
 from docker_mcp._actions import ROW_PARAMETERS, Tool
 from docker_mcp._operations import Effect
 from docker_mcp.exceptions import RemoteFailureError
 from docker_mcp.redaction import settings, wire
-from tests.conftest import docker_clients
+from tests.conftest import _REPO_ROOT, docker_clients, repository_files
 from tests.stand_in import TOOLS as STAND_INS
 from tests.test_container_tool import Docker, daemon, daemons, made  # noqa: F401 - fixtures
 
@@ -75,7 +76,9 @@ def test_every_tool_has_what_docker_sends_it_here():
 
 def test_the_actions_a_tool_advertises_are_those_it_declares(advertised):
     for name, tool in OFFERED.items():
-        assert advertised[name].input_schema["properties"]["action"]["enum"] == list(tool.actions)
+        given = advertised[name].input_schema["properties"]["action"]
+        # One action alone is given as a constant.
+        assert (given.get("enum") or [given["const"]]) == list(tool.actions)
 
 
 def test_every_parameter_belongs_to_an_action_and_every_action_to_the_tool(advertised):
@@ -110,6 +113,33 @@ def test_schemas_refuse_what_is_not_in_them_and_are_objects(advertised):
         assert schema["type"] == "object"
         for definition in schema["$defs"].values():
             assert definition["additionalProperties"] is False
+
+
+# --- what tools share is in one place ---------------------------------------------------------------
+
+SHARED = {"label": _list.Label, "project": _list.Project, "filters": _list.Filters, "fields": _fields.Fields}
+
+
+def test_a_parameter_every_tool_has_is_the_shared_one():
+    for name, tool in OFFERED.items():
+        for action in tool.actions.values():
+            for parameter in SHARED.keys() & action.takes.keys():
+                assert action.takes[parameter].annotation == SHARED[parameter], (
+                    f"`{parameter}` of `{name}` is described again; take it from `_list.py` or `_fields.py`"
+                )
+
+
+def test_no_tool_takes_anything_from_another():
+    """What two tools need belongs to neither: an object's shape in `objects/`, the rest in a shared module."""
+    paths = [path for path in repository_files("docker_mcp/tools/*.py") if not path.endswith("__init__.py")]
+    assert paths
+    for path in paths:
+        for node in ast.walk(ast.parse((_REPO_ROOT / path).read_text(encoding="utf-8"))):
+            modules = [alias.name for alias in node.names] if isinstance(node, ast.Import) else []
+            if isinstance(node, ast.ImportFrom):
+                modules = [node.module or "", *(f"{node.module}.{alias.name}" for alias in node.names)]
+                assert not node.level, f"{path}: a relative import"
+            assert not [module for module in modules if module.startswith("docker_mcp.tools")], path
 
 
 # --- arguments --------------------------------------------------------------------------------------

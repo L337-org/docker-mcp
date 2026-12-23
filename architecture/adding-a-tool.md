@@ -27,10 +27,10 @@ of that works, change the shared module, once.
 
 ## Steps
 
-1. **Back end** (`docker_mcp/backend/<domain>.py`): a function for each read or change, returning plain data
-   and raising the project's exceptions.  Give a summary the fields that are useful, leaving out defaults,
-   and Docker's own document beside it under `raw`.  Its docstring is for whoever writes the tool.  Changing what
-   an existing one returns means moving its tests, and any entry for it in `tests/test_naming.py`.
+1. **Back end** (`docker_mcp/backend/<domain>.py`): thin.  A function for each call to Docker, returning what Docker
+   said and raising the project's exceptions.  Most exist already.  It decides nothing about what a client sees, so
+   any tool can use it.  Its docstring is for whoever writes the tool.  Changing what an existing one returns means
+   moving its tests, and any entry for it in `tests/test_naming.py`.
 
    **Redact what Docker sends as it arrives**: pass it through `redact_arrival`, or lines of text through
    `redact_arriving_lines`, before cutting, joining, quoting or splitting it, or turning it into an error's text.
@@ -38,18 +38,22 @@ of that works, change the shared module, once.
 
    **A docker command that exits non-zero is an error**: raise it with `raise_on_cli_failure`, whose text carries the
    exit code and all the output.  A result has no `returncode`.
-2. **What it does to state**: an entry in `OPERATIONS` (`docker_mcp/_operations.py`) for each action, named
+2. **The object** (`docker_mcp/objects/<object>s.py`): what a client is shown of one, made from what the back end
+   returns: its shape, and the function that makes its summary.  Give it the fields that are useful and leave out
+   defaults.  It is here and not in the tool because several tools show the same object, and each must show it alike.
+   `docker_mcp/objects/containers.py` is the example.
+3. **What it does to state**: an entry in `OPERATIONS` (`docker_mcp/_operations.py`) for each action, named
    `<object>_<action>`: `remove` of `container_write` is `container_remove`.  The guard, the switches and the tables
    in `docker_mcp/redaction/` all go by that name, so an action named like the back-end operation it calls has its
    rules already, as long as its parameters keep their names too: which files are searched and which arguments may
    hold a marker go by those.  One that saves files, returns bytes or needs no Docker is also listed in
    `docker_mcp/redaction/wire.py`.
-3. **Shapes** (`docker_mcp/tools/<domain>.py`): a `TypedDict` for each action's result, extending `Result`, or
+4. **Shapes** (`docker_mcp/tools/<domain>.py`): a `TypedDict` for each action's result, extending `Result`, or
    `Rows` where it is a list of things.  These are the published schema, so describe a key only where its name
    does not say enough.  Mark the class `# noqa: DOC601,DOC603`.  A key whose value can be empty is
    `NotRequired`, since empty values are dropped.  Rows that are joined from several hosts are dicts whose shape has
    `host: NotRequired[str]`.
-4. **A function for each action**, decorated `@action()`, or `@action(rows="<key>")` where the result is a list of
+5. **A function for each action**, decorated `@action()`, or `@action(rows="<key>")` where the result is a list of
    things under that key.  The function is all there is to declare:
    - its parameters are what the action accepts, and those without a default are needed.  Describe one in its
      annotation, with `Field`, and only where the name, type and default do not say it.  A parameter several actions
@@ -62,21 +66,21 @@ of that works, change the shared module, once.
 
    With `rows`, a client can also give `match`, `regex`, `limit` and `cursor`, and with `in_time_order=True`,
    `context`.  Take `match` only where the action itself does something different for a search.
-5. **`register(Tool(...))`**: the name, what the tool is for, its actions, which parameter names the object
+6. **`register(Tool(...))`**: the name, what the tool is for, its actions, which parameter names the object
    (`target`) and how to find the right name (`not_found`).  Everything else follows from the actions: a tool that
    changes nothing can be asked about several hosts at once, and an action whose rows are not about one object gives
    one list for all of them.
-6. **`docker_mcp/server.py`**: make the domain's line in `_DOMAIN_BLURBS` say what its tools are for, without
+7. **`docker_mcp/server.py`**: make the domain's line in `_DOMAIN_BLURBS` say what its tools are for, without
    listing their actions.
-7. **`docker_mcp/tools/__init__.py`**: import the module.
-8. **Tests**: in `tests/test_tool_contract.py`, a working call for each action in `EXAMPLES`, and in `SENT` what
+8. **`docker_mcp/tools/__init__.py`**: import the module.
+9. **Tests**: in `tests/test_tool_contract.py`, a working call for each action in `EXAMPLES`, and in `SENT` what
    Docker sends the tool, so that a secret is planted in all of it; that then holds the tool to everything above.
    Add it to the tools `tests/test_server.py` says are offered.  Its own behaviour in `tests/test_<name>_tool.py`,
    called through the `ask` fixture as a client would; and every action against a real daemon, locally and over SSH,
    in `tests/integration/`.
-9. **Sizes**: raise the ceilings in `tests/test_surface_budget.py` to what the tool measures plus about two per
+10. **Sizes**: raise the ceilings in `tests/test_surface_budget.py` to what the tool measures plus about two per
    cent, and add its default results there, on objects of ordinary size.
-10. **`README.md`**, if what an agent can do has changed.
+11. **`README.md`**, if what an agent can do has changed.
 
 ## Names that mean the same on every tool
 
@@ -89,6 +93,20 @@ Use these where they apply, and explain them nowhere else: the server's instruct
 | `limit`, `cursor` | Paging |
 | `since`, `until` | `10m` for ten minutes ago, RFC 3339, or a unix time |
 | `host` | One label; several, or `*` for all, where the tool allows it |
+
+## What every tool shares
+
+Look here before writing a helper in a tool.  What two tools need goes in one of these, or in the object's module;
+`tests/test_tool_contract.py` fails if a tool imports from another or describes a shared parameter again.
+
+| Module | What it has |
+|---|---|
+| `docker_mcp/_list.py` | For a `list`: the `label`, `project` and `filters` parameters, `engine_filters`, `count_by`, and `with_fields` for more of each row |
+| `docker_mcp/_fields.py` | The `fields` parameter, the names it accepts, and `select` |
+| `docker_mcp/_logs.py` | For log lines: the `Logs` shape, `shown`, `errors_marked` and `shortened` |
+| `docker_mcp/backend/_log_lines.py` | For the back end: a log split into lines, redacted, with whether there are earlier ones |
+| `docker_mcp/_words.py` | Sizes, times, ages, short IDs, and what an object's labels say it belongs to |
+| `docker_mcp/_together.py` | Several calls to one host at the same time |
 
 ## What the shared code does with a result
 

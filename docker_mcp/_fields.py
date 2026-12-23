@@ -9,6 +9,8 @@ from docker_mcp.exceptions import ToolInputError
 
 # Given where the object has them, so a row can be told from its neighbours.
 IDENTITY = ("name", "id")
+# The type of the `fields` parameter.
+Fields = list[str] | None
 _MISSING = object()
 
 
@@ -17,18 +19,30 @@ def _looks_raw(field: str) -> bool:
     return "." in field or field[:1].isupper()
 
 
-def refuse_unknown_summary_fields(fields: Iterable[str], known: Iterable[str]) -> None:
+def summary_fields(shape: type) -> tuple[str, ...]:
+    """The names `fields` accepts for an object, from the shape of its summary.
+
+    Args:
+        shape: the summary's `TypedDict`
+
+    Returns:
+        tuple: its keys, without those that are about the result rather than the object
+    """
+    return tuple(key for key in shape.__annotations__ if key not in ("host", RAW))
+
+
+def refuse_unknown_summary_fields(fields: Iterable[str] | None, known: Iterable[str]) -> None:
     """Refuse a field that is neither in the summary nor a path, before anything is read.
 
     Args:
-        fields: the fields asked for
+        fields: the fields asked for, or None
         known: the summary's fields
 
     Raises:
         ToolInputError: a field is neither
     """
     known = list(known)
-    for field in fields:
+    for field in fields or ():
         if field in known or _looks_raw(field):
             continue
         near = closest(field, known)

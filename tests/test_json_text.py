@@ -130,7 +130,7 @@ def test_a_result_from_a_redacted_host_is_compact_and_redacted(_redacted_prod):
         result = _call("container_inspect", {"id_or_name": "web", "host": "prod"})
     [text] = _texts(result)
     _assert_compact(text)
-    assert secret not in json.loads(text)["raw"]["raw"]["Config"]["Env"][0]
+    assert secret not in json.loads(text)["raw"]["Config"]["Env"][0]
 
 
 # ---------- the source ----------

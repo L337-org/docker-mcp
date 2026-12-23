@@ -82,8 +82,8 @@ def test_system_wait_container_log_match_real(log_emitting_container):
 
 def test_run_container_stamps_provenance_and_the_label_finds_it(healthy_container):
     matched = container_list({"label": ["docker-mcp-server.managed=true"]})
-    assert healthy_container in [container["name"] for container in matched]
-    labels = container_inspect(healthy_container)["summary"].get("labels", {})
+    assert f"/{healthy_container}" in [name for container in matched for name in container["Names"]]
+    labels = container_inspect(healthy_container)["Config"]["Labels"]
     assert labels["docker-mcp-server.managed"] == "true"
     assert labels["docker-mcp-server.tool"] == "container_run"
 
@@ -130,7 +130,7 @@ def test_a_one_shot_container_run_that_outlives_timeout_seconds_is_left_running(
         )
         assert (result["timed_out"], result["exit_code"], result["removed"]) == (True, None, False)
         assert result["stdout"].strip() == "started"
-        assert container_list({"name": name})[0].get("state") == "running"
+        assert container_list({"name": name})[0]["State"] == "running"
     finally:
         container_remove(name, force=True)
 

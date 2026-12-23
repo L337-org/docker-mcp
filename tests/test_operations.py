@@ -17,9 +17,6 @@ from tests.stand_in import TOOLS as STAND_INS
 # Public functions of the back end that are not an operation on Docker a tool would offer, each with what it is.
 _NOT_OPERATIONS = {
     "containers.container_events": "part of what the `container` tool reads to diagnose one",
-    "containers.is_running": "says whether a row is of a running container",
-    "containers.readable_size": "words a size",
-    "containers.short_id": "shortens an id",
     "docs.enabled_sections": "says which sections to offer",
     "docs.fetch_section": "fetches a documentation page, and reaches no daemon",
     "docs.section_url": "a lookup `fetch_section` uses",

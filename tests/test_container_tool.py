@@ -7,7 +7,6 @@ import pytest
 
 from docker_mcp import _rows
 from docker_mcp.exceptions import RedactionResetError
-from docker_mcp.tools import containers as tool
 from tests.conftest import docker_clients
 
 HOSTS = "dev=ssh://dev, prod=ssh://prod"
@@ -360,24 +359,6 @@ def test_diagnose_says_when_the_log_has_more(daemon, read):
 def test_diagnose_shortens_a_long_line_and_says_by_how_much(daemon, read):
     daemon.found["web"].logs.side_effect = lambda **_: iter([b"x" * 600])
     assert read("diagnose", container="web")["lines"] == ["x" * 500 + "... (100 more characters)"]
-
-
-@pytest.mark.parametrize(
-    ("line", "error"),
-    [
-        ("ERROR: x", True),
-        ("level=error msg", True),
-        ("panic: runtime", True),
-        ("requests.ConnectionError: x", True),
-        ("Task failed", True),
-        ("0 errors", True),
-        ("terror", False),
-        ("failover ready", False),
-        ("GET /health 200", False),
-    ],
-)
-def test_lines_that_look_like_errors_are_marked(line, error):
-    assert tool._marked([line]) == [{"error": line} if error else line]
 
 
 # --- several hosts -------------------------------------------------------------------------------

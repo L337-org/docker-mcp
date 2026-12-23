@@ -30,8 +30,8 @@ Read the linked file before judging a substantive change to that area.
 
 | Area | Read | Watch for |
 |---|---|---|
-| `docker_mcp/backend/` | [architecture/server.md](architecture/server.md) | an import of `docker_mcp.server`, `docker_mcp.tools` or `mcp`; a read of Docker that reshapes its answer before `redact_arrival`; an operation with no `OPERATIONS` entry |
-| `docker_mcp/tools/`, `_actions.py`, `_call.py`, `_operations.py`, `_rows.py`, `_output.py`, `_fields.py` | [architecture/adding-a-tool.md](architecture/adding-a-tool.md) | a tool that writes JSON, pages, searches or names its host itself; a refused argument whose value is repeated; a step of a call added anywhere but in `Route` |
+| `docker_mcp/backend/` | [architecture/server.md](architecture/server.md) | an import of `docker_mcp.server`, `docker_mcp.tools` or `mcp`; a read of Docker that reshapes its answer before `redact_arrival`, or that shapes it for a client at all, which `docker_mcp/objects/` does; an operation with no `OPERATIONS` entry |
+| `docker_mcp/tools/`, `docker_mcp/objects/`, `_list.py`, `_logs.py`, `_words.py`, `_actions.py`, `_call.py`, `_operations.py`, `_rows.py`, `_output.py`, `_fields.py` | [architecture/adding-a-tool.md](architecture/adding-a-tool.md) | a tool that writes JSON, pages, searches or names its host itself; a refused argument whose value is repeated; a step of a call added anywhere but in `Route` |
 | `server.py`, `docker_mcp/tools/` | [architecture/server.md](architecture/server.md) | `_slim_schema` or `_apply_host_schema` changing validation rather than display; a disabled capability registered-then-refusing instead of absent |
 | `_hosts.py`, host selection | [architecture/hosts.md](architecture/hosts.md) | `use_context=False` dropped; `system_reconnect` gaining the ability to retarget an arbitrary URL; a write path that no longer requires an explicit `host` in multi-host mode |
 | `docker_mcp/redaction/`, the `redact` host option | [architecture/redaction.md](architecture/redaction.md) | `Host.redact` read directly instead of `settings.redacts` / `settings.host_redacted` (misses the global switch); a malformed setting accepted rather than failing at startup; a setting's error message repeating the value it was given |
@@ -223,7 +223,8 @@ discovery layers. Four cleanup rounds have chased the same failure.
   (`ALWAYS_ON_DOMAINS` in `server.py`); naming either in `DOCKER_MCP_SERVER_DISABLE` is reported as ignored,
   not silently dropped.
 - Every new `docker_mcp/tools/` file must be imported in `docker_mcp/tools/__init__.py` (private `_*.py` helpers excluded).
-- The back end never imports `mcp`, `docker_mcp.server` or `docker_mcp.tools` (`tests/test_backend.py`).
+- The back end never imports `mcp`, `docker_mcp.server`, `docker_mcp.objects` or `docker_mcp.tools`
+  (`tests/test_backend.py`).  It is thin: it returns what Docker said, and `docker_mcp/objects/` says what is shown.
 - Every new `docker_mcp/backend/<module>.py` must have a matching `tests/test_<module>.py`.
   `docs.py` is the exception: its tests are in `tests/test_backend_docs.py`, because `tests/test_docs.py`
   checks the documentation.

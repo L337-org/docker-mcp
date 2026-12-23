@@ -67,13 +67,15 @@ never be added, because `docker.errors.APIError` is an `OSError` via `requests` 
 wholesale. A test asserts the ordering against
 the installed SDK rather than trusting the hierarchy to stay put.
 
-## Two layers: `docker_mcp/backend/` and `docker_mcp/tools/`
+## Two layers: the back end, and what is built on it
 
 **The back end does everything that reaches Docker**, through docker-py, the CLI, SSH or a registry, and knows
-nothing about MCP: it returns data and raises the project's own exceptions.  **The tools decide what a client
-is offered and told.**  Dependencies run one way, from the tools to the back end.  What a function needs to know
+nothing about MCP: it returns what Docker said and raises the project's own exceptions.  It is thin, so that several
+tools can use one function.  **The front end decides what a client is offered and told**: `docker_mcp/objects/` says
+what is shown of each kind of object, once for every tool that shows one, and `docker_mcp/tools/` has the tools.
+Dependencies run one way, from the tools to the objects to the back end.  What a function needs to know
 from above, such as the configuration warnings `startup_preflight` prints, is passed in.
-`tests/test_backend.py` holds this: it imports every back-end module with MCP, the server and the tools blocked,
+`tests/test_backend.py` holds this: it imports every back-end module with MCP, the server, the objects and the tools blocked,
 and fails on an import of them inside a function.
 
 A back-end function no tool calls may carry a tool's description as its docstring, as the starting point for the
