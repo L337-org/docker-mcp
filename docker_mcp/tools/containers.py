@@ -2,7 +2,7 @@
 
 import functools
 import re
-from typing import Annotated, Any, NotRequired
+from typing import Annotated, Any, NotRequired, TypedDict
 
 from pydantic import Field
 
@@ -47,12 +47,28 @@ class OneContainer(Result):  # noqa: DOC601,DOC603
     container: Container
 
 
+class ContainerUsage(TypedDict):  # noqa: DOC601,DOC603
+    """What one of several containers is using."""
+
+    host: NotRequired[str]
+    name: str
+    id: str
+    usage: NotRequired[Usage]
+    raw: NotRequired[dict[str, Any]]
+
+
 class Stats(Result):  # noqa: DOC601,DOC603
     """What a container is using."""
 
     running: Annotated[bool, Field(description="False when it is not running, and so uses nothing")]
     usage: NotRequired[Usage]
     raw: NotRequired[dict[str, Any]]
+
+
+class StatsOfAll(Rows):  # noqa: DOC601,DOC603
+    """What every running container is using."""
+
+    containers: Annotated[list[ContainerUsage], Field(description="Most memory first")]
 
 
 class Processes(Rows):  # noqa: DOC601,DOC603
@@ -71,6 +87,7 @@ class Diagnosis(Result):  # noqa: DOC601,DOC603
     """What explains a container's state."""
 
     container: Container
+    no_mounts: NotRequired[Annotated[bool, Field(description="Present when nothing is mounted in it")]]
     health_checks: NotRequired[Annotated[list[HealthCheck], Field(description="The last few, oldest first")]]
     events: NotRequired[Annotated[list[ContainerEvent], Field(description="Oldest first")]]
     earlier_events: NotRequired[
@@ -181,9 +198,40 @@ def _logs(  # noqa: DOC101,DOC103,DOC201
     return shown(reading, timestamps, mark_stderr=stream is None)
 
 
-@action()
-def _stats(host: str | None, container: _Name, full: bool = False) -> Stats:  # noqa: DOC101,DOC103,DOC201
-    """CPU, memory, network and disk use now; takes a second or two."""
+def _stats_of_all(host: str | None, full: bool) -> StatsOfAll:
+    rows = [row for row in map(model.row, backend.container_list(None, host=host)) if model.is_running(row)]
+    samples, failures = on_host(
+        {at: functools.partial(backend.container_stats, row["id"], host=host) for at, row in enumerate(rows)},
+        host,
+        ANTICIPATED,
+    )
+    unavailable = {rows[at]["name"]: explain(exc) for at, exc in failures.items()}
+    found: list[tuple[int, ContainerUsage]] = []
+    for at, sample in samples.items():
+        if sample is None:
+            unavailable[rows[at]["name"]] = "not running when it was read"
+            continue
+        usage = model.usage(sample)
+        shown: ContainerUsage = {"name": rows[at]["name"], "id": rows[at]["id"]}
+        if full:
+            shown["raw"] = sample
+        else:
+            shown["usage"] = usage
+        found.append((usage.get("memory_used_bytes", 0), shown))
+    found.sort(key=lambda pair: pair[0], reverse=True)
+    return StatsOfAll(containers=[shown for _, shown in found], **drop_none(unavailable=unavailable or None))
+
+
+@action(rows="containers")
+def _stats(  # noqa: DOC101,DOC103,DOC201
+    host: str | None, container: _Name | None = None, full: bool = False
+) -> Stats | StatsOfAll:
+    """
+    CPU, memory, network and disk use now: of one container, or of every running one, most memory first.  Takes a
+    second or two, and longer for many.
+    """
+    if container is None:
+        return _stats_of_all(host, full)
     sample = backend.container_stats(container, host=host)
     if sample is None:
         return Stats(running=False)
@@ -238,6 +286,8 @@ def _diagnose(host: str | None, container: _Name) -> Diagnosis:  # noqa: DOC101,
     return Diagnosis(
         container=summary,
         **drop_none(
+            # Said outright: agents took its absence from the summary to be something still to check.
+            no_mounts=None if summary.get("mounts") else True,
             health_checks=checks or None,
             events=events[-_DIAGNOSE_EVENTS:] or None,
             earlier_events=True if "events" in parts and not whole else None,

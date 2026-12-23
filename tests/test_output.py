@@ -29,7 +29,7 @@ def test_a_result_that_does_not_fit_its_shape_is_a_failure_that_shows_no_value(a
     answering("stats", {"running": "hunter2"})
     result = ask("container", action="stats", container="web")
     assert result.is_error
-    assert "at running" in result.content[0].text
+    assert "at Stats.running" in result.content[0].text
     assert "tell the user" in result.content[0].text
     assert "hunter2" not in result.content[0].text
 

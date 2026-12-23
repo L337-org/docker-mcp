@@ -184,10 +184,18 @@ def test_a_tool_that_acts_on_something_says_how_to_find_it():
         assert not tool.target or tool.not_found, name
 
 
+def _shapes(action):
+    """The keys of each shape an action's result can have; one that takes a name or none has two."""
+    return [typing.get_type_hints(shape) for shape in typing.get_args(action.result) or (action.result,)]
+
+
 def test_what_several_hosts_join_can_be_joined():
     for name, tool in OFFERED.items():
         for action_name, action in tool.actions.items():
-            kinds = typing.get_type_hints(action.result) if tool.joins(action_name) else {}
+            if not tool.joins(action_name):
+                continue
+            # The shape for one named object has no rows and is not joined.
+            [kinds] = [shape for shape in _shapes(action) if action.rows in shape]
             for key in kinds.keys() - {"host", "next_cursor"}:
                 assert (typing.get_origin(kinds[key]) or kinds[key]) in (int, list, dict), (name, key)
             if action.rows and tool.joins(action_name):
@@ -198,7 +206,7 @@ def test_what_several_hosts_join_can_be_joined():
 def test_a_failed_command_is_an_error_not_a_result():
     for name, tool in OFFERED.items():
         for action_name, action in tool.actions.items():
-            assert "returncode" not in typing.get_type_hints(action.result), f"{name} {action_name}: raise instead"
+            assert not any("returncode" in shape for shape in _shapes(action)), f"{name} {action_name}: raise instead"
 
 
 # --- failures ---------------------------------------------------------------------------------------

@@ -323,6 +323,36 @@ def test_stats_top_and_diff(daemon, read):
     assert read("diff", container="web") == {"changes": ["added /new"]}
 
 
+def test_stats_of_every_running_container_start_with_the_most_memory(daemon, read):
+    daemon.found["db"].stats.return_value = {"memory_stats": {"usage": 4096, "limit": 4096}}
+    found = read("stats")
+    assert [(row["name"], row["usage"]["memory_used"]) for row in found["containers"]] == [
+        ("db", "4 KiB"),
+        ("web", "2 KiB"),
+    ]
+    assert not {"running", "usage", "unavailable"} & set(found)
+    daemon.found["job"].stats.assert_not_called()
+    assert read("stats", full=True)["containers"][0]["raw"] == daemon.found["db"].stats()
+    assert names(read("stats", limit=1)) == ["db"]
+    assert names(read("stats", match="web")) == ["web"]
+
+
+def test_stats_say_which_containers_could_not_be_read(daemon, read):
+    daemon.found["web"].stats.side_effect = docker.errors.APIError("no such cgroup")
+    # Listed as running, and stopped before its turn came.
+    daemon.found["db"].attrs["State"]["Status"] = "exited"
+    found = read("stats")
+    assert found["containers"] == []
+    assert found["unavailable"]["web"].startswith("no such cgroup")
+    assert found["unavailable"]["db"] == "not running when it was read"
+
+
+def test_what_chooses_rows_is_refused_for_one_container(daemon, refused):
+    message = refused("stats", container="web", limit=1)
+    assert "gives no rows for one `container`, so leave out `limit`" in message
+    daemon.found["web"].stats.assert_not_called()
+
+
 # --- diagnose ------------------------------------------------------------------------------------
 
 
@@ -335,7 +365,12 @@ def test_diagnose_brings_everything_together(daemon, read):
     assert [event["event"] for event in found["events"]] == ["create", "start", "start"]
     assert found["lines"] == ["ready", {"error": "stderr: Error: boom"}]
     assert found["usage"]["memory_percent"] == 50.0
-    assert not {"unavailable", "earlier_events", "earlier_lines"} & set(found)
+    assert not {"unavailable", "earlier_events", "earlier_lines", "no_mounts"} & set(found)
+
+
+def test_diagnose_says_when_nothing_is_mounted(daemon, read):
+    daemon.found["web"].attrs["Mounts"] = []
+    assert read("diagnose", container="web")["no_mounts"] is True
 
 
 @pytest.mark.parametrize("events", [[], [{"time": 1, "Action": "start"}], [{"time": 1, "Action": "create"}] * 21])
@@ -433,6 +468,15 @@ def test_every_other_action_gives_each_host_apart_and_names_one_without_the_cont
     found = read(action, container="api", host="*")
     assert [result["host"] for result in found["results"]] == ["prod"]
     assert "Not Found" in found["unavailable"]["dev"]
+
+
+def test_stats_of_several_hosts_are_one_list(daemons, read):
+    found = read("stats", host="*")
+    assert [(row["host"], row["name"]) for row in found["containers"]] == [
+        ("dev", "web"),
+        ("prod", "web"),
+        ("prod", "api"),
+    ]
 
 
 def test_counts_are_kept_apart_by_host(daemons, read):

@@ -91,6 +91,8 @@ def test_stats_top_and_diff(read, running):
     stats = read("stats", container=running)
     assert stats["running"] is True
     assert stats["usage"]["memory_limit"] == "64 MiB"
+    [row] = read("stats", match=running)["containers"]
+    assert row["usage"]["memory_limit"] == "64 MiB"
     assert any("sleep 300" in str(process) for process in read("top", container=running)["processes"])
     assert "added /made" in read("diff", container=running)["changes"]
 
@@ -98,6 +100,7 @@ def test_stats_top_and_diff(read, running):
 def test_diagnose(read, running):
     found = read("diagnose", container=running)
     assert "unavailable" not in found
+    assert found["no_mounts"] is True
     assert found["container"]["health"] == "unhealthy"
     assert found["health_checks"][-1]["output"] == "refused"
     assert {"create", "start", "health_status: unhealthy"} <= {event["event"] for event in found["events"]}

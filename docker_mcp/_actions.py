@@ -345,6 +345,11 @@ def _refuse_for_action(tool: Tool, model: type[BaseModel], arguments: Mapping[st
         )
     if COUNT in given and (unused := given & _OF_ROWS):
         raise ToolInputError(f"`{COUNT}` gives no rows, so leave out {names(sorted(unused))}. Nothing was run.")
+    if action.rows and tool.target in given - action.needs and (unused := given & ROW_PARAMETERS.keys()):
+        raise ToolInputError(
+            f'action "{name}" gives no rows for one `{tool.target}`, so leave out {names(sorted(unused))}, or '
+            f"`{tool.target}` for all of them. Nothing was run."
+        )
     for key in sorted(action.needs - given - {HOST}):
         raise ToolInputError(f'action "{name}" needs `{key}`. Nothing was run.')
 
