@@ -159,21 +159,20 @@ end:
   model usage (`--model`, `--budget` per request), so run it after a change to what the agent is told
   or refused, not routinely.
 
-All three run against a throwaway dind daemon; `sweep` alone can take `--docker-host`.  Run `sweep` and
+All three drive the 2.x tools, so run them from the 2.3.1 tag.  They run against a throwaway dind daemon; `sweep` alone can take `--docker-host`.  Run `sweep` and
 `cost` after a change to the rules, the harvest or the wire, and correct `REDACTION.md` from their
 output; the script reports only and is not a CI gate.  It never prints a replaced value, since on a
 real daemon one may be a real credential.
 
 ## Where the settings surface
 
-- `server._switch_report()` merges `settings.report()` into the `switches` that `tool_list` and the
-  tool catalog return, so both show the same thing.
-- `host_list` and the startup roster of other hosts report `redact` per host from `settings.redacts`,
+- `settings.report()` gives the effective settings, for a tool to report.
+- The startup roster of other hosts reports `redact` per host from `settings.redacts`,
   the global switch or the host's own option.  `Host.redact` is the per-host option only; never read
   it directly to decide whether a call is redacted.
 - `server.configuration_warnings()` joins `settings.startup_warnings(readonly=READONLY)` to the
-  `DOCKER_MCP_SERVER_DISABLE` warnings, so they reach stderr at startup, `tool_list` and the
-  instructions pointer together.  READONLY is passed in rather than read, so the settings module never
+  `DOCKER_MCP_SERVER_DISABLE` warnings, so they reach stderr at startup, and the
+  instructions point the agent at them.  READONLY is passed in rather than read, so the settings module never
   imports `server.py`.  The warnings are judged per redacted host, because per-host `ro` removes exec
   and the file-writing tools just as READONLY does.
 
@@ -241,8 +240,8 @@ Each is a single table, so adding a case is a one-line change plus its test.
 1. A tool that takes `host` needs nothing more.  A tool that reaches no daemon and takes no `host` goes in
    `NO_DAEMON_TOOLS` in `docker_mcp/redaction/wire.py`; the classification test fails until it is there.
 2. A tool returning raw bytes in band goes in `BYTE_TOOLS`.
-   A tool writing daemon output to a file on the server host goes in `FILE_TOOLS`.  Both feed the
-   `host_list` notes, and the lists in `REDACTION.md` are held to them by tests in
+   A tool writing daemon output to a file on the server host goes in `FILE_TOOLS`.  The lists in
+   `REDACTION.md` are held to them by tests in
    `tests/test_redaction_wire.py`.
 3. A resource passes `scope=` to `@resource()`: `HOST_ARGUMENT` for `{host}` in the URI, `DEFAULT_HOST`
    for daemon data with no host in the URI, `NO_DAEMON` otherwise.
@@ -296,6 +295,5 @@ Each is a single table, so adding a case is a one-line change plus its test.
 1. Add the option to `_apply_bracket` in `docker_mcp/_hosts.py`, and a field to `_Options` and `Host`.
 2. Pass it through in `_make_host`, and add it to the unknown-option message.
 3. Add parsing cases to `tests/test_hosts.py`, in both the one-bracket and one-per-bracket forms.
-4. Report it in `host_list`, and add it to the flag list in the `docker-mcp://hosts` resource's
-   description (`get_hosts_resource` in `docker_mcp/tools/resources.py`), which repeats the field set.
+4. Report it wherever a tool lists the hosts.
 5. Update the grammar in [hosts.md](hosts.md) and the README.

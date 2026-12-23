@@ -1,6 +1,6 @@
 from unittest.mock import patch
 
-from docker_mcp.tools._labels import (
+from docker_mcp.backend._labels import (
     DISABLE_ENV,
     LABEL_PREFIX,
     MANAGED_FILTER,

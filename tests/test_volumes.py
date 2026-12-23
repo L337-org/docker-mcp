@@ -1,10 +1,10 @@
 from unittest.mock import MagicMock, patch
 
-from docker_mcp.tools.volumes import volume_create, volume_inspect, volume_list, volume_prune, volume_remove
+from docker_mcp.backend.volumes import volume_create, volume_inspect, volume_list, volume_prune, volume_remove
 
 
 def _patch():
-    return patch("docker_mcp.tools.volumes._get_client")
+    return patch("docker_mcp.backend.volumes._get_client")
 
 
 def test_volume_create():

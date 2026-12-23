@@ -25,41 +25,41 @@ The practical mental model for finding your way around:
 │   ├── _json_text.py      # compact JSON for tool results and resource bodies (private)
 │   ├── exceptions.py      # the project's exception types
 │   ├── redaction/         # opt-in credential redaction of what the server returns; not access control (see REDACTION.md)
-│   └── tools/             # one file per Docker SDK domain or CLI/registry feature
-│       ├── _cli.py        # cross-platform subprocess helper for docker CLI shell-outs (private)
-│       ├── _labels.py     # provenance labels stamped on the objects the server creates (private)
-│       ├── _results.py    # large results: output through a file, search filters, paging from memory (private)
-│       ├── _ssh_proxy.py  # paramiko SSH plumbing shared by the CLI-backed tools (private)
-│       ├── _utils.py      # shared helpers (drop_none, join_bounded, MAX_PAYLOAD_BYTES) (private)
-│       ├── system.py      # DockerClient connection + lazy `_get_client()` helper
-│       ├── containers.py
-│       ├── images.py
-│       ├── networks.py
-│       ├── volumes.py
-│       ├── configs.py
-│       ├── secrets.py
-│       ├── nodes.py
-│       ├── services.py
-│       ├── swarm.py
-│       ├── plugins.py
-│       ├── compose.py     # `docker compose` CLI plugin (shells out via _cli.py)
-│       ├── stack.py       # Compose-on-Swarm: `docker stack deploy` via _cli.py, the rest via docker-py
-│       ├── context.py     # `docker context` CLI (shells out via _cli.py)
-│       ├── buildx.py      # `docker buildx` CLI plugin (shells out via _cli.py)
-│       ├── scout.py       # `docker scout` CLI plugin (shells out via _cli.py)
-│       ├── registry.py    # OCI v2 registries + Docker Hub HTTPS APIs (no daemon)
-│       ├── prompts.py     # @prompt(...) templates for common docker workflows
-│       └── resources.py   # @resource(...) endpoints exposing SDK + CLI + registry docs
-├── tests/                 # pytest suite, mirrors `docker_mcp/tools/` one-to-one
+│   ├── backend/           # everything that reaches Docker, one file per Docker feature area; knows nothing about MCP
+│   │   ├── _cli.py        # cross-platform subprocess helper for docker CLI shell-outs (private)
+│   │   ├── _labels.py     # provenance labels stamped on the objects the server creates (private)
+│   │   ├── _results.py    # large results: output through a file, search filters, paging from memory (private)
+│   │   ├── _ssh_proxy.py  # paramiko SSH plumbing shared by the CLI-backed tools (private)
+│   │   ├── _utils.py      # shared helpers (drop_none, join_bounded, MAX_PAYLOAD_BYTES) (private)
+│   │   ├── system.py      # DockerClient connection + lazy `_get_client()` helper
+│   │   ├── containers.py
+│   │   ├── images.py
+│   │   ├── networks.py
+│   │   ├── volumes.py
+│   │   ├── configs.py
+│   │   ├── secrets.py
+│   │   ├── nodes.py
+│   │   ├── services.py
+│   │   ├── swarm.py
+│   │   ├── plugins.py
+│   │   ├── compose.py     # `docker compose` CLI plugin (shells out via _cli.py)
+│   │   ├── stack.py       # Compose-on-Swarm: `docker stack deploy` via _cli.py, the rest via docker-py
+│   │   ├── context.py     # `docker context` CLI (shells out via _cli.py)
+│   │   ├── buildx.py      # `docker buildx` CLI plugin (shells out via _cli.py)
+│   │   ├── scout.py       # `docker scout` CLI plugin (shells out via _cli.py)
+│   │   ├── docs.py        # Docker's reference documentation pages, over HTTPS (no daemon)
+│   │   └── registry.py    # OCI v2 registries + Docker Hub HTTPS APIs (no daemon)
+│   └── tools/             # what the server offers to clients, built on `backend/`
+├── tests/                 # pytest suite, mirrors `docker_mcp/backend/` and `docker_mcp/tools/`
 │   └── integration/       # tests that hit a real Docker daemon or docker.io
 ├── assets/                # bundle assets (e.g. the .mcpb icon) packed into the Desktop Extension
 ├── scripts/               # developer convenience scripts (not used by CI) - e.g. build-mcpb.sh
 └── dist/                  # build output (git-ignored) - local .mcpb test bundles land here
 ```
 
-Each `docker_mcp/tools/<file>.py` has a matching `tests/test_<file>.py`. New modules must be added to `docker_mcp/tools/__init__.py` and have a corresponding test file. Tool modules that wrap CLI features must funnel every subprocess call through `docker_mcp/tools/_cli.py` so the cross-platform safety concerns (binary discovery, no shell, UTF-8 decoding, output capping, Windows console suppression, env scrubbing) live in one place.
+Each `docker_mcp/backend/<file>.py` has a matching `tests/test_<file>.py`, except `docs.py`, whose tests are in `tests/test_backend_docs.py` because `tests/test_docs.py` checks the documentation. `tests/test_backend.py` fails if the back end imports MCP, the server or the tools. Back-end modules that wrap CLI features must funnel every subprocess call through `docker_mcp/backend/_cli.py` so the cross-platform safety concerns (binary discovery, no shell, UTF-8 decoding, output capping, Windows console suppression, env scrubbing) live in one place.
 
-New Docker functionality goes in the matching existing file (e.g. a new volume operation goes in `volumes.py`), not a new file - a new `docker_mcp/tools/<domain>.py` is only for a Docker feature area that doesn't exist in the tree above.
+New Docker functionality goes in the matching existing file (e.g. a new volume operation goes in `volumes.py`), not a new file - a new `docker_mcp/backend/<domain>.py` is only for a Docker feature area that doesn't exist in the tree above.
 
 ## Conventions
 
@@ -92,10 +92,10 @@ already receives in `inputSchema`. [architecture/tool-descriptions.md](architect
 is the full format and quality standard - read it before writing or changing a tool docstring.
 
 - Tool modules import `tool` from `docker_mcp.server`, prompt modules import `prompt`, and resource modules import `resource`. No module imports `mcp` to register with: a bare `@mcp.tool()`, `@mcp.resource()` or `@mcp.prompt()` skips the project's wrappers, and `tests/test_server.py` fails on it.
-- Every tool needs a `TOOL_CATEGORIES` entry in `docker_mcp/server.py` (`READ_ONLY` / `MUTATING` / `DESTRUCTIVE`); the central map drives the tool's `ToolAnnotations` and the read-only env switches, and `tests/test_server.py` fails if it drifts from the registered set. A tool's *domain* (for `DOCKER_MCP_SERVER_DISABLE` and the tool catalog) is derived automatically from its module name, so putting a tool in the right `docker_mcp/tools/<domain>.py` file is all that's needed.
+- Every tool needs a `TOOL_CATEGORIES` entry in `docker_mcp/server.py` (`READ_ONLY` / `MUTATING` / `DESTRUCTIVE`); the central map drives the tool's `ToolAnnotations` and the read-only env switches, and `tests/test_server.py` fails if it drifts from the registered set. A tool's *domain* (for `DOCKER_MCP_SERVER_DISABLE`) is derived automatically from its module name, so putting a tool in the right `docker_mcp/tools/<domain>.py` file is all that's needed.
 - Tool names follow `<management-command>_<verb>`, anchored to the docker CLI's own management-command structure (`docker container ls` -> `container_list`), with long-form verbs (`list`/`remove`/`inspect`, never `ls`/`rm`/`get`). `tests/test_naming.py` enforces this - a new tool with a short-form verb or an unapproved prefix fails CI. See the "Conventions" section of `AGENTS.md` for the full rule, including identifier parameter naming (`id_or_name`, `name`/`names`, `repository`).
 - Line length is 120 characters, enforced by `tests/test_docstrings.py::test_no_python_line_exceeds_the_documented_limit` over every `.py` file git would commit. Do not rely on ruff for it: its E501 exempts some long lines by design, such as one that is long only because of a trailing `# noqa`.
-- CLI shell-outs must go through `docker_mcp/tools/_cli.py:run_docker` - never call `subprocess.run` directly from a tool module. The helper enforces `shell=False`, resolves the binary via `shutil.which` (cross-platform), decodes output as UTF-8 with replace, caps the captured bytes, scrubs the environment, and suppresses console pop-ups on Windows.
+- CLI shell-outs must go through `docker_mcp/backend/_cli.py:run_docker` - never call `subprocess.run` directly from a tool module. The helper enforces `shell=False`, resolves the binary via `shutil.which` (cross-platform), decodes output as UTF-8 with replace, caps the captured bytes, scrubs the environment, and suppresses console pop-ups on Windows.
 - A tool with non-obvious behaviour (side effects, preconditions, a non-obvious failure mode, or overlap with another tool) needs more than a one-line summary - add a short paragraph covering when to use it vs. the alternative, side effects/preconditions, and concrete parameter formats. Verify any factual claim against the live docker-py docs / Engine API spec rather than assuming; see [`architecture/tool-descriptions.md`](architecture/tool-descriptions.md) for the full convention, the quality standard it is scored against, and why it matters.
 
 ## Verifying the SDK before writing code
@@ -116,13 +116,13 @@ Unit tests mock the Docker client rather than hitting a real daemon, patching `_
 ```python
 from unittest.mock import MagicMock, patch
 
-from docker_mcp.tools.volumes import volume_inspect
+from docker_mcp.backend.volumes import volume_inspect
 
 
 def test_volume_inspect():
     volume = MagicMock()
     volume.attrs = {"Name": "myvol"}
-    with patch("docker_mcp.tools.volumes._get_client") as mock_client:
+    with patch("docker_mcp.backend.volumes._get_client") as mock_client:
         mock_client.return_value.volumes.get.return_value = volume
         assert volume_inspect("myvol") == {"Name": "myvol"}
 ```
@@ -140,9 +140,8 @@ and are easy to break without noticing:
   enumerating gets a recorded exemption there, rather than the rule being loosened.
 - **`tests/test_skill.py`** checks the `skills/l337-docker/` agent skill: frontmatter,
   cross-references, no orphaned files, licence and attribution, and one canonical lowercase provenance
-  label, plus a regression guard per shell or CLI trap the skill hit while being written. Its parity
-  checks derive from `tool_catalog()`, so **adding a tool or a domain fails until `MCP_VS_SKILLS.md` is
-  updated**. Its negative guards deliberately police fenced code blocks only: prose has to be able to
+  label, plus a regression guard per shell or CLI trap the skill hit while being written. It also
+  fails if a domain of the server is never mentioned in the skill. Its negative guards deliberately police fenced code blocks only: prose has to be able to
   name an invalid form in order to warn about it.
 - **`tests/integration/test_cli_flag_drift.py`** reads the argv each CLI-backed tool builds and asserts
   every literal flag still appears in the installed CLI's `--help`. A mocked unit test cannot catch
@@ -170,23 +169,22 @@ rather than the skip.**
 
 ## Checklist when adding a new tool module
 
-When you add a new `docker_mcp/tools/<domain>.py` (especially for a CLI feature outside docker-py),
+When you add a new `docker_mcp/backend/<domain>.py` (especially for a CLI feature outside docker-py),
 update **all** of these. Several fail CI if missed, but not all of them do:
 
-1. **`docker_mcp/tools/__init__.py`** - star-import the module (private helpers prefixed with `_` are excluded).
-2. **`docker_mcp/server.py`** - a `TOOL_CATEGORIES` entry for every new tool (`READ_ONLY` / `MUTATING` / `DESTRUCTIVE`), or `tests/test_server.py` fails. Tool names must follow the naming convention (`tests/test_naming.py` fails otherwise; a new domain also adds its prefix to that test's approved list). A new module is a new **domain**, so it also needs a `_DOMAIN_BLURBS` entry - a one-line router blurb - or the `instructions` router omits it; `tests/test_server.py` fails and names the missing domain.
+1. **`docker_mcp/tools/__init__.py`** - import the module that registers its tools.
+2. **`docker_mcp/server.py`** - a `TOOL_CATEGORIES` entry for every new operation (`READ_ONLY` / `MUTATING` / `DESTRUCTIVE`), or `tests/test_server.py` fails. Tool names must follow the naming convention (`tests/test_naming.py` fails otherwise; a new domain also adds its prefix to that test's approved list). A new module is a new **domain**, so it also needs a `_DOMAIN_BLURBS` entry - a one-line router blurb - or the `instructions` router omits it; `tests/test_server.py` fails and names the missing domain.
 3. **`tests/test_<domain>.py`** - unit tests using mocks (no real daemon).
 4. **`tests/integration/test_<domain>.py`** - at least one happy-path test against a real daemon (or override the `skip_if_no_daemon` fixture if the module doesn't need one).
-5. **`docker_mcp/tools/prompts.py`** - at least one `@prompt(...)` template that exercises the new tools end-to-end.
-6. **`docker_mcp/tools/resources.py`** - a section under `SDK_SECTIONS` or `EXTERNAL_SECTIONS` pointing at the authoritative docs.
-7. **`README.md`** - append to "What the agent can do", and to "Security considerations" if the module introduces a new class of risk.
-8. **`SECURITY.md`** - only if that new class of risk goes beyond what is already documented.
-9. **`MCP_VS_SKILLS.md`** - bump the domain's tool count (and add a `### <domain> (n)` heading for a new domain), plus a `reference/` entry covering the CLI equivalent. `tests/test_skill.py` derives the expected counts from `tool_catalog()`, so this fails CI until done; a genuinely uncoverable tool is recorded under "Structural gaps" rather than left out silently.
-10. **`AGENTS.md` and the matching `architecture/` file** - carry the architecture or convention change into whichever of them holds the rule. `AGENTS.md` is what every assistant loads, including the reviewer on each pull request, so a rule that never reaches it is a rule nobody applies.
+5. **`docker_mcp/backend/docs.py`** - a section under `SDK_SECTIONS` or `EXTERNAL_SECTIONS` pointing at the authoritative docs, and its domain in `SECTION_DOMAINS`.
+6. **`README.md`** - append to "What the agent can do", and to "Security considerations" if the module introduces a new class of risk.
+7. **`SECURITY.md`** - only if that new class of risk goes beyond what is already documented.
+8. **`MCP_VS_SKILLS.md`** - it describes the released 2.x tools, so its counts stay as they are. Do add a `reference/` entry to the skill covering the CLI equivalent; a genuinely uncoverable tool is recorded under "Structural gaps" rather than left out silently.
+9. **`AGENTS.md` and the matching `architecture/` file** - carry the architecture or convention change into whichever of them holds the rule. `AGENTS.md` is what every assistant loads, including the reviewer on each pull request, so a rule that never reaches it is a rule nobody applies.
 
 If you are only adding a tool or two to an *existing* domain file rather than a whole new module,
-items 1 and 8 don't apply, but the rest still do wherever relevant: a new tool still needs its
-`TOOL_CATEGORIES` entry, unit and integration test cases, and the `MCP_VS_SKILLS.md` count bump, even
+items 1 and 7 don't apply, but the rest still do wherever relevant: a new tool still needs its
+`TOOL_CATEGORIES` entry, and unit and integration test cases, even
 where the files themselves already exist.
 
 ## Local development

@@ -241,7 +241,7 @@ def any_redacted() -> bool:
 
 
 def report() -> dict[str, Any]:
-    """The effective redaction settings, for the `switches` that tool_list and the catalog report.
+    """The effective redaction settings, for a tool to report.
 
     Returns:
         dict: the global switch, the resolved name list, and the redacted host labels

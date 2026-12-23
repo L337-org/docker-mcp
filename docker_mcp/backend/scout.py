@@ -28,9 +28,7 @@ from urllib.parse import unquote
 import requests
 from docker.errors import DockerException, ImageNotFound
 
-from docker_mcp.exceptions import RemoteFailureError, ToolInputError
-from docker_mcp.server import tool
-from docker_mcp.tools._cli import (
+from docker_mcp.backend._cli import (
     CliResult,
     raise_on_cli_failure,
     remote_exec_cli,
@@ -39,7 +37,7 @@ from docker_mcp.tools._cli import (
     safe_positional,
     should_remote_exec,
 )
-from docker_mcp.tools._results import (
+from docker_mcp.backend._results import (
     OUTPUT_PATH,
     call_identity,
     first_page,
@@ -48,7 +46,8 @@ from docker_mcp.tools._results import (
     refuse_cursor_without_verbose,
     run_docker_to_file,
 )
-from docker_mcp.tools.system import _get_client
+from docker_mcp.backend.system import _get_client
+from docker_mcp.exceptions import RemoteFailureError, ToolInputError
 
 logger = logging.getLogger(__name__)
 
@@ -113,7 +112,6 @@ def _run_scout(
     return run_docker(["scout", *args], timeout=timeout, host=host)
 
 
-@tool()
 def scout_quickview(image: str, platform: str | None = None, host: str | None = None) -> dict:  # noqa: DOC101,DOC103
     """
     Render a compact summary of an image's CVE posture.
@@ -139,7 +137,6 @@ def scout_quickview(image: str, platform: str | None = None, host: str | None = 
     return {"result": result.stdout, "raw": result.to_dict(include_stdout=False)}
 
 
-@tool()
 def scout_recommendations(  # noqa: DOC101,DOC103
     image: str,
     only_refresh: bool = False,
@@ -330,7 +327,6 @@ def _sbom_contents(report: dict) -> tuple[dict, list[dict], list[dict]]:
     return identity, layers, packages
 
 
-@tool()
 def scout_sbom(  # noqa: DOC101,DOC103
     image: str,
     verbose: bool = False,
@@ -440,7 +436,6 @@ def _by_severity(items: list[dict]) -> dict[str, dict[str, int]]:
     return counts
 
 
-@tool()
 def scout_cves(  # noqa: DOC101,DOC103
     image: str,
     only_fixed: bool = False,
@@ -642,7 +637,6 @@ def _with_details(change: dict, details: dict[str, Any]) -> dict:
     return {**change, "vulnerabilities": vulnerabilities}
 
 
-@tool()
 def scout_compare(  # noqa: DOC101,DOC103,DOC501,DOC503
     image: str,
     to: str | None = None,

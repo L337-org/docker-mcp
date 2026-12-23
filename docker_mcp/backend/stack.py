@@ -18,9 +18,7 @@ from typing import Literal, get_args
 
 import docker.errors
 
-from docker_mcp.exceptions import ToolInputError
-from docker_mcp.server import tool
-from docker_mcp.tools._cli import (
+from docker_mcp.backend._cli import (
     CliResult,
     cli_variables,
     flag_values,
@@ -29,7 +27,7 @@ from docker_mcp.tools._cli import (
     safe_positional,
     should_remote_exec,
 )
-from docker_mcp.tools.services import (
+from docker_mcp.backend.services import (
     _UPDATE_DONE,
     _UPDATE_STUCK,
     _awaiting_global_tasks,
@@ -38,7 +36,8 @@ from docker_mcp.tools.services import (
     _service_row,
     _task_rows,
 )
-from docker_mcp.tools.system import _get_client
+from docker_mcp.backend.system import _get_client
+from docker_mcp.exceptions import ToolInputError
 
 # deploy resolves image digests against the registry and submits the service specs; the rollout itself
 # happens after it returns, so the ceiling only has to cover a slow registry.
@@ -91,7 +90,6 @@ def _run_stack(
     return run_docker(args, cwd=cwd, timeout=timeout, host=host, extra_env=cli_env)
 
 
-@tool()
 def stack_deploy(  # noqa: DOC101,DOC103,DOC501,DOC503
     name: str,
     compose_files: list[str],
@@ -171,7 +169,6 @@ def _label_filters(name: str | None, filters: dict | None = None) -> dict:
     return merged
 
 
-@tool()
 def stack_list(host: str | None = None) -> list:  # noqa: DOC101,DOC103
     """
     List the stacks deployed to the swarm, with how many services each has.
@@ -190,7 +187,6 @@ def stack_list(host: str | None = None) -> list:  # noqa: DOC101,DOC103
     return [{"name": stack, "services": counts[stack]} for stack in sorted(counts)]
 
 
-@tool()
 def stack_services(name: str, filters: dict | None = None, host: str | None = None) -> list:  # noqa: DOC101,DOC103
     """
     List the services of a stack, with how many of their tasks are running against how many are wanted.
@@ -213,7 +209,6 @@ def stack_services(name: str, filters: dict | None = None, host: str | None = No
     return sorted((_service_row(model.attrs) for model in models), key=lambda row: row["name"] or "")
 
 
-@tool()
 def stack_ps(name: str, filters: dict | None = None, host: str | None = None) -> list:  # noqa: DOC101,DOC103
     """
     List the tasks of a stack: where each runs, its state, and why it failed.
@@ -237,7 +232,6 @@ def stack_ps(name: str, filters: dict | None = None, host: str | None = None) ->
     return _task_rows(client, client.api.tasks(filters=_label_filters(name, filters)), services)
 
 
-@tool()
 def stack_remove(names: list[str], host: str | None = None) -> list:  # noqa: DOC101,DOC103,DOC501,DOC503
     """
     Remove one or more stacks from the swarm: their services, secrets, configs and networks.

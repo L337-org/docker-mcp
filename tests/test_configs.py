@@ -1,10 +1,10 @@
 from unittest.mock import MagicMock, patch
 
-from docker_mcp.tools.configs import config_create, config_inspect, config_list, config_remove
+from docker_mcp.backend.configs import config_create, config_inspect, config_list, config_remove
 
 
 def _patch():
-    return patch("docker_mcp.tools.configs._get_client")
+    return patch("docker_mcp.backend.configs._get_client")
 
 
 def test_config_create():

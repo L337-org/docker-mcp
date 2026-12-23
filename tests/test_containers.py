@@ -9,9 +9,8 @@ import urllib3.exceptions
 from docker.errors import APIError, DockerException
 from mcp.server.mcpserver.exceptions import ToolError
 
-from docker_mcp.exceptions import RemoteFailureError, ToolInputError
-from docker_mcp.tools._utils import MAX_PAYLOAD_BYTES
-from docker_mcp.tools.containers import (
+from docker_mcp.backend._utils import MAX_PAYLOAD_BYTES
+from docker_mcp.backend.containers import (
     _read_log_tail,
     _read_stats_summary,
     _summarize_stats,
@@ -41,6 +40,7 @@ from docker_mcp.tools.containers import (
     container_unpause,
     container_update,
 )
+from docker_mcp.exceptions import RemoteFailureError, ToolInputError
 
 
 def wait_container(
@@ -51,7 +51,7 @@ def wait_container(
 
 
 def _patch():
-    return patch("docker_mcp.tools.containers._get_client")
+    return patch("docker_mcp.backend.containers._get_client")
 
 
 def test_run_container_detached():
@@ -109,7 +109,7 @@ def test_an_auto_remove_container_gone_after_the_action_is_reported_not_raised(a
     container = MagicMock()
     container.attrs = {"Id": "abc", "HostConfig": {"AutoRemove": True}}
     container.reload.side_effect = docker.errors.NotFound("No such container: abc")
-    with _patch() as mock_client, patch("docker_mcp.tools.containers.guard_not_self"):
+    with _patch() as mock_client, patch("docker_mcp.backend.containers.guard_not_self"):
         mock_client.return_value.containers.get.return_value = container
         assert act() == {**container.attrs, "removed_on_exit": True}
 
@@ -123,7 +123,7 @@ def test_a_container_removed_by_something_else_after_the_action_still_raises(act
     container.reload.side_effect = docker.errors.NotFound("No such container: abc")
     with (
         _patch() as mock_client,
-        patch("docker_mcp.tools.containers.guard_not_self"),
+        patch("docker_mcp.backend.containers.guard_not_self"),
         pytest.raises(docker.errors.NotFound),
     ):
         mock_client.return_value.containers.get.return_value = container
@@ -1240,7 +1240,7 @@ def test_wait_container_healthy_polls_through_starting():
         {"State": {"Status": "running", "Health": {"Status": "starting"}}},
         {"State": {"Status": "running", "Health": {"Status": "healthy"}}},
     )
-    with _patch() as mock_client, patch("docker_mcp.tools.containers.time.sleep") as sleep:
+    with _patch() as mock_client, patch("docker_mcp.backend.containers.time.sleep") as sleep:
         mock_client.return_value.containers.get.return_value = container
         result = wait_container("web", until="healthy", timeout_seconds=10, poll_interval=0.01)
     assert result["met"] is True
@@ -1269,7 +1269,7 @@ def test_wait_container_healthy_stops_if_container_exits():
 def test_wait_container_healthy_no_healthcheck_returns_promptly():
     # Running container with no Health key (no HEALTHCHECK): return at once, health=None.
     container = _health_container({"State": {"Status": "running"}})
-    with _patch() as mock_client, patch("docker_mcp.tools.containers.time.sleep") as sleep:
+    with _patch() as mock_client, patch("docker_mcp.backend.containers.time.sleep") as sleep:
         mock_client.return_value.containers.get.return_value = container
         result = wait_container("web", until="healthy", timeout_seconds=5)
     assert result["met"] is False
@@ -1315,7 +1315,7 @@ def _log_container(*log_outputs: bytes) -> MagicMock:
 
 def test_wait_container_log_match_finds_existing_line():
     container = _log_container(b"starting up\nREADY\n")
-    with _patch() as mock_client, patch("docker_mcp.tools.containers.time.sleep") as sleep:
+    with _patch() as mock_client, patch("docker_mcp.backend.containers.time.sleep") as sleep:
         mock_client.return_value.containers.get.return_value = container
         result = wait_container("web", until="log-match", pattern="READY", timeout_seconds=5)
     assert result["met"] is True
@@ -1325,7 +1325,7 @@ def test_wait_container_log_match_finds_existing_line():
 
 def test_wait_container_log_match_polls_until_line_appears():
     container = _log_container(b"starting up\n", b"starting up\nREADY\n")
-    with _patch() as mock_client, patch("docker_mcp.tools.containers.time.sleep") as sleep:
+    with _patch() as mock_client, patch("docker_mcp.backend.containers.time.sleep") as sleep:
         mock_client.return_value.containers.get.return_value = container
         result = wait_container("web", until="log-match", pattern="READY", timeout_seconds=5, poll_interval=0.01)
     assert result["met"] is True
@@ -1375,7 +1375,7 @@ def test_wait_container_log_match_returns_promptly_when_container_exits_unmatche
     # timeout — there are no further logs coming, so this should return immediately.
     container = _log_container(b"still waiting\n")
     container.attrs = {"State": {"Status": "exited"}}
-    with _patch() as mock_client, patch("docker_mcp.tools.containers.time.sleep") as sleep:
+    with _patch() as mock_client, patch("docker_mcp.backend.containers.time.sleep") as sleep:
         mock_client.return_value.containers.get.return_value = container
         started = time.monotonic()
         result = wait_container("web", until="log-match", pattern="READY", timeout_seconds=60)

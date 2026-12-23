@@ -12,8 +12,8 @@ import uuid
 
 import pytest
 
-from docker_mcp.tools.services import service_create, service_logs, service_ps, service_remove
-from docker_mcp.tools.system import system_wait
+from docker_mcp.backend.services import service_create, service_logs, service_ps, service_remove
+from docker_mcp.backend.system import system_wait
 
 pytestmark = pytest.mark.usefixtures("skip_if_no_swarm")
 

@@ -7,8 +7,8 @@ from pathlib import Path
 import pytest
 from docker.errors import DockerException
 
-from docker_mcp.tools.containers import container_create, container_export, container_remove
-from docker_mcp.tools.images import image_inspect, image_load, image_pull, image_save
+from docker_mcp.backend.containers import container_create, container_export, container_remove
+from docker_mcp.backend.images import image_inspect, image_load, image_pull, image_save
 from tests.integration.conftest import fail_unless_environmental_error
 
 _IMAGE = "alpine:3"

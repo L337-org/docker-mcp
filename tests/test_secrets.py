@@ -1,10 +1,10 @@
 from unittest.mock import MagicMock, patch
 
-from docker_mcp.tools.secrets import secret_create, secret_inspect, secret_list, secret_remove
+from docker_mcp.backend.secrets import secret_create, secret_inspect, secret_list, secret_remove
 
 
 def _patch():
-    return patch("docker_mcp.tools.secrets._get_client")
+    return patch("docker_mcp.backend.secrets._get_client")
 
 
 def test_secret_create():

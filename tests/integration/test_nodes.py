@@ -4,8 +4,8 @@
 
 import pytest
 
-from docker_mcp.tools.nodes import node_inspect, node_list, node_update
-from docker_mcp.tools.system import system_wait
+from docker_mcp.backend.nodes import node_inspect, node_list, node_update
+from docker_mcp.backend.system import system_wait
 
 pytestmark = pytest.mark.usefixtures("skip_if_no_swarm")
 

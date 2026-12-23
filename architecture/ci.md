@@ -78,7 +78,8 @@ current tree.
 
 **The `Claude plugin rehearsal` jobs** (`premerge.yaml`) run `scripts/claude_plugin_release.py`, the
 script the release's Claude plugin jobs run, against a wheel built from the checkout, so a change
-that would break the post-release plugin publish fails on the pull request. They cover everything
+that would break the post-release plugin publish fails on the pull request. The smoke half checks
+what the plugin's settings do to the registered tools, and its `if:` says where it is skipped. They cover everything
 except the PyPI half (that PyPI serves the release), which the release checks; the publish step is a
 dry run against the live branch. Each must be a required check in the `main` ruleset (check with
 `gh api repos/L337-org/docker-mcp/rulesets`), so renaming one means updating the ruleset in the

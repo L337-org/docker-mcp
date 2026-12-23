@@ -17,10 +17,8 @@ import docker.models.containers
 import requests.exceptions
 import urllib3.exceptions
 
-from docker_mcp.exceptions import RemoteFailureError, ToolInputError
-from docker_mcp.server import tool
-from docker_mcp.tools._labels import managed_filter, with_provenance
-from docker_mcp.tools._utils import (
+from docker_mcp.backend._labels import managed_filter, with_provenance
+from docker_mcp.backend._utils import (
     MAX_PAYLOAD_BYTES,
     as_byte_chunks,
     close_stream_quietly,
@@ -30,7 +28,8 @@ from docker_mcp.tools._utils import (
     open_host_read_file,
     stream_to_file,
 )
-from docker_mcp.tools.system import _MAX_WAIT_SECONDS, _get_client, guard_not_self
+from docker_mcp.backend.system import _MAX_WAIT_SECONDS, _get_client, guard_not_self
+from docker_mcp.exceptions import RemoteFailureError, ToolInputError
 
 
 class RestartPolicy(TypedDict, total=False):
@@ -71,7 +70,6 @@ def _reread(container: docker.models.containers.Container) -> dict:
     return container.attrs
 
 
-@tool()
 def container_run(  # noqa: DOC101,DOC103,DOC501,DOC503
     image: str,
     command: str | list | None = None,
@@ -194,7 +192,7 @@ def container_run(  # noqa: DOC101,DOC103,DOC501,DOC503
             )
     # Stamped after extra_kwargs, matching container_create/service_create. Stamping before the
     # update let extra_kwargs={"labels": ...} replace the whole dict and drop the managed labels,
-    # which silently hid the container from managed_only listings and prune_managed. A caller still
+    # which silently hid the container from managed_only listings. A caller still
     # wins on an individual key collision, which is the documented behaviour of with_provenance.
     provenance = with_provenance(kwargs.get("labels"), "container_run")
     if provenance is not None:
@@ -367,7 +365,6 @@ def _read_capped_output(container: Any, *, stdout: bool, stderr: bool) -> tuple[
     return kept.decode("utf-8", errors="replace"), truncated
 
 
-@tool()
 def container_create(  # noqa: DOC101,DOC103
     image: str, command: str | list | None = None, extra_kwargs: dict | None = None, host: str | None = None
 ) -> dict:
@@ -399,7 +396,6 @@ def container_create(  # noqa: DOC101,DOC103
     return container.attrs
 
 
-@tool()
 def container_inspect(id_or_name: str, host: str | None = None) -> dict:  # noqa: DOC101,DOC103
     """
     Return the full inspect detail for a single container.
@@ -415,7 +411,6 @@ def container_inspect(id_or_name: str, host: str | None = None) -> dict:  # noqa
     return _get_client(host).containers.get(id_or_name).attrs
 
 
-@tool()
 def container_list(  # noqa: DOC101,DOC103,DOC501,DOC503
     all: bool = False,
     since: str | None = None,
@@ -481,7 +476,6 @@ def container_list(  # noqa: DOC101,DOC103,DOC501,DOC503
     return [c.attrs for c in _get_client(host).containers.list(**kwargs)]
 
 
-@tool()
 def container_prune(filters: dict | None = None, host: str | None = None) -> dict:  # noqa: DOC101,DOC103
     """
     Remove all stopped containers to reclaim disk space.
@@ -501,7 +495,6 @@ def container_prune(filters: dict | None = None, host: str | None = None) -> dic
     return _get_client(host).containers.prune(filters=filters)
 
 
-@tool()
 def container_start(id_or_name: str, host: str | None = None) -> dict:  # noqa: DOC101,DOC103
     """
     Start an existing stopped container.
@@ -520,7 +513,6 @@ def container_start(id_or_name: str, host: str | None = None) -> dict:  # noqa: 
     return _reread(container)
 
 
-@tool()
 def container_stop(  # noqa: DOC101,DOC103
     id_or_name: str,
     stop_timeout_seconds: int = 10,
@@ -548,7 +540,6 @@ def container_stop(  # noqa: DOC101,DOC103
     return _reread(container)
 
 
-@tool()
 def container_restart(  # noqa: DOC101,DOC103
     id_or_name: str,
     stop_timeout_seconds: int = 10,
@@ -575,7 +566,6 @@ def container_restart(  # noqa: DOC101,DOC103
     return _reread(container)
 
 
-@tool()
 def container_kill(id_or_name: str, signal: str | None = None, host: str | None = None) -> dict:  # noqa: DOC101,DOC103
     """
     Send a signal to a running container (default SIGKILL - immediate, no graceful shutdown).
@@ -599,7 +589,6 @@ def container_kill(id_or_name: str, signal: str | None = None, host: str | None 
     return _reread(container)
 
 
-@tool()
 def container_pause(id_or_name: str, host: str | None = None) -> dict:  # noqa: DOC101,DOC103
     """
     Suspend all processes in a container using the kernel freezer cgroup.
@@ -619,7 +608,6 @@ def container_pause(id_or_name: str, host: str | None = None) -> dict:  # noqa: 
     return container.attrs
 
 
-@tool()
 def container_unpause(id_or_name: str, host: str | None = None) -> dict:  # noqa: DOC101,DOC103
     """
     Resume all processes in a paused container (the reverse of `container_pause`).
@@ -636,7 +624,6 @@ def container_unpause(id_or_name: str, host: str | None = None) -> dict:  # noqa
     return container.attrs
 
 
-@tool()
 def container_remove(  # noqa: DOC101,DOC103
     id_or_name: str, volumes: bool = False, link: bool = False, force: bool = False, host: str | None = None
 ) -> bool:
@@ -692,7 +679,6 @@ def _read_bounded_container_logs(container: Any, what: str, **log_kwargs: Any) -
     return raw.decode("utf-8", errors="replace")
 
 
-@tool()
 def container_logs(  # noqa: DOC101,DOC103
     id_or_name: str,
     stdout: bool = True,
@@ -773,7 +759,6 @@ def container_logs(  # noqa: DOC101,DOC103
     return "\n".join(collected)
 
 
-@tool()
 def container_stats(id_or_name: str, one_shot: bool = False, host: str | None = None) -> dict:  # noqa: DOC101,DOC103
     """
     Get one point-in-time resource-usage snapshot for a container (non-streaming).
@@ -801,9 +786,9 @@ def container_stats(id_or_name: str, one_shot: bool = False, host: str | None = 
     return cast(dict, container.stats(stream=False, **extra))
 
 
-# --- shared read helpers, also used by the docker-logs:// / docker-stats:// resources in resources.py ---
+# --- bounded reads, for a caller that wants a summary ---
 
-# Default line cap for a one-shot log read so a resource read can't flood the agent's context.
+# Default line cap for a one-shot log read so it can't flood the agent's context.
 _LOG_TAIL_LINES = 200
 
 
@@ -897,8 +882,7 @@ def _read_stats_summary(id_or_name: str, host: str | None = None) -> dict:
     """Return a computed resource-usage summary for a running container.
 
     Raises ToolInputError if the container isn't running - there is no live cgroup to sample on a
-    stopped container, so the `docker-stats://` resource surfaces a clean message instead of a raw
-    daemon error.
+    stopped container, so the caller gets a clean message instead of a raw daemon error.
 
     Args:
         id_or_name: the container to sample
@@ -922,7 +906,6 @@ def _read_stats_summary(id_or_name: str, host: str | None = None) -> dict:
     return _summarize_stats(container.name, snapshot)
 
 
-@tool()
 def container_top(id_or_name: str, ps_args: str | None = None, host: str | None = None) -> dict:  # noqa: DOC101,DOC103
     """
     List the processes running inside a container (the daemon runs `ps` on the host).
@@ -946,7 +929,6 @@ def container_top(id_or_name: str, ps_args: str | None = None, host: str | None 
 _EXEC_TIMEOUT_SECONDS = 120.0
 
 
-@tool()
 def container_exec(  # noqa: DOC101,DOC103,DOC501,DOC503
     id_or_name: str,
     cmd: str | list,
@@ -1075,7 +1057,6 @@ def container_exec(  # noqa: DOC101,DOC103,DOC501,DOC503
     }
 
 
-@tool()
 def container_commit(  # noqa: DOC101,DOC103
     id_or_name: str,
     repository: str | None = None,
@@ -1121,7 +1102,6 @@ def container_commit(  # noqa: DOC101,DOC103
     return image.attrs
 
 
-@tool()
 def container_diff(id_or_name: str, host: str | None = None) -> list:  # noqa: DOC101,DOC103
     """
     List filesystem changes a container has made relative to its image.
@@ -1137,7 +1117,6 @@ def container_diff(id_or_name: str, host: str | None = None) -> list:  # noqa: D
     return container.diff()
 
 
-@tool()
 def container_rename(id_or_name: str, name: str, host: str | None = None) -> dict:  # noqa: DOC101,DOC103
     """
     Rename a container in place; its id, state, and configuration are unchanged.
@@ -1158,7 +1137,6 @@ def container_rename(id_or_name: str, name: str, host: str | None = None) -> dic
     return container.attrs
 
 
-@tool()
 def container_update(id_or_name: str, updates: dict, host: str | None = None) -> dict:  # noqa: DOC101,DOC103
     """
     Update resource limits on a container without recreating it.
@@ -1367,7 +1345,6 @@ def _wait_container(
         time.sleep(min(poll_interval, remaining))
 
 
-@tool()
 def container_export(  # noqa: DOC101,DOC103
     id_or_name: str,
     dest_path: str,
@@ -1395,7 +1372,6 @@ def container_export(  # noqa: DOC101,DOC103
     return {"path": str(path), "bytes_written": written}
 
 
-@tool()
 def container_archive_get(  # noqa: DOC101,DOC103
     id_or_name: str, path: str, max_bytes: int = MAX_PAYLOAD_BYTES, host: str | None = None
 ) -> dict:
@@ -1417,7 +1393,6 @@ def container_archive_get(  # noqa: DOC101,DOC103
     return {"archive": join_bounded(stream, max_bytes, f"archive of {id_or_name}:{path}"), "stat": stat}
 
 
-@tool()
 def container_archive_get_to_file(  # noqa: DOC101,DOC103
     id_or_name: str, path: str, dest_path: str, overwrite: bool = False, host: str | None = None
 ) -> dict:
@@ -1443,7 +1418,6 @@ def container_archive_get_to_file(  # noqa: DOC101,DOC103
     return {"path": str(written_path), "bytes_written": written, "stat": stat}
 
 
-@tool()
 def container_archive_put(  # noqa: DOC101,DOC103,DOC501,DOC503
     id_or_name: str,
     path: str,

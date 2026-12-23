@@ -20,8 +20,7 @@ from docker_mcp._json_text import compact_json
 from docker_mcp.redaction import settings, wire
 from docker_mcp.redaction.redactor import Redactor
 from docker_mcp.redaction.settings import NameRules
-from docker_mcp.server import COMPACTS_RESULTS, mcp, query_catalog
-from docker_mcp.tools.system import host_list
+from docker_mcp.server import COMPACTS_RESULTS, mcp
 from tests.conftest import repository_files
 
 _REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -133,43 +132,62 @@ def test_without_its_conversion_a_tool_result_is_handed_to_the_sdk_unchanged():
 
 
 def test_a_dict_result_is_one_compact_block_with_the_same_data():
-    texts = _texts(_call("tool_list", {"keyword": "volume"}))
+    expected = {"ApiVersion": "1.51", "Components": [{"Name": "Engine", "Details": {"Os": "linux"}}]}
+    with patch("docker_mcp.backend.system._get_client") as client:
+        client.return_value.version.return_value = expected
+        texts = _texts(_call("system_version", {}))
     assert len(texts) == 1
     _assert_compact(texts[0])
-    assert json.loads(texts[0]) == query_catalog(keyword="volume")
+    assert json.loads(texts[0]) == expected
 
 
 def test_a_list_result_is_one_compact_array_and_its_structured_content_is_the_sdks_own():
-    expected = host_list()
-    result = _call("host_list", {})
+    # A tool of its own, because no back-end operation is annotated as a list of anything in particular, and
+    # only a parametrised list gives the SDK an output schema to build structured content from.
+    from docker_mcp.server import _seen_tool_names, _tool_registry, tool
+
+    expected = [{"Name": "a", "Labels": None}, {"Name": "b", "Labels": {"k": "v w"}}]
+
+    def typed_listing() -> list[dict]:
+        return expected
+
+    tool()(typed_listing)
+    try:
+        result = _call("typed_listing", {})
+        sdk_own = mcp._tool_manager._tools["typed_listing"].fn_metadata.convert_result(expected)
+    finally:
+        mcp._tool_manager.remove_tool("typed_listing")
+        _seen_tool_names.discard("typed_listing")
+        _tool_registry.pop("typed_listing")
     texts = _texts(result)
     assert len(texts) == 1, "a list must not be split into one text block per item"
     _assert_compact(texts[0])
     assert json.loads(texts[0]) == expected
-    sdk_own = mcp._tool_manager._tools["host_list"].fn_metadata.convert_result(expected)
     assert isinstance(sdk_own, CallToolResult)
     assert result.structured_content == sdk_own.structured_content == {"result": expected}
 
 
+def test_a_string_result_reaches_the_client_exactly_as_returned():
+    text = 'first line\n{"not": "parsed"}\n'
+    with patch("docker_mcp.backend.containers._get_client") as client:
+        client.return_value.containers.get.return_value.logs.return_value = text.encode()
+        result = _call("container_logs", {"id_or_name": "web"})
+    assert _texts(result) == [text]
+
+
 def test_an_empty_list_result_is_an_empty_array_rather_than_no_text_at_all():
-    with patch("docker_mcp.tools.containers._get_client") as client:
+    with patch("docker_mcp.backend.containers._get_client") as client:
         client.return_value.containers.list.return_value = []
         result = _call("container_list", {})
     assert _texts(result) == ["[]"]
 
 
 def test_a_bool_result_is_compact_json_with_its_structured_content():
-    with patch("docker_mcp.tools.system._get_client") as client:
+    with patch("docker_mcp.backend.system._get_client") as client:
         client.return_value.ping.return_value = True
         result = _call("system_ping", {})
     assert _texts(result) == ["true"]
     assert result.structured_content == {"result": True}
-
-
-def test_a_string_result_reaches_the_client_exactly_as_returned():
-    from docker_mcp.tools.resources import list_docs_sections
-
-    assert _texts(_call("docs_lookup", {})) == [list_docs_sections()]
 
 
 @pytest.fixture
@@ -188,7 +206,7 @@ def _redacted_prod(monkeypatch):
 def test_a_result_from_a_redacted_host_is_compact_and_redacted(_redacted_prod):
     secret = 'multi\nline "quoted" credential'
     _redacted_prod.remember(secret, "prod")
-    with patch("docker_mcp.tools.containers._get_client") as client:
+    with patch("docker_mcp.backend.containers._get_client") as client:
         client.return_value.containers.get.return_value.attrs = {"Config": {"Env": [f"PASSWORD={secret}"]}}
         result = _call("container_inspect", {"id_or_name": "web", "host": "prod"})
     [text] = _texts(result)
@@ -198,45 +216,35 @@ def test_a_result_from_a_redacted_host_is_compact_and_redacted(_redacted_prod):
 
 # ---------- resources ----------
 
-# Every JSON resource, and how this file reads it.  Held to the registered set below, so a new JSON
-# resource fails here until it is read and checked too.
-_JSON_RESOURCES = {
-    "docker-docs://contents": "docker-docs://contents",
-    "docker-mcp://tool-catalog": "docker-mcp://tool-catalog",
-    "docker-mcp://hosts": "docker-mcp://hosts",
-    "docker-stats://{id_or_name}": "docker-stats://web",
-    "service-tasks://{id_or_name}": "service-tasks://web",
-}
 
-
-def _registered_json_resources() -> set[str]:
-    manager = mcp._resource_manager
-    entries = list(manager._resources.items()) + list(manager._templates.items())
-    return {uri for uri, entry in entries if entry.mime_type == "application/json"}
-
-
-def test_every_registered_json_resource_is_checked_here():
-    assert _registered_json_resources() == set(_JSON_RESOURCES)
-
-
-@pytest.mark.parametrize("uri", sorted(_JSON_RESOURCES.values()))
-def test_a_json_resource_body_is_compact(uri):
-    summary = {"name": "web", "values": [1, 2], "nested": {"text": "a b\nc"}}
-    with (
-        patch("docker_mcp.tools.resources._read_stats_summary", return_value=summary),
-        patch("docker_mcp.tools.resources._read_service_task_summary", return_value=summary),
-    ):
-        _assert_compact(_read(uri))
+def test_a_json_resource_body_is_compact():
+    _assert_compact(_read("stand-in://json"))
 
 
 def test_a_json_resource_from_a_redacted_host_is_written_back_compact(_redacted_prod, monkeypatch):
     secret = 'multi\nline "quoted" credential'
     _redacted_prod.remember(secret, "prod")
     monkeypatch.setattr(hosts, "_registry", parse_registry("prod=ssh://prod(redact), dev=ssh://dev"))
-    with patch("docker_mcp.tools.resources._read_stats_summary", return_value={"log": secret}):
-        body = _read("docker-stats://web")
+    with patch("tests.stand_in.body", return_value={"log": secret}):
+        body = _read("stand-in://json")
     _assert_compact(body)
     assert secret not in json.loads(body)["log"]
+
+
+def test_a_resource_says_why_an_anticipated_failure_happened_and_withholds_a_bug():
+    from mcp.server.mcpserver.exceptions import ResourceError, UnexpectedResourceError
+
+    from docker_mcp.exceptions import ToolInputError
+
+    for uri in ("stand-in://json", "stand-in://prod/web"):  # static, and a template
+        with patch("tests.stand_in.body", side_effect=ToolInputError("no such thing")):
+            with pytest.raises(ResourceError, match="no such thing") as refused:
+                _read(uri)
+        assert not isinstance(refused.value, UnexpectedResourceError)
+        with patch("tests.stand_in.body", side_effect=AttributeError("'NoneType' object")):
+            with pytest.raises(UnexpectedResourceError) as crashed:
+                _read(uri)
+        assert "NoneType" not in str(crashed.value)
 
 
 # ---------- the source ----------

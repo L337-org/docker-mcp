@@ -2,8 +2,8 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
+from docker_mcp.backend.nodes import _wait_node, node_inspect, node_list, node_remove, node_update
 from docker_mcp.exceptions import ToolInputError
-from docker_mcp.tools.nodes import _wait_node, node_inspect, node_list, node_remove, node_update
 
 
 def wait_node(id_or_name, until="ready", timeout_seconds=600.0, poll_interval=2.0):
@@ -12,7 +12,7 @@ def wait_node(id_or_name, until="ready", timeout_seconds=600.0, poll_interval=2.
 
 
 def _patch():
-    return patch("docker_mcp.tools.nodes._get_client")
+    return patch("docker_mcp.backend.nodes._get_client")
 
 
 def test_node_inspect():
@@ -133,7 +133,7 @@ def test_wait_node_polls_through_down_to_ready():
         {"Status": {"State": "down"}, "Spec": {"Availability": "active"}},
         {"Status": {"State": "ready"}, "Spec": {"Availability": "active"}},
     )
-    with _patch() as mock_client, patch("docker_mcp.tools.nodes.time.sleep") as sleep:
+    with _patch() as mock_client, patch("docker_mcp.backend.nodes.time.sleep") as sleep:
         mock_client.return_value.nodes.get.return_value = node
         result = wait_node("n1", until="ready", timeout_seconds=10, poll_interval=0.01)
     assert result["met"] is True

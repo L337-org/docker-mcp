@@ -1,7 +1,7 @@
 import inspect
 from unittest.mock import MagicMock, patch
 
-from docker_mcp.tools.networks import (
+from docker_mcp.backend.networks import (
     network_connect,
     network_create,
     network_disconnect,
@@ -13,7 +13,7 @@ from docker_mcp.tools.networks import (
 
 
 def _patch():
-    return patch("docker_mcp.tools.networks._get_client")
+    return patch("docker_mcp.backend.networks._get_client")
 
 
 def test_network_create():

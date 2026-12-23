@@ -3,7 +3,7 @@
 # library of mcp tools for Docker Compose v2.
 #
 # Compose v2 is a Go CLI plugin (not part of the Docker Engine HTTP API), so these
-# tools shell out via the cross-platform helper in `tools/_cli.py`.
+# tools shell out via the cross-platform helper in `backend/_cli.py`.
 #
 # Convention: long-running subcommands run detached (`-d`) and non-interactively
 # (`-T`, `--no-follow`) so they can't block the MCP server. To stream logs or
@@ -24,9 +24,7 @@ import time
 from pathlib import Path
 from typing import Literal
 
-from docker_mcp.exceptions import ToolInputError
-from docker_mcp.server import tool
-from docker_mcp.tools._cli import (
+from docker_mcp.backend._cli import (
     CliResult,
     cli_variables,
     parse_json_or_ndjson,
@@ -41,7 +39,8 @@ from docker_mcp.tools._cli import (
     should_remote_exec,
     values_by_name,
 )
-from docker_mcp.tools.system import _get_client
+from docker_mcp.backend.system import _get_client
+from docker_mcp.exceptions import ToolInputError
 
 # Per-operation timeout ceilings (seconds). Builds and pulls can run for many minutes
 # against slow registries / large contexts, so they get longer ceilings than queries.
@@ -135,7 +134,6 @@ def _run_compose(
     return run_docker(["compose", *subcommand_args], cwd=cwd, timeout=timeout, host=host, extra_env=cli_env)
 
 
-@tool()
 def compose_up(  # noqa: DOC101,DOC103
     project_dir: str | None = None,
     files: list[str] | None = None,
@@ -183,7 +181,6 @@ def compose_up(  # noqa: DOC101,DOC103
     return _run_compose(args, cwd=project_dir, timeout=timeout_seconds, host=host, cli_env=cli_env).to_dict()
 
 
-@tool()
 def compose_down(  # noqa: DOC101,DOC103
     project_dir: str | None = None,
     files: list[str] | None = None,
@@ -218,7 +215,6 @@ def compose_down(  # noqa: DOC101,DOC103
     return _run_compose(args, cwd=project_dir, timeout=timeout_seconds, host=host).to_dict()
 
 
-@tool()
 def compose_ps(  # noqa: DOC101,DOC103
     project_dir: str | None = None,
     files: list[str] | None = None,
@@ -267,7 +263,6 @@ def compose_ps(  # noqa: DOC101,DOC103
     return {"services": services_list, "raw": result.to_dict(include_stdout=result.returncode != 0)}
 
 
-@tool()
 def compose_logs(  # noqa: DOC101,DOC103
     project_dir: str | None = None,
     files: list[str] | None = None,
@@ -312,7 +307,6 @@ def compose_logs(  # noqa: DOC101,DOC103
     return _run_compose(args, cwd=project_dir, timeout=_TIMEOUT_QUERY, host=host).to_dict()
 
 
-@tool()
 def compose_config(  # noqa: DOC101,DOC103
     project_dir: str | None = None,
     files: list[str] | None = None,
@@ -359,7 +353,6 @@ def compose_config(  # noqa: DOC101,DOC103
     return {"config": config, "raw": result.to_dict(include_stdout=result.returncode != 0)}
 
 
-@tool()
 def compose_build(  # noqa: DOC101,DOC103
     project_dir: str | None = None,
     files: list[str] | None = None,
@@ -400,7 +393,6 @@ def compose_build(  # noqa: DOC101,DOC103
     return _run_compose(args, cwd=project_dir, timeout=timeout_seconds, host=host, cli_env=cli_env).to_dict()
 
 
-@tool()
 def compose_pull(  # noqa: DOC101,DOC103
     project_dir: str | None = None,
     files: list[str] | None = None,
@@ -438,7 +430,6 @@ def compose_pull(  # noqa: DOC101,DOC103
     return _run_compose(args, cwd=project_dir, timeout=timeout_seconds, host=host).to_dict()
 
 
-@tool()
 def compose_restart(  # noqa: DOC101,DOC103
     project_dir: str | None = None,
     files: list[str] | None = None,
@@ -474,7 +465,6 @@ def compose_restart(  # noqa: DOC101,DOC103
     return _run_compose(args, cwd=project_dir, timeout=timeout_seconds, host=host).to_dict()
 
 
-@tool()
 def compose_stop(  # noqa: DOC101,DOC103
     project_dir: str | None = None,
     files: list[str] | None = None,
@@ -507,7 +497,6 @@ def compose_stop(  # noqa: DOC101,DOC103
     return _run_compose(args, cwd=project_dir, timeout=timeout_seconds, host=host).to_dict()
 
 
-@tool()
 def compose_start(  # noqa: DOC101,DOC103
     project_dir: str | None = None,
     files: list[str] | None = None,
@@ -537,7 +526,6 @@ def compose_start(  # noqa: DOC101,DOC103
     return _run_compose(args, cwd=project_dir, timeout=timeout_seconds, host=host).to_dict()
 
 
-@tool()
 def compose_run(  # noqa: DOC101,DOC103
     service: str,
     command: list[str] | None = None,
@@ -598,7 +586,6 @@ def compose_run(  # noqa: DOC101,DOC103
     return _run_compose(args, cwd=project_dir, timeout=timeout_seconds, host=host, cli_env=cli_env).to_dict()
 
 
-@tool()
 def compose_exec(  # noqa: DOC101,DOC103
     service: str,
     command: list[str],
@@ -649,7 +636,6 @@ def compose_exec(  # noqa: DOC101,DOC103
     return _run_compose(args, cwd=project_dir, timeout=timeout_seconds, host=host, cli_env=cli_env).to_dict()
 
 
-@tool()
 def compose_images(  # noqa: DOC101,DOC103
     project_dir: str | None = None,
     files: list[str] | None = None,
@@ -686,7 +672,6 @@ def compose_images(  # noqa: DOC101,DOC103
     return []
 
 
-@tool()
 def compose_port(  # noqa: DOC101,DOC103
     service: str,
     private_port: int,
@@ -890,7 +875,6 @@ def _wait_compose(
         time.sleep(min(poll_interval, remaining))
 
 
-@tool()
 def compose_top(  # noqa: DOC101,DOC103
     services: list[str] | None = None,
     project_dir: str | None = None,
@@ -1044,7 +1028,6 @@ def _remote_compose_cp(
     return result
 
 
-@tool()
 def compose_cp(  # noqa: DOC101,DOC103
     source: str,
     dest: str,
@@ -1107,7 +1090,6 @@ def compose_cp(  # noqa: DOC101,DOC103
     return _run_compose(args, cwd=project_dir, timeout=timeout_seconds, host=host).to_dict()
 
 
-@tool()
 def compose_kill(  # noqa: DOC101,DOC103
     services: list[str] | None = None,
     signal: str = "SIGKILL",
@@ -1144,7 +1126,6 @@ def compose_kill(  # noqa: DOC101,DOC103
     return _run_compose(args, cwd=project_dir, timeout=_TIMEOUT_QUERY, host=host).to_dict()
 
 
-@tool()
 def compose_pause(  # noqa: DOC101,DOC103
     services: list[str] | None = None,
     project_dir: str | None = None,
@@ -1174,7 +1155,6 @@ def compose_pause(  # noqa: DOC101,DOC103
     return _run_compose(args, cwd=project_dir, timeout=_TIMEOUT_QUERY, host=host).to_dict()
 
 
-@tool()
 def compose_unpause(  # noqa: DOC101,DOC103
     services: list[str] | None = None,
     project_dir: str | None = None,
@@ -1203,7 +1183,6 @@ def compose_unpause(  # noqa: DOC101,DOC103
     return _run_compose(args, cwd=project_dir, timeout=_TIMEOUT_QUERY, host=host).to_dict()
 
 
-@tool()
 def compose_list(all: bool = False, host: str | None = None) -> list:  # noqa: DOC101,DOC103
     """
     List compose projects known to the daemon (across all directories).

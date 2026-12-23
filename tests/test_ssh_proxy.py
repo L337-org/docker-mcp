@@ -8,8 +8,7 @@ from unittest.mock import MagicMock, patch
 import paramiko
 import pytest
 
-from docker_mcp.exceptions import RemoteFailureError
-from docker_mcp.tools._ssh_proxy import (
+from docker_mcp.backend._ssh_proxy import (
     SshDialStdioProxy,
     SshTarget,
     connect_socket_with_family_fallback,
@@ -18,6 +17,7 @@ from docker_mcp.tools._ssh_proxy import (
     parse_ssh_url,
     ssh_proxy_for_docker_host,
 )
+from docker_mcp.exceptions import RemoteFailureError
 
 # ---------- parse_ssh_url ----------
 
@@ -100,8 +100,8 @@ def test_connect_ssh_client_mirrors_docker_py_defaults(monkeypatch):
     fake_client = MagicMock()
     fake_sock = MagicMock()
     probe = MagicMock(return_value=fake_sock)
-    monkeypatch.setattr("docker_mcp.tools._ssh_proxy.connect_socket_with_family_fallback", probe)
-    with patch("docker_mcp.tools._ssh_proxy.paramiko.SSHClient", return_value=fake_client) as ssh_client_cls:
+    monkeypatch.setattr("docker_mcp.backend._ssh_proxy.connect_socket_with_family_fallback", probe)
+    with patch("docker_mcp.backend._ssh_proxy.paramiko.SSHClient", return_value=fake_client) as ssh_client_cls:
         result = connect_ssh_client("ssh://bob@example.com:2222")
     assert result is fake_client
     ssh_client_cls.assert_called_once_with()
@@ -118,8 +118,8 @@ def test_connect_ssh_client_omits_port_when_unresolved(monkeypatch):
     monkeypatch.setattr("os.path.exists", lambda _path: False)
     fake_client = MagicMock()
     probe = MagicMock(return_value=MagicMock())
-    monkeypatch.setattr("docker_mcp.tools._ssh_proxy.connect_socket_with_family_fallback", probe)
-    with patch("docker_mcp.tools._ssh_proxy.paramiko.SSHClient", return_value=fake_client):
+    monkeypatch.setattr("docker_mcp.backend._ssh_proxy.connect_socket_with_family_fallback", probe)
+    with patch("docker_mcp.backend._ssh_proxy.paramiko.SSHClient", return_value=fake_client):
         connect_ssh_client("ssh://bob@example.com")
     kwargs = fake_client.connect.call_args.kwargs
     assert "port" not in kwargs
@@ -140,10 +140,10 @@ def test_connect_ssh_client_passes_key_filename_and_proxycommand(tmp_path, monke
     fake_client = MagicMock()
     fake_proxy_command = MagicMock()
     probe = MagicMock(side_effect=AssertionError("should not be called when a ProxyCommand is in play"))
-    monkeypatch.setattr("docker_mcp.tools._ssh_proxy.connect_socket_with_family_fallback", probe)
+    monkeypatch.setattr("docker_mcp.backend._ssh_proxy.connect_socket_with_family_fallback", probe)
     with (
-        patch("docker_mcp.tools._ssh_proxy.paramiko.SSHClient", return_value=fake_client),
-        patch("docker_mcp.tools._ssh_proxy.paramiko.ProxyCommand", return_value=fake_proxy_command) as proxy_cmd_cls,
+        patch("docker_mcp.backend._ssh_proxy.paramiko.SSHClient", return_value=fake_client),
+        patch("docker_mcp.backend._ssh_proxy.paramiko.ProxyCommand", return_value=fake_proxy_command) as proxy_cmd_cls,
     ):
         connect_ssh_client("ssh://myhost")
     kwargs = fake_client.connect.call_args.kwargs
@@ -158,8 +158,8 @@ def test_connect_ssh_client_omits_timeout_kwargs_when_unset(monkeypatch):
     monkeypatch.setattr("os.path.exists", lambda _path: False)
     fake_client = MagicMock()
     probe = MagicMock(return_value=MagicMock())
-    monkeypatch.setattr("docker_mcp.tools._ssh_proxy.connect_socket_with_family_fallback", probe)
-    with patch("docker_mcp.tools._ssh_proxy.paramiko.SSHClient", return_value=fake_client):
+    monkeypatch.setattr("docker_mcp.backend._ssh_proxy.connect_socket_with_family_fallback", probe)
+    with patch("docker_mcp.backend._ssh_proxy.paramiko.SSHClient", return_value=fake_client):
         connect_ssh_client("ssh://bob@example.com")
     kwargs = fake_client.connect.call_args.kwargs
     assert "timeout" not in kwargs
@@ -176,8 +176,8 @@ def test_connect_ssh_client_bounds_connect_banner_and_auth_phases_when_timeout_g
     monkeypatch.setattr("os.path.exists", lambda _path: False)
     fake_client = MagicMock()
     probe = MagicMock(return_value=MagicMock())
-    monkeypatch.setattr("docker_mcp.tools._ssh_proxy.connect_socket_with_family_fallback", probe)
-    with patch("docker_mcp.tools._ssh_proxy.paramiko.SSHClient", return_value=fake_client):
+    monkeypatch.setattr("docker_mcp.backend._ssh_proxy.connect_socket_with_family_fallback", probe)
+    with patch("docker_mcp.backend._ssh_proxy.paramiko.SSHClient", return_value=fake_client):
         connect_ssh_client("ssh://bob@example.com", timeout=5.0)
     kwargs = fake_client.connect.call_args.kwargs
     assert kwargs["timeout"] == 5.0
@@ -194,8 +194,8 @@ def test_connect_ssh_client_caps_a_large_timeout(monkeypatch):
     monkeypatch.setattr("os.path.exists", lambda _path: False)
     fake_client = MagicMock()
     probe = MagicMock(return_value=MagicMock())
-    monkeypatch.setattr("docker_mcp.tools._ssh_proxy.connect_socket_with_family_fallback", probe)
-    with patch("docker_mcp.tools._ssh_proxy.paramiko.SSHClient", return_value=fake_client):
+    monkeypatch.setattr("docker_mcp.backend._ssh_proxy.connect_socket_with_family_fallback", probe)
+    with patch("docker_mcp.backend._ssh_proxy.paramiko.SSHClient", return_value=fake_client):
         connect_ssh_client("ssh://bob@example.com", timeout=1800.0)
     kwargs = fake_client.connect.call_args.kwargs
     assert kwargs["timeout"] == 30.0
@@ -210,9 +210,9 @@ def test_connect_ssh_client_wraps_connection_failure_with_guidance(monkeypatch):
     fake_client = MagicMock()
     fake_client.connect.side_effect = paramiko.AuthenticationException("no auth methods")
     monkeypatch.setattr(
-        "docker_mcp.tools._ssh_proxy.connect_socket_with_family_fallback", MagicMock(return_value=MagicMock())
+        "docker_mcp.backend._ssh_proxy.connect_socket_with_family_fallback", MagicMock(return_value=MagicMock())
     )
-    with patch("docker_mcp.tools._ssh_proxy.paramiko.SSHClient", return_value=fake_client):
+    with patch("docker_mcp.backend._ssh_proxy.paramiko.SSHClient", return_value=fake_client):
         with pytest.raises(RemoteFailureError, match="Could not establish the SSH connection"):
             connect_ssh_client("ssh://bob@example.com")
     # The half-open client is closed rather than leaked on the failure path.
@@ -225,10 +225,10 @@ def test_connect_ssh_client_wraps_family_fallback_probe_failure_with_guidance(mo
     monkeypatch.setattr("os.path.exists", lambda _path: False)
     fake_client = MagicMock()
     monkeypatch.setattr(
-        "docker_mcp.tools._ssh_proxy.connect_socket_with_family_fallback",
+        "docker_mcp.backend._ssh_proxy.connect_socket_with_family_fallback",
         MagicMock(side_effect=OSError("all addresses failed")),
     )
-    with patch("docker_mcp.tools._ssh_proxy.paramiko.SSHClient", return_value=fake_client):
+    with patch("docker_mcp.backend._ssh_proxy.paramiko.SSHClient", return_value=fake_client):
         with pytest.raises(RemoteFailureError, match="Could not establish the SSH connection"):
             connect_ssh_client("ssh://bob@example.com")
     fake_client.connect.assert_not_called()
@@ -464,8 +464,8 @@ def test_ssh_proxy_for_docker_host_connects_starts_and_tears_down():
             started["exited"] = True
 
     with (
-        patch("docker_mcp.tools._ssh_proxy.connect_ssh_client", return_value=fake_client) as connect,
-        patch("docker_mcp.tools._ssh_proxy.SshDialStdioProxy", FakeProxy),
+        patch("docker_mcp.backend._ssh_proxy.connect_ssh_client", return_value=fake_client) as connect,
+        patch("docker_mcp.backend._ssh_proxy.SshDialStdioProxy", FakeProxy),
     ):
         with ssh_proxy_for_docker_host("ssh://example.com") as proxy:
             assert proxy.port == 12345
@@ -492,8 +492,8 @@ def test_ssh_proxy_for_docker_host_forwards_timeout_to_connect():
             pass
 
     with (
-        patch("docker_mcp.tools._ssh_proxy.connect_ssh_client", return_value=fake_client) as connect,
-        patch("docker_mcp.tools._ssh_proxy.SshDialStdioProxy", FakeProxy),
+        patch("docker_mcp.backend._ssh_proxy.connect_ssh_client", return_value=fake_client) as connect,
+        patch("docker_mcp.backend._ssh_proxy.SshDialStdioProxy", FakeProxy),
     ):
         with ssh_proxy_for_docker_host("ssh://example.com", timeout=5.0):
             pass
@@ -503,8 +503,8 @@ def test_ssh_proxy_for_docker_host_forwards_timeout_to_connect():
 def test_ssh_proxy_for_docker_host_closes_ssh_client_even_on_error():
     fake_client = MagicMock()
     with (
-        patch("docker_mcp.tools._ssh_proxy.connect_ssh_client", return_value=fake_client),
-        patch("docker_mcp.tools._ssh_proxy.SshDialStdioProxy") as proxy_cls,
+        patch("docker_mcp.backend._ssh_proxy.connect_ssh_client", return_value=fake_client),
+        patch("docker_mcp.backend._ssh_proxy.SshDialStdioProxy") as proxy_cls,
     ):
         proxy_cls.return_value.__enter__.return_value = proxy_cls.return_value
         with pytest.raises(RuntimeError, match="boom"):

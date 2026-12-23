@@ -12,7 +12,7 @@ import tarfile
 
 import pytest
 
-from docker_mcp.tools.images import image_import, image_inspect, image_list, image_remove
+from docker_mcp.backend.images import image_import, image_inspect, image_list, image_remove
 
 _REPOSITORY = "docker-mcp-server-test/imported-rootfs"
 _TAG = "integration"

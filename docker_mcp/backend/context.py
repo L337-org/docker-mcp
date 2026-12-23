@@ -8,18 +8,16 @@
 
 import json
 
-from docker_mcp.exceptions import RemoteFailureError
-from docker_mcp.server import tool
-from docker_mcp.tools._cli import (
+from docker_mcp.backend._cli import (
     parse_ndjson,
     raise_on_cli_failure,
     run_docker,
     safe_positional,
     safe_spec_value,
 )
+from docker_mcp.exceptions import RemoteFailureError
 
 
-@tool()
 def context_list() -> list:
     """
     List Docker CLI contexts known to the host running this MCP server.
@@ -40,7 +38,6 @@ def context_list() -> list:
     return parse_ndjson(result.stdout, truncated=result.truncated, what="context ls output")
 
 
-@tool()
 def context_inspect(name: str) -> dict:  # noqa: DOC501,DOC503
     """
     Return the full configuration for a single Docker context.
@@ -65,7 +62,6 @@ def context_inspect(name: str) -> dict:  # noqa: DOC501,DOC503
     return parsed
 
 
-@tool()
 def context_create(
     name: str,
     docker_host: str,
@@ -113,7 +109,6 @@ def context_create(
     return run_docker(args).to_dict()
 
 
-@tool()
 def context_use(name: str) -> dict:  # noqa: DOC101,DOC103
     """
     Set the active Docker context for the CLI on the host running this MCP server.
@@ -130,7 +125,6 @@ def context_use(name: str) -> dict:  # noqa: DOC101,DOC103
     return run_docker(["context", "use", safe_positional(name, "context name")]).to_dict()
 
 
-@tool()
 def context_remove(name: str, force: bool = False) -> dict:  # noqa: DOC101,DOC103
     """
     Remove a Docker CLI context.

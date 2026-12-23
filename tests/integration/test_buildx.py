@@ -6,10 +6,9 @@ from pathlib import Path
 import pytest
 
 from docker_mcp._json_text import compact_json
-from docker_mcp.exceptions import RemoteFailureError
-from docker_mcp.tools._cli import has_plugin
-from docker_mcp.tools._results import PAGE_BUDGET_CHARS
-from docker_mcp.tools.buildx import (
+from docker_mcp.backend._cli import has_plugin
+from docker_mcp.backend._results import PAGE_BUDGET_CHARS
+from docker_mcp.backend.buildx import (
     buildx_build,
     buildx_du,
     buildx_history_inspect,
@@ -17,6 +16,7 @@ from docker_mcp.tools.buildx import (
     buildx_imagetools_inspect,
     buildx_list,
 )
+from docker_mcp.exceptions import RemoteFailureError
 from tests.integration.conftest import fail_unless_environmental
 
 # A minimal Dockerfile that produces a tiny image without pulling anything large.

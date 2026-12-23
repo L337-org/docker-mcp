@@ -44,6 +44,9 @@ for _tunable in (
 # could otherwise abort collection or skew the default single-host assumption the unit suite makes.
 os.environ.pop("DOCKER_MCP_SERVER_HOSTS", None)
 
+# After the clearing above, which it depends on: importing it imports `docker_mcp`.
+import tests.stand_in  # noqa: E402, F401 - registers the back end's operations as tools
+
 
 @pytest.fixture(autouse=True)
 def _force_host_install(monkeypatch):
@@ -54,7 +57,7 @@ def _force_host_install(monkeypatch):
     even when run inside a devcontainer (where `/.dockerenv` exists), so existing `stream_to_file`
     tests don't trip the mount check. Tests that exercise the in-container behaviour re-patch it.
     """
-    monkeypatch.setattr("docker_mcp.tools._utils.in_container", lambda: False)
+    monkeypatch.setattr("docker_mcp.backend._utils.in_container", lambda: False)
 
 
 @pytest.fixture(autouse=True)

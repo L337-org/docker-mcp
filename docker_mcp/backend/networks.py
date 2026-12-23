@@ -4,13 +4,11 @@
 
 from typing import Literal
 
-from docker_mcp.server import tool
-from docker_mcp.tools._labels import managed_filter, with_provenance
-from docker_mcp.tools._utils import drop_none
-from docker_mcp.tools.system import _get_client
+from docker_mcp.backend._labels import managed_filter, with_provenance
+from docker_mcp.backend._utils import drop_none
+from docker_mcp.backend.system import _get_client
 
 
-@tool()
 def network_create(  # noqa: DOC101,DOC103
     name: str,
     driver: str | None = None,
@@ -67,7 +65,6 @@ def network_create(  # noqa: DOC101,DOC103
     return _get_client(host).networks.create(name, **kwargs).attrs
 
 
-@tool()
 def network_inspect(  # noqa: DOC101,DOC103
     id_or_name: str,
     verbose: bool | None = None,
@@ -104,7 +101,6 @@ def network_inspect(  # noqa: DOC101,DOC103
     return _get_client(host).networks.get(id_or_name, **drop_none(verbose=verbose, scope=scope)).attrs
 
 
-@tool()
 def network_list(  # noqa: DOC101,DOC103
     names: list | None = None,
     ids: list | None = None,
@@ -146,7 +142,6 @@ def network_list(  # noqa: DOC101,DOC103
     return [{key: value for key, value in network.items() if key != "Containers"} for network in networks]
 
 
-@tool()
 def network_prune(filters: dict | None = None, host: str | None = None) -> dict:  # noqa: DOC101,DOC103
     """
     Remove networks that have no active container endpoints.
@@ -165,7 +160,6 @@ def network_prune(filters: dict | None = None, host: str | None = None) -> dict:
     return _get_client(host).networks.prune(filters=filters)
 
 
-@tool()
 def network_remove(id_or_name: str, host: str | None = None) -> bool:  # noqa: DOC101,DOC103
     """
     Remove a single custom network by id or name.
@@ -182,7 +176,6 @@ def network_remove(id_or_name: str, host: str | None = None) -> bool:  # noqa: D
     return True
 
 
-@tool()
 def network_connect(  # noqa: DOC101,DOC103
     id_or_name: str,
     container: str,
@@ -234,7 +227,6 @@ def network_connect(  # noqa: DOC101,DOC103
     return True
 
 
-@tool()
 def network_disconnect(  # noqa: DOC101,DOC103
     id_or_name: str,
     container: str,

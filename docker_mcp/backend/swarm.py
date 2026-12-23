@@ -2,13 +2,11 @@
 
 # library of mcp tools relating to docker swarm
 
+from docker_mcp.backend._utils import drop_none
+from docker_mcp.backend.system import _get_client
 from docker_mcp.exceptions import RemoteFailureError
-from docker_mcp.server import tool
-from docker_mcp.tools._utils import drop_none
-from docker_mcp.tools.system import _get_client
 
 
-@tool()
 def swarm_init(  # noqa: DOC101,DOC103
     advertise_addr: str | None = None,
     listen_addr: str = "0.0.0.0:2377",
@@ -69,7 +67,6 @@ def swarm_init(  # noqa: DOC101,DOC103
     return _get_client(host).swarm.init(**kwargs)
 
 
-@tool()
 def swarm_join(  # noqa: DOC101,DOC103
     remote_addrs: list,
     join_token: str,
@@ -107,7 +104,6 @@ def swarm_join(  # noqa: DOC101,DOC103
     return _get_client(host).swarm.join(**kwargs)
 
 
-@tool()
 def swarm_leave(force: bool = False, host: str | None = None) -> bool:  # noqa: DOC101,DOC103
     """
     Leave the current swarm.
@@ -125,7 +121,6 @@ def swarm_leave(force: bool = False, host: str | None = None) -> bool:  # noqa: 
     return _get_client(host).swarm.leave(force=force)
 
 
-@tool()
 def swarm_update(  # noqa: DOC101,DOC103,DOC501,DOC503
     rotate_worker_token: bool = False,
     rotate_manager_token: bool = False,
@@ -197,7 +192,6 @@ def swarm_update(  # noqa: DOC101,DOC103,DOC501,DOC503
     return True
 
 
-@tool()
 def swarm_inspect(host: str | None = None) -> dict:  # noqa: DOC101,DOC103
     """
     Inspect the swarm this daemon belongs to (id, spec, CA info).
@@ -214,7 +208,6 @@ def swarm_inspect(host: str | None = None) -> dict:  # noqa: DOC101,DOC103
     return {key: value for key, value in swarm.attrs.items() if key != "JoinTokens"}
 
 
-@tool()
 def swarm_unlock(key: str, host: str | None = None) -> bool:  # noqa: DOC101,DOC103
     """
     Unlock a manager node that is locked after restart due to autolock being enabled.
@@ -236,7 +229,6 @@ def swarm_unlock(key: str, host: str | None = None) -> bool:  # noqa: DOC101,DOC
     return _get_client(host).swarm.unlock(key)
 
 
-@tool()
 def swarm_unlock_key(host: str | None = None) -> dict:  # noqa: DOC101,DOC103
     """
     Return the swarm's current unlock key.
@@ -266,7 +258,6 @@ def _read_join_tokens(swarm: object) -> dict:
     return {"Worker": tokens.get("Worker"), "Manager": tokens.get("Manager")}
 
 
-@tool()
 def swarm_join_tokens(host: str | None = None) -> dict:  # noqa: DOC101,DOC103
     """
     Return the swarm's worker and manager join tokens.

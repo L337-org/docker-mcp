@@ -8,20 +8,18 @@ from typing import Literal, cast
 import docker
 import docker.models.services
 
-from docker_mcp.exceptions import CapabilityError, RemoteFailureError, ToolInputError
-from docker_mcp.server import tool
-from docker_mcp.tools._labels import managed_filter, with_provenance
-from docker_mcp.tools._utils import (
+from docker_mcp.backend._labels import managed_filter, with_provenance
+from docker_mcp.backend._utils import (
     MAX_PAYLOAD_BYTES,
     as_byte_chunks,
     close_stream_quietly,
     drop_none,
     join_bounded,
 )
-from docker_mcp.tools.system import _get_client
+from docker_mcp.backend.system import _get_client
+from docker_mcp.exceptions import CapabilityError, RemoteFailureError, ToolInputError
 
-# --- shared read helpers, also used by the service-logs:// / service-tasks:// resources in
-# resources.py, and by the service and stack waits behind system_wait ---
+# --- shared read helpers, also used by the service and stack waits behind system_wait ---
 
 _FAILING_TASK_STATES = frozenset({"failed", "rejected"})
 # `UpdateStatus.State` values after which a rolling update is over, and those where it stopped on a failure
@@ -269,7 +267,6 @@ def _task_rows(client: docker.DockerClient, tasks: list[dict], service_names: di
     return sorted(rows, key=lambda row: (row["name"] or "", row["since"] or ""))
 
 
-@tool()
 def service_create(  # noqa: DOC101,DOC103
     image: str, command: str | list | None = None, extra_kwargs: dict | None = None, host: str | None = None
 ) -> dict:
@@ -302,7 +299,6 @@ def service_create(  # noqa: DOC101,DOC103
     return _get_client(host).services.create(image, command=command, **kwargs).attrs
 
 
-@tool()
 def service_inspect(  # noqa: DOC101,DOC103
     id_or_name: str,
     insert_defaults: bool | None = None,
@@ -325,7 +321,6 @@ def service_inspect(  # noqa: DOC101,DOC103
     return _get_client(host).services.get(id_or_name, insert_defaults=insert_defaults).attrs
 
 
-@tool()
 def service_list(  # noqa: DOC101,DOC103
     filters: dict | None = None,
     status: bool | None = None,
@@ -367,7 +362,6 @@ def service_list(  # noqa: DOC101,DOC103
     return sorted((_service_row(s.attrs) for s in models), key=lambda row: row["name"] or "")
 
 
-@tool()
 def service_update(  # noqa: DOC101,DOC103,DOC501,DOC503
     id_or_name: str,
     updates: dict | None = None,
@@ -399,7 +393,6 @@ def service_update(  # noqa: DOC101,DOC103,DOC501,DOC503
     return True
 
 
-@tool()
 def service_remove(id_or_name: str, host: str | None = None) -> bool:  # noqa: DOC101,DOC103
     """
     Stop and remove a swarm service.
@@ -414,7 +407,6 @@ def service_remove(id_or_name: str, host: str | None = None) -> bool:  # noqa: D
     return True
 
 
-@tool()
 def service_ps(  # noqa: DOC101,DOC103
     id_or_name: str | None = None,
     filters: dict | None = None,
@@ -461,7 +453,6 @@ def service_ps(  # noqa: DOC101,DOC103
     return _task_rows(client, tasks, service_names)
 
 
-@tool()
 def service_logs(  # noqa: DOC101,DOC103,DOC501,DOC503
     id_or_name: str | None = None,
     task: str | None = None,
@@ -603,7 +594,6 @@ def _read_task_logs(task: str, params: dict, max_bytes: int, host: str | None) -
     return raw.decode("utf-8", errors="replace")
 
 
-@tool()
 def service_scale(id_or_name: str, replicas: int, host: str | None = None) -> bool:  # noqa: DOC101,DOC103
     """
     Set the desired replica count for a Replicated-mode swarm service.
@@ -627,7 +617,6 @@ def service_scale(id_or_name: str, replicas: int, host: str | None = None) -> bo
     return True
 
 
-@tool()
 def service_rollback(id_or_name: str, host: str | None = None) -> dict:  # noqa: DOC101,DOC103,DOC501,DOC503
     """
     Roll a swarm service back to its previous spec (the docker `service rollback` equivalent).
@@ -719,8 +708,8 @@ def _wait_service(
 ) -> dict:
     """Wait for a swarm service to converge; `system_wait(kind="service")` is the tool that calls this.
 
-    Never raises on timeout. Both modes count only tasks made from the current spec (`current_tasks` in
-    `service-tasks://{id_or_name}`): straight after an update is requested swarm clears `UpdateStatus`
+    Never raises on timeout. Both modes count only tasks made from the current spec:
+    straight after an update is requested swarm clears `UpdateStatus`
     and only later sets it to `updating`, while the old tasks still run, so counting every running task
     would report a rollout that has not started as finished. "running" polls until current-spec tasks
     reach the desired count, or run on every node a global service wants once it has any.

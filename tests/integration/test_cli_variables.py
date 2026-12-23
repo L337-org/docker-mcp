@@ -14,11 +14,11 @@ from pathlib import Path
 
 import pytest
 
-from docker_mcp.tools import _cli
-from docker_mcp.tools.buildx import buildx_bake, buildx_build
-from docker_mcp.tools.compose import compose_down, compose_exec, compose_run, compose_up
-from docker_mcp.tools.containers import container_logs, container_remove
-from docker_mcp.tools.system import system_wait
+from docker_mcp.backend import _cli
+from docker_mcp.backend.buildx import buildx_bake, buildx_build
+from docker_mcp.backend.compose import compose_down, compose_exec, compose_run, compose_up
+from docker_mcp.backend.containers import container_logs, container_remove
+from docker_mcp.backend.system import system_wait
 
 # Newlines, quotes, expansions and backslashes: what a shell or a `KEY=VALUE` token could mangle.
 _SECRET = "s3 cret\nline2 \"q\" 'q' $(nope) `nope` \\ end"

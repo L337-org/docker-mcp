@@ -2,13 +2,11 @@
 
 # library of mcp tools relating to volume management
 
-from docker_mcp.server import tool
-from docker_mcp.tools._labels import managed_filter, with_provenance
-from docker_mcp.tools._utils import drop_none
-from docker_mcp.tools.system import _get_client
+from docker_mcp.backend._labels import managed_filter, with_provenance
+from docker_mcp.backend._utils import drop_none
+from docker_mcp.backend.system import _get_client
 
 
-@tool()
 def volume_create(  # noqa: DOC101,DOC103
     name: str | None = None,
     driver: str | None = None,
@@ -46,7 +44,6 @@ def volume_create(  # noqa: DOC101,DOC103
     return _get_client(host).volumes.create(**kwargs).attrs
 
 
-@tool()
 def volume_inspect(name: str, host: str | None = None) -> dict:  # noqa: DOC101,DOC103
     """
     Get a volume's full inspect payload by name.
@@ -65,7 +62,6 @@ def volume_inspect(name: str, host: str | None = None) -> dict:  # noqa: DOC101,
     return _get_client(host).volumes.get(name).attrs
 
 
-@tool()
 def volume_list(  # noqa: DOC101,DOC103
     filters: dict | None = None,
     managed_only: bool = False,
@@ -91,7 +87,6 @@ def volume_list(  # noqa: DOC101,DOC103
     return [v.attrs for v in _get_client(host).volumes.list(**drop_none(filters=filters))]
 
 
-@tool()
 def volume_prune(filters: dict | None = None, host: str | None = None) -> dict:  # noqa: DOC101,DOC103
     """
     Remove volumes not referenced by any container, running or stopped.
@@ -111,7 +106,6 @@ def volume_prune(filters: dict | None = None, host: str | None = None) -> dict: 
     return _get_client(host).volumes.prune(filters=filters)
 
 
-@tool()
 def volume_remove(name: str, force: bool = False, host: str | None = None) -> bool:  # noqa: DOC101,DOC103
     """
     Remove a single volume by name.

@@ -2,9 +2,8 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
-from docker_mcp.exceptions import ToolInputError
-from docker_mcp.tools._cli import CliResult
-from docker_mcp.tools.stack import (
+from docker_mcp.backend._cli import CliResult
+from docker_mcp.backend.stack import (
     _wait_stack,
     stack_deploy,
     stack_list,
@@ -12,6 +11,7 @@ from docker_mcp.tools.stack import (
     stack_remove,
     stack_services,
 )
+from docker_mcp.exceptions import ToolInputError
 
 
 def _ok(stdout: str = "", stderr: str = "") -> CliResult:
@@ -23,7 +23,7 @@ def _fail(stderr: str, returncode: int = 1) -> CliResult:
 
 
 def _patch_run():
-    return patch("docker_mcp.tools.stack.run_docker")
+    return patch("docker_mcp.backend.stack.run_docker")
 
 
 # ---------- stack_deploy (action tool: raw dict, never raises on non-zero) ----------
@@ -120,7 +120,7 @@ def _models(documents):
 
 
 def _patch_client():
-    return patch("docker_mcp.tools.stack._get_client")
+    return patch("docker_mcp.backend.stack._get_client")
 
 
 def test_stack_list_groups_services_by_their_stack_label():
@@ -405,9 +405,9 @@ def test_only_stack_deploy_reaches_the_docker_cli():
     # Every stack tool but deploy is Engine calls, so none may shell out on any path - local or remote.
     with (
         _patch_client() as get_client,
-        patch("docker_mcp.tools.stack.run_docker") as run,
-        patch("docker_mcp.tools.stack.remote_stage_and_exec") as staged,
-        patch("docker_mcp.tools.stack.should_remote_exec", return_value=True) as should,
+        patch("docker_mcp.backend.stack.run_docker") as run,
+        patch("docker_mcp.backend.stack.remote_stage_and_exec") as staged,
+        patch("docker_mcp.backend.stack.should_remote_exec", return_value=True) as should,
     ):
         client = get_client.return_value
         _stack_parts(client)
@@ -428,9 +428,9 @@ def test_only_stack_deploy_reaches_the_docker_cli():
 
 def test_stack_deploy_stages_its_working_directory_when_there_is_no_local_cli():
     with (
-        patch("docker_mcp.tools.stack.should_remote_exec", return_value=True) as should,
-        patch("docker_mcp.tools.stack.remote_stage_and_exec", return_value=_ok("")) as staged,
-        patch("docker_mcp.tools.stack.run_docker") as run,
+        patch("docker_mcp.backend.stack.should_remote_exec", return_value=True) as should,
+        patch("docker_mcp.backend.stack.remote_stage_and_exec", return_value=_ok("")) as staged,
+        patch("docker_mcp.backend.stack.run_docker") as run,
     ):
         stack_deploy("api", ["docker-stack.yml"], cwd="/srv/app", host="prod")
     run.assert_not_called()
@@ -442,9 +442,9 @@ def test_stack_deploy_stages_its_working_directory_when_there_is_no_local_cli():
 
 def test_stack_deploy_uses_the_local_cli_when_it_can():
     with (
-        patch("docker_mcp.tools.stack.should_remote_exec", return_value=False),
-        patch("docker_mcp.tools.stack.remote_stage_and_exec") as staged,
-        patch("docker_mcp.tools.stack.run_docker", return_value=_ok("")) as run,
+        patch("docker_mcp.backend.stack.should_remote_exec", return_value=False),
+        patch("docker_mcp.backend.stack.remote_stage_and_exec") as staged,
+        patch("docker_mcp.backend.stack.run_docker", return_value=_ok("")) as run,
     ):
         stack_deploy("api", ["docker-stack.yml"], host="prod")
     staged.assert_not_called()
@@ -529,9 +529,9 @@ def _stack_wait(until, services, summaries=None, tasks=None, service_tasks=None,
         return _running(*[_CURRENT_SPEC] * last_running.get(filters["service"], 0))
 
     with (
-        patch("docker_mcp.tools.stack._get_client") as get_client,
-        patch("docker_mcp.tools.stack._read_service_task_summary", side_effect=summary),
-        patch("docker_mcp.tools.stack.time.sleep") as sleep,
+        patch("docker_mcp.backend.stack._get_client") as get_client,
+        patch("docker_mcp.backend.stack._read_service_task_summary", side_effect=summary),
+        patch("docker_mcp.backend.stack.time.sleep") as sleep,
     ):
         client = get_client.return_value
         client.services.list.side_effect = services
@@ -636,7 +636,7 @@ def test_stack_wait_converged_with_no_global_task_times_out_unmet():
 
 
 def test_runs_current_spec_ignores_the_runtime_key_tasks_do_not_carry():
-    from docker_mcp.tools.stack import _runs_current_spec
+    from docker_mcp.backend.stack import _runs_current_spec
 
     assert _runs_current_spec({"Spec": _CURRENT_SPEC}, _TEMPLATE) is True
     assert _runs_current_spec({"Spec": _OLD_SPEC}, _TEMPLATE) is False
@@ -675,9 +675,9 @@ def test_stack_wait_skips_a_service_removed_while_it_is_read():
         return _summary(1, 1)
 
     with (
-        patch("docker_mcp.tools.stack._get_client") as get_client,
-        patch("docker_mcp.tools.stack._read_service_task_summary", side_effect=summary),
-        patch("docker_mcp.tools.stack.time.sleep"),
+        patch("docker_mcp.backend.stack._get_client") as get_client,
+        patch("docker_mcp.backend.stack._read_service_task_summary", side_effect=summary),
+        patch("docker_mcp.backend.stack.time.sleep"),
     ):
         get_client.return_value.services.list.return_value = [web, db]
         get_client.return_value.api.tasks.side_effect = lambda filters: (
@@ -692,9 +692,9 @@ def test_stack_wait_skips_a_service_removed_while_it_is_read():
 def test_stack_wait_removed_reads_no_per_service_summary():
     web = _service("shop_web")
     with (
-        patch("docker_mcp.tools.stack._get_client") as get_client,
-        patch("docker_mcp.tools.stack._read_service_task_summary") as summary,
-        patch("docker_mcp.tools.stack.time.sleep"),
+        patch("docker_mcp.backend.stack._get_client") as get_client,
+        patch("docker_mcp.backend.stack._read_service_task_summary") as summary,
+        patch("docker_mcp.backend.stack.time.sleep"),
     ):
         get_client.return_value.services.list.side_effect = [[web], []]
         get_client.return_value.api.tasks.return_value = []
@@ -749,15 +749,15 @@ def test_stack_wait_does_not_count_a_stopped_task(state):
     [(-1, 1.0, "timeout_seconds must be >= 0"), (5, 0, "poll_interval must be > 0")],
 )
 def test_stack_wait_rejects_a_bad_bound_before_reading(timeout, interval, message):
-    with patch("docker_mcp.tools.stack._get_client") as get_client, pytest.raises(ToolInputError, match=message):
+    with patch("docker_mcp.backend.stack._get_client") as get_client, pytest.raises(ToolInputError, match=message):
         _wait_stack("shop", "removed", timeout, interval)
     get_client.assert_not_called()
 
 
 def test_stack_deploy_vars_reach_the_cli_environment_and_never_its_command_line():
     with (
-        patch("docker_mcp.tools.stack.should_remote_exec", return_value=False),
-        patch("docker_mcp.tools.stack.run_docker", return_value=_ok("")) as run,
+        patch("docker_mcp.backend.stack.should_remote_exec", return_value=False),
+        patch("docker_mcp.backend.stack.run_docker", return_value=_ok("")) as run,
     ):
         stack_deploy(name="app", compose_files=["stack.yml"], vars={"DB_PASS": "s3 cret"})
     assert run.call_args.kwargs["extra_env"] == {"DB_PASS": "s3 cret"}
@@ -766,8 +766,8 @@ def test_stack_deploy_vars_reach_the_cli_environment_and_never_its_command_line(
 
 def test_stack_deploy_vars_reach_the_remote_backend_as_extra_env():
     with (
-        patch("docker_mcp.tools.stack.should_remote_exec", return_value=True),
-        patch("docker_mcp.tools.stack.remote_stage_and_exec", return_value=_ok("")) as staged,
+        patch("docker_mcp.backend.stack.should_remote_exec", return_value=True),
+        patch("docker_mcp.backend.stack.remote_stage_and_exec", return_value=_ok("")) as staged,
     ):
         stack_deploy(name="app", compose_files=["stack.yml"], vars={"DB_PASS": "s3 cret"})
     assert staged.call_args.kwargs["extra_env"] == {"DB_PASS": "s3 cret"}
@@ -775,7 +775,7 @@ def test_stack_deploy_vars_reach_the_remote_backend_as_extra_env():
 
 def test_stack_deploy_refuses_a_reserved_name_in_vars_before_anything_runs():
     with (
-        patch("docker_mcp.tools.stack.run_docker") as run,
+        patch("docker_mcp.backend.stack.run_docker") as run,
         pytest.raises(ToolInputError, match="'LD_PRELOAD' is reserved"),
     ):
         stack_deploy(name="app", compose_files=["stack.yml"], vars={"LD_PRELOAD": "/tmp/x.so"})

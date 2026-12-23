@@ -1,13 +1,11 @@
 """A budget on the advertised surface, because AC.1.2 makes its size a tracked metric.
 
 Every byte here is paid for by every client on every session, before it has asked for anything.
-At this server's size the surface is the dominant cost of using it at all - which is exactly why
-it needs a number attached rather than an intention.
+A surface as wide as Docker's makes that the dominant cost of using the server at all, which is why it needs a
+number attached rather than an intention.
 
 WHAT IS MEASURED IS THE WIRE FORM, not the docstring. A tool costs its name, its description and
-its whole input schema, and the schema is a large share of it: `buildx_build` is 5,108 bytes on
-the wire against 3,412 of description (both anchors, drifting like the ones below). Measuring
-docstrings alone would have missed the schema-slimming work entirely, and would go green on a
+its whole input schema, and the schema is a large share of it.  Measuring docstrings alone would go green on a
 change that added twenty parameters.
 
 Bytes rather than tokens, deliberately. Tokens are what a model actually pays, but they need a
@@ -21,68 +19,42 @@ point: it forces the question "is this new parameter worth what every session wi
 to be asked once, in a pull request, rather than never.
 """
 
-import asyncio
 import json
+import os
+import subprocess
+import sys
 from dataclasses import dataclass
-from typing import Any
 
-import docker_mcp.tools  # noqa: F401 - importing registers the surface
-from docker_mcp.server import DISABLED_DOMAINS, NO_DESTRUCTIVE, READONLY, mcp
-
-# Each ceiling was set with roughly two per cent of headroom: enough that ordinary rewording does
-# not trip the gate, little enough that real growth does.
-#
-# The trailing figure is what the surface measured when the comment was last written, and it drifts
-# the moment anything ships - it is an anchor for reading the headroom, never a claim about now. Two
-# commits took the tool figure from 226,529 to 230,555 without either raising a ceiling or being
-# noticed, because the gate only speaks at the ceiling and the stale anchor read as 4,471 bytes of
-# room when 445 remained. Re-measure before trusting one:
-#
-#   python -c "import asyncio,json;from docker_mcp.server import mcp;\
-#   print(sum(len(json.dumps(t.model_dump(mode='json'),separators=(',',':')).encode()) \
-#   for t in asyncio.run(mcp.list_tools())))"
-MAX_SINGLE_TOOL_WIRE_BYTES = 4_900  # buildx_build, 4,780
-MAX_TOOL_WIRE_BYTES = 219_400  # 215,098
-MAX_PROMPT_WIRE_BYTES = 7_900  # 7,646
-# Lowered from 6,400 with the three `docker://` listing indexes: the saving is ratcheted in here
-# rather than left as headroom, so re-adding an index has to argue for itself the same way.
-MAX_RESOURCE_WIRE_BYTES = 4_700  # 4,614, resources and templates together
+# Each tool, prompt or resource added raises its ceiling to what it measures plus about two per cent: enough that
+# ordinary rewording does not trip the gate, little enough that real growth does.
+MAX_SINGLE_TOOL_WIRE_BYTES = 0
+MAX_TOOL_WIRE_BYTES = 0
+MAX_PROMPT_WIRE_BYTES = 0
+MAX_RESOURCE_WIRE_BYTES = 0  # resources and templates together
 # The default rendering only: the host caveat adds to it, and `tests/test_server.py` checks the longest
 # rendering against `INSTRUCTIONS_CHAR_LIMIT`, so this ceiling only has to stop the default creeping up.
-MAX_INSTRUCTIONS_BYTES = 1_790  # 1,777
-MAX_TOTAL_WIRE_BYTES = 233_700  # 229,161
+MAX_INSTRUCTIONS_BYTES = 64
+MAX_TOTAL_WIRE_BYTES = 64
 
-# Registration is gated at import time, so a switch in effect when `docker_mcp.server` was
-# imported shrinks the surface, and every budget below would pass while measuring something
-# else entirely. These are the values the server derived, not the environment they came from:
-# `env_flag` treats "0" as off, so reading the raw variable would disagree with the server
-# about what is actually in effect and fail on a setting that changed nothing.
-#
-# DOCKER_MCP_SERVER_ALLOW_SELF_TERMINATE is deliberately not here. It is read at call time to
-# bypass the self-termination guard and registers nothing, so it cannot shrink the surface.
+# Measured in a child, because this process also has the tools `tests/stand_in.py` registers.
+_MEASURE = """
+import asyncio, json
+from docker_mcp.server import mcp
 
+def wire(item):
+    return len(json.dumps(item.model_dump(mode="json"), separators=(",", ":")).encode())
 
-def _registration_switches_in_effect() -> list[str]:
-    """Name every import-time registration switch the server has in effect, as the server sees it.
+async def measure():
+    resources = [*await mcp.list_resources(), *await mcp.list_resource_templates()]
+    return {
+        "per_tool": {tool.name: wire(tool) for tool in await mcp.list_tools()},
+        "prompts": sum(map(wire, await mcp.list_prompts())),
+        "resources": sum(map(wire, resources)),
+        "instructions": len((mcp.instructions or "").encode()),
+    }
 
-    Returns:
-        list[str]: one entry per switch that is on, empty when the whole surface registered.
-    """
-    in_effect = []
-    if READONLY:
-        in_effect.append("DOCKER_MCP_SERVER_READONLY")
-    if NO_DESTRUCTIVE:
-        in_effect.append("DOCKER_MCP_SERVER_NO_DESTRUCTIVE")
-    if DISABLED_DOMAINS:
-        in_effect.append(f"DOCKER_MCP_SERVER_DISABLE={','.join(sorted(DISABLED_DOMAINS))}")
-    return in_effect
-
-
-# Floors, not exact counts. An exact count would fail on every new tool, which the byte budgets
-# already price; these only answer "am I looking at the full surface?".
-MIN_TOOLS = 150
-MIN_PROMPTS = 25
-MIN_RESOURCES = 5
+print(json.dumps(asyncio.run(measure())))
+"""
 
 
 @dataclass(frozen=True)
@@ -90,67 +62,30 @@ class Surface:
     """The advertised surface, measured in bytes as a client would receive it."""
 
     per_tool: dict[str, int]
-    tools: int
     prompts: int
     resources: int
     instructions: int
-    counts: tuple[int, int, int]
+
+    @property
+    def tools(self) -> int:
+        return sum(self.per_tool.values())
 
 
 def _surface() -> Surface:
-    """Collect the advertised surface as a client would receive it.
+    """Measure what the server offers with its default configuration.
+
+    Every server setting is left out of the child's environment, since a switch would shrink the surface
+    and the budgets would then pass on a fragment.
 
     Returns:
-        Surface: Wire sizes and counts for tools, prompts, resources and the router instructions.
+        Surface: wire sizes of the tools, prompts, resources and instructions
     """
-
-    def wire(item: Any) -> int:
-        return len(json.dumps(item.model_dump(mode="json"), separators=(",", ":")).encode())
-
-    async def collect() -> Surface:
-        tools = await mcp.list_tools()
-        prompts = await mcp.list_prompts()
-        resources = await mcp.list_resources()
-        templates = await mcp.list_resource_templates()
-        per_tool = {t.name: wire(t) for t in tools}
-        return Surface(
-            per_tool=per_tool,
-            tools=sum(per_tool.values()),
-            prompts=sum(wire(p) for p in prompts),
-            resources=sum(wire(r) for r in resources) + sum(wire(r) for r in templates),
-            instructions=len((mcp.instructions or "").encode()),
-            counts=(len(tools), len(prompts), len(resources) + len(templates)),
-        )
-
-    return asyncio.run(collect())
-
-
-def test_the_measured_surface_is_the_whole_surface() -> None:
-    """Guards every budget below: they mean nothing if the surface was cut before measuring.
-
-    A registration switch produces a smaller surface that passes every ceiling comfortably - 76
-    tools instead of 164 under READONLY - so a run would report the budget holding when it had
-    not been tested at all.
-
-    This asserts conftest is still doing its job rather than duplicating it. conftest pops these
-    variables at import time, before `docker_mcp.server` is imported, precisely so a developer
-    with one exported does not get a quietly different suite. If that scrubbing is ever removed,
-    the failure surfaces here with the reason attached instead of as an inexplicably comfortable
-    set of byte counts.
-    """
-    in_effect = _registration_switches_in_effect()
-    assert not in_effect, (
-        f"{', '.join(in_effect)} was in effect when docker_mcp.server was imported, which "
-        f"conftest is supposed to have prevented. The surface is now smaller than the one "
-        f"these ceilings describe, so every budget below is measuring a fragment"
+    env = {name: value for name, value in os.environ.items() if not name.startswith("DOCKER_MCP_SERVER_")}
+    child = subprocess.run(  # noqa: S603 - our own interpreter and a fixed script
+        [sys.executable, "-c", _MEASURE], capture_output=True, text=True, timeout=60, env=env
     )
-
-    tools, prompts, resources = _surface().counts
-    assert tools >= MIN_TOOLS and prompts >= MIN_PROMPTS and resources >= MIN_RESOURCES, (
-        f"found {tools} tools, {prompts} prompts and {resources} resources, fewer than the "
-        f"{MIN_TOOLS}/{MIN_PROMPTS}/{MIN_RESOURCES} floor - the surface did not register fully, "
-        f"so the budgets below would be measuring a fragment"
-    )
+    assert child.returncode == 0, child.stderr
+    return Surface(**json.loads(child.stdout))
 
 
 def test_no_single_tool_exceeds_its_share_of_the_surface() -> None:

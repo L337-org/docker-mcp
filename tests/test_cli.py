@@ -7,10 +7,9 @@ from unittest.mock import MagicMock, patch
 import pytest
 
 import docker_mcp._hosts as _hosts_mod
-import docker_mcp.tools._cli as cli_module
+import docker_mcp.backend._cli as cli_module
 from docker_mcp._hosts import Host, parse_registry
-from docker_mcp.exceptions import CapabilityError, RemoteFailureError, ToolInputError
-from docker_mcp.tools._cli import (
+from docker_mcp.backend._cli import (
     MAX_CLI_OUTPUT_BYTES,
     CliResult,
     has_plugin,
@@ -21,7 +20,8 @@ from docker_mcp.tools._cli import (
     run_docker,
     safe_positional,
 )
-from docker_mcp.tools._ssh_proxy import RemoteExecResult
+from docker_mcp.backend._ssh_proxy import RemoteExecResult
+from docker_mcp.exceptions import CapabilityError, RemoteFailureError, ToolInputError
 
 
 @pytest.fixture(autouse=True)
@@ -41,8 +41,8 @@ def _fake_completed(stdout: bytes = b"", stderr: bytes = b"", returncode: int = 
 
 def test_run_docker_passes_argv_list_and_no_shell():
     with (
-        patch("docker_mcp.tools._cli.shutil.which", return_value="/usr/bin/docker"),
-        patch("docker_mcp.tools._cli.subprocess.run", return_value=_fake_completed(b"hi\n")) as run,
+        patch("docker_mcp.backend._cli.shutil.which", return_value="/usr/bin/docker"),
+        patch("docker_mcp.backend._cli.subprocess.run", return_value=_fake_completed(b"hi\n")) as run,
     ):
         result = run_docker(["ps", "-a"])
     assert isinstance(result, CliResult)
@@ -56,15 +56,15 @@ def test_run_docker_passes_argv_list_and_no_shell():
 
 
 def test_run_docker_raises_when_binary_missing():
-    with patch("docker_mcp.tools._cli.shutil.which", return_value=None):
+    with patch("docker_mcp.backend._cli.shutil.which", return_value=None):
         with pytest.raises(CapabilityError, match="was not found on PATH"):
             run_docker(["version"])
 
 
 def test_run_docker_forwards_timeout_and_cwd_and_stdin():
     with (
-        patch("docker_mcp.tools._cli.shutil.which", return_value="/usr/bin/docker"),
-        patch("docker_mcp.tools._cli.subprocess.run", return_value=_fake_completed()) as run,
+        patch("docker_mcp.backend._cli.shutil.which", return_value="/usr/bin/docker"),
+        patch("docker_mcp.backend._cli.subprocess.run", return_value=_fake_completed()) as run,
     ):
         run_docker(["build", "-"], cwd="/tmp/ctx", timeout=300.0, stdin=b"FROM alpine")
     kwargs = run.call_args.kwargs
@@ -77,8 +77,8 @@ def test_run_docker_decodes_utf8_with_replace():
     # Half a UTF-8 surrogate followed by valid text — must not raise.
     payload = b"ok-\xff-end"
     with (
-        patch("docker_mcp.tools._cli.shutil.which", return_value="/usr/bin/docker"),
-        patch("docker_mcp.tools._cli.subprocess.run", return_value=_fake_completed(stdout=payload)),
+        patch("docker_mcp.backend._cli.shutil.which", return_value="/usr/bin/docker"),
+        patch("docker_mcp.backend._cli.subprocess.run", return_value=_fake_completed(stdout=payload)),
     ):
         result = run_docker(["version"])
     assert result.stdout.startswith("ok-")
@@ -89,8 +89,8 @@ def test_run_docker_decodes_utf8_with_replace():
 def test_run_docker_truncates_oversized_output():
     big = b"x" * (MAX_CLI_OUTPUT_BYTES + 100)
     with (
-        patch("docker_mcp.tools._cli.shutil.which", return_value="/usr/bin/docker"),
-        patch("docker_mcp.tools._cli.subprocess.run", return_value=_fake_completed(stdout=big)),
+        patch("docker_mcp.backend._cli.shutil.which", return_value="/usr/bin/docker"),
+        patch("docker_mcp.backend._cli.subprocess.run", return_value=_fake_completed(stdout=big)),
     ):
         result = run_docker(["logs", "x"])
     assert len(result.stdout) == MAX_CLI_OUTPUT_BYTES
@@ -100,8 +100,8 @@ def test_run_docker_truncates_oversized_output():
 def test_run_docker_truncated_flag_set_when_only_stderr_overflows():
     big = b"e" * (MAX_CLI_OUTPUT_BYTES + 1)
     with (
-        patch("docker_mcp.tools._cli.shutil.which", return_value="/usr/bin/docker"),
-        patch("docker_mcp.tools._cli.subprocess.run", return_value=_fake_completed(stderr=big, returncode=1)),
+        patch("docker_mcp.backend._cli.shutil.which", return_value="/usr/bin/docker"),
+        patch("docker_mcp.backend._cli.subprocess.run", return_value=_fake_completed(stderr=big, returncode=1)),
     ):
         result = run_docker(["version"])
     assert result.truncated is True
@@ -113,8 +113,8 @@ def test_run_docker_env_allowlist_drops_unrelated_vars(monkeypatch):
     monkeypatch.setenv("MY_SECRET", "leak-me")
     monkeypatch.setenv("PATH", "/usr/bin")
     with (
-        patch("docker_mcp.tools._cli.shutil.which", return_value="/usr/bin/docker"),
-        patch("docker_mcp.tools._cli.subprocess.run", return_value=_fake_completed()) as run,
+        patch("docker_mcp.backend._cli.shutil.which", return_value="/usr/bin/docker"),
+        patch("docker_mcp.backend._cli.subprocess.run", return_value=_fake_completed()) as run,
     ):
         run_docker(["version"])
     env = run.call_args.kwargs["env"]
@@ -136,9 +136,9 @@ def test_run_docker_rewrites_ssh_docker_host_to_local_proxy(monkeypatch):
             return False
 
     with (
-        patch("docker_mcp.tools._cli.shutil.which", return_value="/usr/bin/docker"),
-        patch("docker_mcp.tools._cli.subprocess.run", return_value=_fake_completed()) as run,
-        patch("docker_mcp.tools._cli.ssh_proxy_for_docker_host", return_value=FakeProxyCtx()) as ssh_proxy,
+        patch("docker_mcp.backend._cli.shutil.which", return_value="/usr/bin/docker"),
+        patch("docker_mcp.backend._cli.subprocess.run", return_value=_fake_completed()) as run,
+        patch("docker_mcp.backend._cli.ssh_proxy_for_docker_host", return_value=FakeProxyCtx()) as ssh_proxy,
     ):
         run_docker(["ps", "-a"])
     ssh_proxy.assert_called_once_with("ssh://bob@example.com", timeout=60.0)
@@ -162,9 +162,9 @@ def test_run_docker_passes_its_own_timeout_to_ssh_proxy_setup(monkeypatch):
             return False
 
     with (
-        patch("docker_mcp.tools._cli.shutil.which", return_value="/usr/bin/docker"),
-        patch("docker_mcp.tools._cli.subprocess.run", return_value=_fake_completed()),
-        patch("docker_mcp.tools._cli.ssh_proxy_for_docker_host", return_value=FakeProxyCtx()) as ssh_proxy,
+        patch("docker_mcp.backend._cli.shutil.which", return_value="/usr/bin/docker"),
+        patch("docker_mcp.backend._cli.subprocess.run", return_value=_fake_completed()),
+        patch("docker_mcp.backend._cli.ssh_proxy_for_docker_host", return_value=FakeProxyCtx()) as ssh_proxy,
     ):
         run_docker(["ps", "-a"], timeout=5.0)
     ssh_proxy.assert_called_once_with("ssh://bob@example.com", timeout=5.0)
@@ -173,9 +173,9 @@ def test_run_docker_passes_its_own_timeout_to_ssh_proxy_setup(monkeypatch):
 def test_run_docker_leaves_non_ssh_docker_host_untouched(monkeypatch):
     monkeypatch.setenv("DOCKER_HOST", "tcp://example:2375")
     with (
-        patch("docker_mcp.tools._cli.shutil.which", return_value="/usr/bin/docker"),
-        patch("docker_mcp.tools._cli.subprocess.run", return_value=_fake_completed()) as run,
-        patch("docker_mcp.tools._cli.ssh_proxy_for_docker_host") as ssh_proxy,
+        patch("docker_mcp.backend._cli.shutil.which", return_value="/usr/bin/docker"),
+        patch("docker_mcp.backend._cli.subprocess.run", return_value=_fake_completed()) as run,
+        patch("docker_mcp.backend._cli.ssh_proxy_for_docker_host") as ssh_proxy,
     ):
         run_docker(["ps", "-a"])
     ssh_proxy.assert_not_called()
@@ -201,9 +201,9 @@ def test_run_docker_drops_forwarded_tls_env_when_rewriting_ssh_host(monkeypatch)
             return False
 
     with (
-        patch("docker_mcp.tools._cli.shutil.which", return_value="/usr/bin/docker"),
-        patch("docker_mcp.tools._cli.subprocess.run", return_value=_fake_completed()) as run,
-        patch("docker_mcp.tools._cli.ssh_proxy_for_docker_host", return_value=FakeProxyCtx()),
+        patch("docker_mcp.backend._cli.shutil.which", return_value="/usr/bin/docker"),
+        patch("docker_mcp.backend._cli.subprocess.run", return_value=_fake_completed()) as run,
+        patch("docker_mcp.backend._cli.ssh_proxy_for_docker_host", return_value=FakeProxyCtx()),
     ):
         run_docker(["ps", "-a"])
     env = run.call_args.kwargs["env"]
@@ -216,8 +216,8 @@ def test_run_docker_keeps_tls_env_for_non_ssh_docker_host(monkeypatch):
     monkeypatch.setenv("DOCKER_TLS_VERIFY", "1")
     monkeypatch.setenv("DOCKER_CERT_PATH", "/certs")
     with (
-        patch("docker_mcp.tools._cli.shutil.which", return_value="/usr/bin/docker"),
-        patch("docker_mcp.tools._cli.subprocess.run", return_value=_fake_completed()) as run,
+        patch("docker_mcp.backend._cli.shutil.which", return_value="/usr/bin/docker"),
+        patch("docker_mcp.backend._cli.subprocess.run", return_value=_fake_completed()) as run,
     ):
         run_docker(["ps", "-a"])
     env = run.call_args.kwargs["env"]
@@ -228,8 +228,8 @@ def test_run_docker_keeps_tls_env_for_non_ssh_docker_host(monkeypatch):
 def test_run_docker_extra_env_overlays_allowlist(monkeypatch):
     monkeypatch.setenv("PATH", "/usr/bin")
     with (
-        patch("docker_mcp.tools._cli.shutil.which", return_value="/usr/bin/docker"),
-        patch("docker_mcp.tools._cli.subprocess.run", return_value=_fake_completed()) as run,
+        patch("docker_mcp.backend._cli.shutil.which", return_value="/usr/bin/docker"),
+        patch("docker_mcp.backend._cli.subprocess.run", return_value=_fake_completed()) as run,
     ):
         run_docker(["compose", "up"], extra_env={"COMPOSE_PROJECT_NAME": "demo"})
     env = run.call_args.kwargs["env"]
@@ -243,8 +243,8 @@ def test_run_docker_extra_env_tls_survives_apply_host_env(monkeypatch):
     monkeypatch.delenv("DOCKER_MCP_SERVER_HOSTS", raising=False)
     monkeypatch.setenv("PATH", "/usr/bin")
     with (
-        patch("docker_mcp.tools._cli.shutil.which", return_value="/usr/bin/docker"),
-        patch("docker_mcp.tools._cli.subprocess.run", return_value=_fake_completed()) as run,
+        patch("docker_mcp.backend._cli.shutil.which", return_value="/usr/bin/docker"),
+        patch("docker_mcp.backend._cli.subprocess.run", return_value=_fake_completed()) as run,
     ):
         run_docker(["version"], extra_env={"DOCKER_TLS_VERIFY": "1", "DOCKER_CERT_PATH": "/certs"})
     env = run.call_args.kwargs["env"]
@@ -255,10 +255,10 @@ def test_run_docker_extra_env_tls_survives_apply_host_env(monkeypatch):
 def test_run_docker_windows_sets_create_no_window():
     fake_flag = 0x08000000  # actual value of CREATE_NO_WINDOW; arbitrary for the test
     with (
-        patch("docker_mcp.tools._cli.sys.platform", "win32"),
+        patch("docker_mcp.backend._cli.sys.platform", "win32"),
         patch.object(cli_module.subprocess, "CREATE_NO_WINDOW", fake_flag, create=True),
-        patch("docker_mcp.tools._cli.shutil.which", return_value=r"C:\Program Files\Docker\docker.exe"),
-        patch("docker_mcp.tools._cli.subprocess.run", return_value=_fake_completed()) as run,
+        patch("docker_mcp.backend._cli.shutil.which", return_value=r"C:\Program Files\Docker\docker.exe"),
+        patch("docker_mcp.backend._cli.subprocess.run", return_value=_fake_completed()) as run,
     ):
         run_docker(["version"])
     assert run.call_args.kwargs["creationflags"] == fake_flag
@@ -266,31 +266,31 @@ def test_run_docker_windows_sets_create_no_window():
 
 def test_run_docker_non_windows_creationflags_zero():
     with (
-        patch("docker_mcp.tools._cli.sys.platform", "linux"),
-        patch("docker_mcp.tools._cli.shutil.which", return_value="/usr/bin/docker"),
-        patch("docker_mcp.tools._cli.subprocess.run", return_value=_fake_completed()) as run,
+        patch("docker_mcp.backend._cli.sys.platform", "linux"),
+        patch("docker_mcp.backend._cli.shutil.which", return_value="/usr/bin/docker"),
+        patch("docker_mcp.backend._cli.subprocess.run", return_value=_fake_completed()) as run,
     ):
         run_docker(["version"])
     assert run.call_args.kwargs["creationflags"] == 0
 
 
 def test_has_plugin_true_when_version_exits_zero():
-    with patch("docker_mcp.tools._cli.run_docker", return_value=CliResult(0, "v2.30", "", False)):
+    with patch("docker_mcp.backend._cli.run_docker", return_value=CliResult(0, "v2.30", "", False)):
         assert has_plugin("compose") is True
 
 
 def test_has_plugin_false_when_version_exits_nonzero():
-    with patch("docker_mcp.tools._cli.run_docker", return_value=CliResult(1, "", "no plugin", False)):
+    with patch("docker_mcp.backend._cli.run_docker", return_value=CliResult(1, "", "no plugin", False)):
         assert has_plugin("compose") is False
 
 
 def test_has_plugin_false_when_binary_missing():
-    with patch("docker_mcp.tools._cli.run_docker", side_effect=FileNotFoundError("nope")):
+    with patch("docker_mcp.backend._cli.run_docker", side_effect=FileNotFoundError("nope")):
         assert has_plugin("compose") is False
 
 
 def test_has_plugin_false_on_timeout():
-    with patch("docker_mcp.tools._cli.run_docker", side_effect=subprocess.TimeoutExpired(cmd="docker", timeout=10)):
+    with patch("docker_mcp.backend._cli.run_docker", side_effect=subprocess.TimeoutExpired(cmd="docker", timeout=10)):
         assert has_plugin("compose") is False
 
 
@@ -301,7 +301,7 @@ def test_has_plugin_is_cached_within_ttl():
         call_count["n"] += 1
         return CliResult(0, "v1", "", False)
 
-    with patch("docker_mcp.tools._cli.run_docker", side_effect=fake_run):
+    with patch("docker_mcp.backend._cli.run_docker", side_effect=fake_run):
         has_plugin("compose")
         has_plugin("compose")
         has_plugin("compose")
@@ -317,9 +317,9 @@ def test_has_plugin_reprobes_after_ttl_expires():
 
     # Force the cached entry to look older than the TTL so the next call re-probes — this is what
     # lets a plugin installed mid-session become visible without restarting the server.
-    with patch("docker_mcp.tools._cli.run_docker", side_effect=fake_run):
+    with patch("docker_mcp.backend._cli.run_docker", side_effect=fake_run):
         has_plugin("compose")
-        with patch("docker_mcp.tools._cli.time.monotonic", return_value=time.monotonic() + 10_000):
+        with patch("docker_mcp.backend._cli.time.monotonic", return_value=time.monotonic() + 10_000):
             has_plugin("compose")
     assert call_count["n"] == 2
 
@@ -331,7 +331,7 @@ def test_clear_plugin_cache_forces_reprobe():
         call_count["n"] += 1
         return CliResult(0, "v1", "", False)
 
-    with patch("docker_mcp.tools._cli.run_docker", side_effect=fake_run):
+    with patch("docker_mcp.backend._cli.run_docker", side_effect=fake_run):
         has_plugin("compose")
         cli_module._clear_plugin_cache()
         has_plugin("compose")
@@ -339,7 +339,7 @@ def test_clear_plugin_cache_forces_reprobe():
 
 
 def test_require_plugin_raises_when_missing():
-    with patch("docker_mcp.tools._cli.has_plugin", return_value=False):
+    with patch("docker_mcp.backend._cli.has_plugin", return_value=False):
         with pytest.raises(CapabilityError, match="'buildx' is not installed"):
             require_plugin("buildx")
 
@@ -347,14 +347,14 @@ def test_require_plugin_raises_when_missing():
 def test_require_plugin_message_names_ssh_as_an_alternative_to_installing():
     # compose/buildx/scout all share this helper and all support the remote-exec fallback, so the
     # message should point at it alongside the install guidance rather than naming only one remedy.
-    with patch("docker_mcp.tools._cli.has_plugin", return_value=False):
+    with patch("docker_mcp.backend._cli.has_plugin", return_value=False):
         with pytest.raises(CapabilityError, match="DOCKER_MCP_SERVER_HOSTS") as excinfo:
             require_plugin("scout")
     assert "ssh://" in str(excinfo.value)
 
 
 def test_require_plugin_silent_when_present():
-    with patch("docker_mcp.tools._cli.has_plugin", return_value=True):
+    with patch("docker_mcp.backend._cli.has_plugin", return_value=True):
         require_plugin("compose")
 
 
@@ -558,8 +558,8 @@ def _pin_hosts(monkeypatch, spec: str) -> None:
 def test_should_remote_exec_matrix(monkeypatch, hosts_spec, host, which, plugin_present, plugin, expected):
     _pin_hosts(monkeypatch, hosts_spec)
     with (
-        patch("docker_mcp.tools._cli.shutil.which", return_value=which),
-        patch("docker_mcp.tools._cli.has_plugin", return_value=plugin_present) as has,
+        patch("docker_mcp.backend._cli.shutil.which", return_value=which),
+        patch("docker_mcp.backend._cli.has_plugin", return_value=plugin_present) as has,
     ):
         assert cli_module.should_remote_exec(host, plugin=plugin) is expected
     if which is None or plugin is None:
@@ -571,8 +571,8 @@ def test_should_remote_exec_does_not_probe_for_a_non_ssh_host(monkeypatch):
     # transport check has to come first.
     _pin_hosts(monkeypatch, "prod=tcp://prod:2376")
     with (
-        patch("docker_mcp.tools._cli.shutil.which") as which,
-        patch("docker_mcp.tools._cli.has_plugin") as has,
+        patch("docker_mcp.backend._cli.shutil.which") as which,
+        patch("docker_mcp.backend._cli.has_plugin") as has,
     ):
         assert cli_module.should_remote_exec("prod", plugin="compose") is False
     which.assert_not_called()
@@ -582,7 +582,7 @@ def test_should_remote_exec_does_not_probe_for_a_non_ssh_host(monkeypatch):
 def test_should_remote_exec_false_for_platform_default_host(monkeypatch):
     # url=None is the platform socket/npipe, which is never reachable over SSH.
     monkeypatch.setattr(_hosts_mod, "_registry", {"box": Host("box", None)})
-    with patch("docker_mcp.tools._cli.shutil.which", return_value=None):
+    with patch("docker_mcp.backend._cli.shutil.which", return_value=None):
         assert cli_module.should_remote_exec("box", plugin="scout") is False
 
 
@@ -596,7 +596,7 @@ def _remote_result(stdout: bytes = b"", stderr: bytes = b"", returncode: int = 0
 def test_remote_exec_cli_runs_docker_on_the_resolved_ssh_url(monkeypatch):
     _pin_hosts(monkeypatch, "local=unix:///local.sock, prod=ssh://ops@prod:2222")
     with patch(
-        "docker_mcp.tools._cli.run_remote_exec", return_value=_remote_result(stdout=b"out\n", stderr=b"warn\n")
+        "docker_mcp.backend._cli.run_remote_exec", return_value=_remote_result(stdout=b"out\n", stderr=b"warn\n")
     ) as remote:
         result = cli_module.remote_exec_cli("prod", ["scout", "cves", "alpine"], timeout=42.0)
     assert remote.call_args.args == ("ssh://ops@prod:2222", ["docker", "scout", "cves", "alpine"])
@@ -607,7 +607,7 @@ def test_remote_exec_cli_runs_docker_on_the_resolved_ssh_url(monkeypatch):
 
 def test_remote_exec_cli_decodes_utf8_with_replace(monkeypatch):
     _pin_hosts(monkeypatch, "prod=ssh://ops@prod")
-    with patch("docker_mcp.tools._cli.run_remote_exec", return_value=_remote_result(stdout=b"ok-\xff-end")):
+    with patch("docker_mcp.backend._cli.run_remote_exec", return_value=_remote_result(stdout=b"ok-\xff-end")):
         result = cli_module.remote_exec_cli("prod", ["scout", "version"])
     assert result.stdout.startswith("ok-")
     assert result.stdout.endswith("-end")
@@ -617,7 +617,9 @@ def test_remote_exec_cli_carries_through_remote_truncation(monkeypatch):
     # The drain is the only place that saw the discarded bytes, so its flag has to survive even
     # though the retained output is (necessarily) within the cap by the time we decode it.
     _pin_hosts(monkeypatch, "prod=ssh://ops@prod")
-    with patch("docker_mcp.tools._cli.run_remote_exec", return_value=_remote_result(stdout=b"partial", truncated=True)):
+    with patch(
+        "docker_mcp.backend._cli.run_remote_exec", return_value=_remote_result(stdout=b"partial", truncated=True)
+    ):
         result = cli_module.remote_exec_cli("prod", ["scout", "sbom", "alpine"])
     assert result.truncated is True
     assert result.stdout == "partial"
@@ -626,7 +628,7 @@ def test_remote_exec_cli_carries_through_remote_truncation(monkeypatch):
 def test_remote_exec_cli_preserves_nonzero_exit_without_raising(monkeypatch):
     # Action tools return the raw result and decide for themselves; the backend must not raise for them.
     _pin_hosts(monkeypatch, "prod=ssh://ops@prod")
-    with patch("docker_mcp.tools._cli.run_remote_exec", return_value=_remote_result(stderr=b"boom", returncode=17)):
+    with patch("docker_mcp.backend._cli.run_remote_exec", return_value=_remote_result(stderr=b"boom", returncode=17)):
         result = cli_module.remote_exec_cli("prod", ["scout", "cves", "alpine"])
     assert (result.returncode, result.stderr) == (17, "boom")
 
@@ -635,7 +637,7 @@ def test_remote_exec_cli_propagates_timeout_as_timeout_expired(monkeypatch):
     # Same exception the local subprocess path raises, so a tool sees one contract either way.
     _pin_hosts(monkeypatch, "prod=ssh://ops@prod")
     with patch(
-        "docker_mcp.tools._cli.run_remote_exec",
+        "docker_mcp.backend._cli.run_remote_exec",
         side_effect=subprocess.TimeoutExpired(cmd=["docker", "scout", "cves"], timeout=5.0),
     ):
         with pytest.raises(subprocess.TimeoutExpired):
@@ -644,7 +646,7 @@ def test_remote_exec_cli_propagates_timeout_as_timeout_expired(monkeypatch):
 
 def test_remote_exec_cli_refuses_a_non_ssh_host(monkeypatch):
     _pin_hosts(monkeypatch, "prod=tcp://prod:2376")
-    with patch("docker_mcp.tools._cli.run_remote_exec") as remote:
+    with patch("docker_mcp.backend._cli.run_remote_exec") as remote:
         with pytest.raises(CapabilityError, match="not reached over ssh://"):
             cli_module.remote_exec_cli("prod", ["scout", "cves", "alpine"])
     remote.assert_not_called()
@@ -653,7 +655,7 @@ def test_remote_exec_cli_refuses_a_non_ssh_host(monkeypatch):
 def test_remote_exec_cli_refuses_stdin(monkeypatch):
     # Silently dropping it would make the remote path diverge from the local one invisibly.
     _pin_hosts(monkeypatch, "prod=ssh://ops@prod")
-    with patch("docker_mcp.tools._cli.run_remote_exec") as remote:
+    with patch("docker_mcp.backend._cli.run_remote_exec") as remote:
         with pytest.raises(ValueError, match="stdin"):
             cli_module.remote_exec_cli("prod", ["build", "-"], stdin=b"FROM alpine")
     remote.assert_not_called()
@@ -661,7 +663,7 @@ def test_remote_exec_cli_refuses_stdin(monkeypatch):
 
 def test_remote_exec_cli_forwards_extra_env_to_the_remote_command(monkeypatch):
     _pin_hosts(monkeypatch, "prod=ssh://ops@prod")
-    with patch("docker_mcp.tools._cli.run_remote_exec", return_value=RemoteExecResult(0, b"", b"", False)) as remote:
+    with patch("docker_mcp.backend._cli.run_remote_exec", return_value=RemoteExecResult(0, b"", b"", False)) as remote:
         cli_module.remote_exec_cli("prod", ["compose", "up"], extra_env={"DB_PASS": "s3cret"})
     assert remote.call_args.kwargs["env"] == {"DB_PASS": "s3cret"}
     assert "s3cret" not in " ".join(remote.call_args.args[1])
@@ -671,7 +673,7 @@ def test_remote_exec_cli_forwards_extra_env_to_the_remote_command(monkeypatch):
 
 
 def test_flag_values_recovers_the_paths_an_argv_names():
-    from docker_mcp.tools._cli import flag_values
+    from docker_mcp.backend._cli import flag_values
 
     args = ["compose", "-f", "a.yml", "-f", "sub/b.yml", "up", "-d"]
     assert flag_values(args, "-f") == ["a.yml", "sub/b.yml"]
@@ -679,7 +681,7 @@ def test_flag_values_recovers_the_paths_an_argv_names():
 
 
 def test_flag_values_ignores_a_trailing_flag_with_no_value():
-    from docker_mcp.tools._cli import flag_values
+    from docker_mcp.backend._cli import flag_values
 
     assert flag_values(["stack", "deploy", "-c"], "-c") == []
 
@@ -705,7 +707,7 @@ class _FakeSession:
         self.files.append(str(local_file))
         return f"{self.root}/file{len(self.files)}/{pathlib.Path(local_file).name}"
 
-    # Signature mirrors `RemoteStagingSession.exec` in docker_mcp/tools/_ssh_proxy.py.
+    # Signature mirrors `RemoteStagingSession.exec` in docker_mcp/backend/_ssh_proxy.py.
     def exec(self, argv, *, timeout, max_output_bytes, cwd=None, env=None):
         self.calls.append({"argv": list(argv), "timeout": timeout, "cwd": cwd, "cap": max_output_bytes, "env": env})
         return self.result or RemoteExecResult(returncode=0, stdout=b"", stderr=b"", truncated=False)
@@ -717,7 +719,7 @@ def _fake_staging(session):
 
 
 def _stage_patched(session):
-    return patch("docker_mcp.tools._cli.remote_staging_session", lambda *a, **k: _fake_staging(session))
+    return patch("docker_mcp.backend._cli.remote_staging_session", lambda *a, **k: _fake_staging(session))
 
 
 def test_remote_stage_and_exec_stages_the_given_cwd_and_runs_in_it(monkeypatch, tmp_path):
@@ -895,20 +897,20 @@ def test_remote_stage_and_exec_returns_the_commands_own_failure(monkeypatch, tmp
 
 
 def test_filter_args_renders_dict_as_repeated_filter_flags():
-    from docker_mcp.tools._cli import filter_args
+    from docker_mcp.backend._cli import filter_args
 
     assert filter_args({"name": "web"}) == ["--filter", "name=web"]
     assert filter_args(None) == []
 
 
 def test_filter_args_list_value_repeats_the_filter():
-    from docker_mcp.tools._cli import filter_args
+    from docker_mcp.backend._cli import filter_args
 
     assert filter_args({"label": ["a=1", "b=2"]}) == ["--filter", "label=a=1", "--filter", "label=b=2"]
 
 
 def test_filter_args_lowercases_booleans():
-    from docker_mcp.tools._cli import filter_args
+    from docker_mcp.backend._cli import filter_args
 
     assert filter_args({"dangling": True}) == ["--filter", "dangling=true"]
 
@@ -1054,7 +1056,7 @@ def test_remote_stage_and_exec_skips_the_session_entirely_when_nothing_will_be_s
         raise AssertionError("a staging session must not be opened when nothing will be staged")
 
     monkeypatch.setattr(cli_module, "remote_staging_session", _no_session)
-    with patch("docker_mcp.tools._cli.run_remote_exec", return_value=_remote_result(stdout=b"ok\n")) as remote:
+    with patch("docker_mcp.backend._cli.run_remote_exec", return_value=_remote_result(stdout=b"ok\n")) as remote:
         result = cli_module.remote_stage_and_exec(
             "prod",
             ["buildx", "create", "--config", "/etc/buildkitd.toml"],

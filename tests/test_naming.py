@@ -7,11 +7,11 @@
 import inspect
 import re
 
-import docker_mcp.tools
+import tests.stand_in
 from docker_mcp.server import _seen_tool_names
 
-# The approved namespace prefixes: one per tool domain, plus `host_` for the host-registry
-# surface (host_list). A new domain must add its prefix here AND follow the naming rule.
+# The approved namespace prefixes: one per tool domain. A new domain must add its prefix here AND
+# follow the naming rule.
 _APPROVED_PREFIXES = (
     "container",
     "image",
@@ -31,9 +31,6 @@ _APPROVED_PREFIXES = (
     "registry",
     "hub",
     "system",
-    "host",
-    "docs",
-    "tool",
 )
 
 _NAME_PATTERN = re.compile(rf"^({'|'.join(_APPROVED_PREFIXES)})_[a-z0-9_]+$")
@@ -96,9 +93,9 @@ _BANNED_PARAMS = frozenset(
 
 
 def _tool_functions():
-    """Yield (tool_name, function) for every registered tool, via the star-imported tools namespace."""
+    """Yield (tool_name, function) for every registered tool, from the stand-in."""
     for name in sorted(_seen_tool_names):
-        func = getattr(docker_mcp.tools, name, None)
+        func = tests.stand_in.TOOLS.get(name)
         if func is not None:
             yield name, func
 

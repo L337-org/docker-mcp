@@ -4,16 +4,14 @@
 
 import time
 
+from docker_mcp.backend.system import _get_client
 from docker_mcp.exceptions import RemoteFailureError, ToolInputError
-from docker_mcp.server import tool
-from docker_mcp.tools.system import _get_client
 
 # Ceiling on reading an upgrade's progress stream. An upgrade pulls the new version from its registry,
 # so it is sized like an image pull rather than a query.
 _UPGRADE_TIMEOUT_SECONDS = 600.0
 
 
-@tool()
 def plugin_inspect(name: str, host: str | None = None) -> dict:  # noqa: DOC101,DOC103
     """
     Return the full attrs for a single installed plugin.
@@ -31,7 +29,6 @@ def plugin_inspect(name: str, host: str | None = None) -> dict:  # noqa: DOC101,
     return _get_client(host).plugins.get(name).attrs
 
 
-@tool()
 def plugin_install(  # noqa: DOC101,DOC103
     remote: str,
     local_name: str | None = None,
@@ -69,7 +66,6 @@ def plugin_install(  # noqa: DOC101,DOC103
     return client.plugins.install(remote, local_name=local_name).attrs
 
 
-@tool()
 def plugin_list(host: str | None = None) -> list:  # noqa: DOC101,DOC103
     """
     List installed engine plugins with their full attrs.
@@ -85,7 +81,6 @@ def plugin_list(host: str | None = None) -> list:  # noqa: DOC101,DOC103
     return [p.attrs for p in _get_client(host).plugins.list()]
 
 
-@tool()
 def plugin_configure(name: str, options: dict, host: str | None = None) -> bool:  # noqa: DOC101,DOC103
     """
     Set runtime configuration options on an installed plugin.
@@ -106,7 +101,6 @@ def plugin_configure(name: str, options: dict, host: str | None = None) -> bool:
     return True
 
 
-@tool()
 def plugin_disable(name: str, force: bool = False, host: str | None = None) -> bool:  # noqa: DOC101,DOC103
     """
     Disable a plugin so it stops intercepting Docker API calls; the plugin remains installed.
@@ -126,7 +120,6 @@ def plugin_disable(name: str, force: bool = False, host: str | None = None) -> b
     return True
 
 
-@tool()
 def plugin_enable(name: str, timeout_seconds: int = 0, host: str | None = None) -> bool:  # noqa: DOC101,DOC103
     """
     Activate an installed plugin so Docker routes relevant API calls through it.
@@ -147,7 +140,6 @@ def plugin_enable(name: str, timeout_seconds: int = 0, host: str | None = None) 
     return True
 
 
-@tool()
 def plugin_remove(name: str, force: bool = False, host: str | None = None) -> bool:  # noqa: DOC101,DOC103
     """
     Uninstall an engine plugin from the daemon.
@@ -167,7 +159,6 @@ def plugin_remove(name: str, force: bool = False, host: str | None = None) -> bo
     return True
 
 
-@tool()
 def plugin_upgrade(  # noqa: DOC101,DOC103,DOC501,DOC503
     name: str,
     remote: str | None = None,

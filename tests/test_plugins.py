@@ -2,8 +2,7 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
-from docker_mcp.exceptions import RemoteFailureError, ToolInputError
-from docker_mcp.tools.plugins import (
+from docker_mcp.backend.plugins import (
     plugin_configure,
     plugin_disable,
     plugin_enable,
@@ -13,10 +12,11 @@ from docker_mcp.tools.plugins import (
     plugin_remove,
     plugin_upgrade,
 )
+from docker_mcp.exceptions import RemoteFailureError, ToolInputError
 
 
 def _patch():
-    return patch("docker_mcp.tools.plugins._get_client")
+    return patch("docker_mcp.backend.plugins._get_client")
 
 
 def test_plugin_inspect():
@@ -165,7 +165,7 @@ def test_plugin_upgrade_raises_an_error_the_daemon_reports_inside_the_stream():
 
 
 def test_plugin_upgrade_gives_up_on_a_stream_that_runs_past_its_deadline(monkeypatch):
-    from docker_mcp.tools import plugins
+    from docker_mcp.backend import plugins
 
     clock = iter([0.0, 1.0, 10_000.0])
     monkeypatch.setattr(plugins.time, "monotonic", lambda: next(clock))

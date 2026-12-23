@@ -606,7 +606,7 @@ def is_multi() -> bool:
 
 
 def registry() -> dict[str, Host]:
-    """A copy of the pinned registry, for host_list / the docker-mcp://hosts resource.
+    """A copy of the pinned registry, for listing the hosts to a client.
 
     Returns:
         dict: a copy of the pinned registry

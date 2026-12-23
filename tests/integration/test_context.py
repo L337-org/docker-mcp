@@ -3,8 +3,8 @@
 
 import pytest
 
+from docker_mcp.backend.context import context_inspect, context_list
 from docker_mcp.exceptions import RemoteFailureError
-from docker_mcp.tools.context import context_inspect, context_list
 
 
 def test_context_ls_returns_at_least_one_context():

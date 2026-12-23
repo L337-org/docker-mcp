@@ -13,7 +13,7 @@
 
 from datetime import UTC, datetime
 
-from docker_mcp.tools._utils import env_flag, package_version
+from docker_mcp.backend._utils import env_flag, package_version
 
 # Prefix for the provenance labels. A single constant so the namespace is trivially rebrandable.
 # Deliberately *not* reverse-DNS: the project name is distinctive enough to make a collision

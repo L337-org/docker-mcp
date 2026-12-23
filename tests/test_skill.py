@@ -10,12 +10,11 @@ authoring it and caught only by running the command against a real daemon:
 - `docker compose ps --format json` is NDJSON but `docker compose ls --format json` is a JSON array,
   so `jq -s` is required for one and silently wrong for the other.
 
-Structural checks (cross-references, orphans, parity counts) are derived from `tool_catalog()` and
-the filesystem rather than a copy of either, so adding a tool or a reference file fails here until
+Structural checks (cross-references, orphans, domains) are derived from the back end and the
+filesystem rather than a copy of either, so adding a domain or a reference file fails here until
 the skill is updated to match. Daemon-backed behaviour lives in `tests/integration/test_skill.py`.
 """
 
-import asyncio
 import re
 import shutil
 import subprocess
@@ -23,7 +22,7 @@ from pathlib import Path
 
 import pytest
 
-from docker_mcp.server import mcp, tool_catalog
+from docker_mcp.server import _tool_registry
 
 _REPO_ROOT = Path(__file__).resolve().parent.parent
 _SKILL_DIR = _REPO_ROOT / "skills" / "l337-docker"
@@ -323,51 +322,15 @@ def test_streaming_commands_are_bounded_in_every_snippet(skill_files, command, r
 
 
 # --------------------------------------------------------------------------------------------
-# Parity with the MCP server, derived from the live catalog
+# Coverage of the server's domains
 # --------------------------------------------------------------------------------------------
-
-
-def _parity_domain_counts() -> dict[str, int]:
-    """`### containers (25) - ...` and `### networks (7) / volumes (5) - ...` headings."""
-    counts: dict[str, int] = {}
-    for heading in re.findall(r"^### (.+)$", _COMPARISON_MD.read_text(encoding="utf-8"), re.M):
-        for domain, count in re.findall(r"([a-z]+) \((\d+)\)", heading):
-            counts[domain] = int(count)
-    return counts
-
-
-def _catalog_domain_counts() -> dict[str, int]:
-    counts: dict[str, int] = {}
-    for tool in tool_catalog()["tools"]:
-        counts[tool.get("domain") or "uncategorised"] = counts.get(tool.get("domain") or "uncategorised", 0) + 1
-    return counts
-
-
-def test_parity_covers_every_registered_tool_domain():
-    """Adding a domain to the server without covering it here leaves a silent gap in the skill."""
-    assert _parity_domain_counts().keys() == _catalog_domain_counts().keys()
-
-
-def test_parity_tool_counts_match_the_live_catalog():
-    """The per-domain counts are the cheap proxy for "every tool is accounted for": adding a tool
-    changes a count, which fails here until MCP_VS_SKILLS.md is revisited."""
-    assert _parity_domain_counts() == _catalog_domain_counts()
-
-
-def test_parity_names_every_registered_prompt():
-    """Each MCP prompt must map to a workflow, or the skill quietly loses that guidance."""
-    parity = _COMPARISON_MD.read_text(encoding="utf-8")
-    missing = [p["name"] for p in tool_catalog()["prompts"] if p["name"] not in parity]
-    assert not missing, f"prompts absent from MCP_VS_SKILLS.md: {missing}"
 
 
 def test_every_tool_domain_is_routed_somewhere_in_the_skill():
     """A domain nobody can find is not covered, whatever the comparison doc claims."""
     router = _SKILL_MD.read_text(encoding="utf-8")
     combined = router + "".join(p.read_text(encoding="utf-8") for p in _skill_files())
-    for domain in _catalog_domain_counts():
-        if domain == "uncategorised":
-            continue
+    for domain in sorted({record.domain for record in _tool_registry.values() if record.domain}):
         assert domain in combined, f"domain {domain!r} is never mentioned in the skill"
 
 
@@ -406,19 +369,6 @@ def test_every_measured_configuration_is_still_named_in_the_document(figures_scr
         )
 
 
-def test_the_triage_config_matches_the_disable_line_the_document_publishes(figures_script):
-    """The document tells a reader to paste one `DOCKER_MCP_SERVER_DISABLE` line; it must be the
-    line the triage figures were actually measured with, or every trimmed number is fiction."""
-    published = re.search(r"DOCKER_MCP_SERVER_DISABLE=([a-z,]+)", _COMPARISON_MD.read_text(encoding="utf-8"))
-    assert published, "MCP_VS_SKILLS.md no longer publishes a DOCKER_MCP_SERVER_DISABLE line"
-    domains = {d for d in _catalog_domain_counts() if d != "uncategorised"}
-    derived = figures_script._disable_value(domains, figures_script._CONFIGS["triage"]["keep"])
-    assert derived is not None
-    assert set(published.group(1).split(",")) == set(derived.split(",")), (
-        "the triage config in the script and the disable line in the document have diverged"
-    )
-
-
 def test_the_measurement_is_insulated_from_the_ambient_environment(figures_script, monkeypatch):
     """A figure that depends on whose shell measured it is not a reproducible figure.
 
@@ -444,33 +394,6 @@ def test_the_measurement_is_insulated_from_the_ambient_environment(figures_scrip
     # below the full surface would measure the full surface.
     configured = figures_script._child_env({"DOCKER_MCP_SERVER_DISABLE": "swarm"})
     assert configured["DOCKER_MCP_SERVER_DISABLE"] == "swarm"
-
-
-def test_every_task_composition_names_real_tools_and_files(figures_script):
-    """The per-task figures are chosen compositions, so a rename silently changes what they mean."""
-    registered = {tool["name"] for tool in tool_catalog()["tools"]}
-    for label, composition in figures_script._TASKS.items():
-        missing = [t for t in composition["tools"] if t not in registered]
-        assert not missing, f"task {label!r} names tools that are not registered: {missing}"
-        for relative in composition["skill_files"]:
-            assert (_SKILL_DIR / relative).is_file(), f"task {label!r} names a missing skill file: {relative}"
-
-
-def test_every_task_call_uses_only_the_tools_its_set_up_cost_counts(figures_script):
-    """A task's work figures are added to the cost of fetching its `tools`, so a call to anything else
-    would be work whose definition was never paid for, and the total would read cheaper than it is.
-    The schema check catches a renamed or misspelt argument, which the server ignores rather than
-    rejects, so a typo would otherwise measure the call with that argument at its default.
-    """
-    schemas = {tool.name: tool.input_schema for tool in asyncio.run(mcp.list_tools())}
-    for label, composition in figures_script._TASKS.items():
-        assert composition["server_calls"], f"task {label!r} makes no server calls"
-        assert composition["skill_commands"], f"task {label!r} runs no skill commands"
-        for name, arguments in composition["server_calls"]:
-            assert name in composition["tools"], f"task {label!r} calls {name!r} without counting its definition"
-            accepted = set(schemas[name].get("properties", {}))
-            unknown = set(arguments) - accepted
-            assert not unknown, f"task {label!r} passes {name!r} arguments it does not take: {sorted(unknown)}"
 
 
 def test_every_skill_command_is_word_for_word_from_the_file_it_names(figures_script):

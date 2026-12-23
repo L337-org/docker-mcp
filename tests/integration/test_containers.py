@@ -7,7 +7,9 @@ import uuid
 
 import pytest
 
-from docker_mcp.tools.containers import (
+from docker_mcp.backend.containers import (
+    _read_log_tail,
+    _read_stats_summary,
     container_exec,
     container_list,
     container_logs,
@@ -15,8 +17,7 @@ from docker_mcp.tools.containers import (
     container_run,
     container_stats,
 )
-from docker_mcp.tools.resources import get_container_logs_resource, get_container_stats_resource
-from docker_mcp.tools.system import _get_client, system_wait
+from docker_mcp.backend.system import _get_client, system_wait
 from tests.integration.conftest import fail_unless_environmental_error
 
 
@@ -119,12 +120,12 @@ def test_container_list_returns_list_entries_by_default_and_inspect_payloads_wit
     assert len(json.dumps(entry)) < len(json.dumps(full))
 
 
-def test_container_observability_resources_against_real_container(healthy_container):
-    # Logs resource returns a string (the container may be quiet; just assert the type and no error).
-    assert isinstance(get_container_logs_resource(healthy_container), str)
+def test_container_log_tail_and_stats_summary_against_real_container(healthy_container):
+    # The log tail is a string (the container may be quiet; just assert the type and no error).
+    assert isinstance(_read_log_tail(healthy_container), str)
 
-    # Stats resource returns the computed summary with the expected numeric keys.
-    stats = json.loads(get_container_stats_resource(healthy_container))
+    # The computed summary comes back with the expected numeric keys.
+    stats = _read_stats_summary(healthy_container)
     assert stats["container"] == healthy_container
     for key in ("cpu_percent", "mem_used_mb", "mem_limit_mb", "mem_percent"):
         assert isinstance(stats[key], (int, float))

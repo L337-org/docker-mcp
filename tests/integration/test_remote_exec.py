@@ -15,7 +15,7 @@ import subprocess
 
 import pytest
 
-from docker_mcp.tools._ssh_proxy import remote_staging_session, run_remote_exec
+from docker_mcp.backend._ssh_proxy import remote_staging_session, run_remote_exec
 
 _CAP = 262_144
 _HOST_ENV = "DOCKER_MCP_TEST_SSH_HOST"

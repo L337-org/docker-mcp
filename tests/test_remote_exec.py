@@ -1,4 +1,4 @@
-"""Tests for the SSH remote-exec primitives in `docker_mcp.tools._ssh_proxy`.
+"""Tests for the SSH remote-exec primitives in `docker_mcp.backend._ssh_proxy`.
 
 Split out from `test_ssh_proxy.py`, which covers the dial-stdio proxy (the other, older mechanism
 in that module). Follows the same conventions: paramiko is never really contacted — `SSHClient` is
@@ -8,7 +8,6 @@ a mock cannot verify.
 """
 
 import contextlib
-import glob
 import io
 import logging
 import os
@@ -28,8 +27,7 @@ from typing import cast
 import paramiko
 import pytest
 
-from docker_mcp.exceptions import CapabilityError, RemoteFailureError, ToolInputError
-from docker_mcp.tools._ssh_proxy import (
+from docker_mcp.backend._ssh_proxy import (
     _REMOTE_TERM_GRACE_SECONDS,
     _REMOTE_TIMEOUT_EXIT_CODE,
     PosixDialect,
@@ -46,6 +44,7 @@ from docker_mcp.tools._ssh_proxy import (
     remote_staging_session,
     run_remote_exec,
 )
+from docker_mcp.exceptions import CapabilityError, RemoteFailureError, ToolInputError
 
 _CAP = 1_048_576  # per-stream output cap used by tests that don't care about truncation
 
@@ -329,7 +328,7 @@ def test_run_remote_exec_validates_before_opening_a_connection(monkeypatch):
     """Rejecting the caller's own arguments must not cost an SSH handshake first."""
     connected = []
     monkeypatch.setattr(
-        "docker_mcp.tools._ssh_proxy.connect_ssh_client",
+        "docker_mcp.backend._ssh_proxy.connect_ssh_client",
         lambda *a, **k: connected.append(True),  # pyright: ignore[reportUnknownLambdaType]
     )
     with pytest.raises(subprocess.TimeoutExpired):
@@ -354,7 +353,7 @@ def _clock_advanced_past_the_watchdog():
     def fake_monotonic():
         return next(calls, 10_000.0)
 
-    with unittest.mock.patch("docker_mcp.tools._ssh_proxy.time.monotonic", fake_monotonic):
+    with unittest.mock.patch("docker_mcp.backend._ssh_proxy.time.monotonic", fake_monotonic):
         yield
 
 
@@ -559,14 +558,14 @@ def test_real_shell_mktemp_failure_exits_125_without_running_argv():
 
 
 @pytestmark_posix
-def test_real_shell_leaves_no_marker_file_behind():
+def test_real_shell_leaves_no_marker_file_behind(tmp_path, monkeypatch):
     """Covers the happy path and the early-`cd`-failure path, which used to strand its marker."""
-    pattern = os.path.join(os.environ.get("TMPDIR", "/tmp"), "docker-mcp-server.*")
-    before = set(glob.glob(pattern))
+    # A directory of its own: in the shared one, another test run's live marker looks like a stray.
+    monkeypatch.setenv("TMPDIR", str(tmp_path))
     _run_script(["true"], timeout=5)
     _run_script(["echo", "x"], timeout=5, cwd="/no-such-dir-zzz")
     _run_script(["sh", "-c", "exec sleep 30"], timeout=1, capture_timeout=15)  # timeout path
-    assert set(glob.glob(pattern)) - before == set()
+    assert list(tmp_path.iterdir()) == []
 
 
 @pytestmark_posix
@@ -896,14 +895,14 @@ def test_run_remote_exec_connects_detects_runs_and_closes(monkeypatch):
     channel = FakeChannel(stdout=[b"Linux\n"], exit_ready_immediately=True)
     fake = FakeSshClient(channel)
     client = cast(paramiko.SSHClient, fake)
-    monkeypatch.setattr("docker_mcp.tools._ssh_proxy.connect_ssh_client", lambda *a, **k: client)
+    monkeypatch.setattr("docker_mcp.backend._ssh_proxy.connect_ssh_client", lambda *a, **k: client)
 
     # After the uname probe the same fake channel serves the command; reload its scripted output.
     def fake_exec_remote(ssh_client, argv, **kwargs):
         assert ssh_client is client
         return "sentinel"
 
-    monkeypatch.setattr("docker_mcp.tools._ssh_proxy.exec_remote", fake_exec_remote)
+    monkeypatch.setattr("docker_mcp.backend._ssh_proxy.exec_remote", fake_exec_remote)
     result = run_remote_exec("ssh://bob@example.com", ["docker", "ps"], max_output_bytes=_CAP, timeout=5)
     assert result == "sentinel"
     assert fake.closed
@@ -912,9 +911,9 @@ def test_run_remote_exec_connects_detects_runs_and_closes(monkeypatch):
 def test_run_remote_exec_closes_the_client_even_on_failure(monkeypatch):
     fake = FakeSshClient(FakeChannel(stdout=[b"Linux\n"], exit_ready_immediately=True))
     client = cast(paramiko.SSHClient, fake)
-    monkeypatch.setattr("docker_mcp.tools._ssh_proxy.connect_ssh_client", lambda *a, **k: client)
+    monkeypatch.setattr("docker_mcp.backend._ssh_proxy.connect_ssh_client", lambda *a, **k: client)
     monkeypatch.setattr(
-        "docker_mcp.tools._ssh_proxy.exec_remote",
+        "docker_mcp.backend._ssh_proxy.exec_remote",
         lambda *a, **k: (_ for _ in ()).throw(RuntimeError("boom")),
     )
     with pytest.raises(RuntimeError, match="boom"):
@@ -926,7 +925,7 @@ def test_run_remote_exec_refuses_a_non_posix_host(monkeypatch):
     """End to end: a cmd/PowerShell host is refused with guidance, and the client still gets closed."""
     fake = FakeSshClient(FakeChannel(stdout=[b""], exit_status=127, exit_ready_immediately=True))
     client = cast(paramiko.SSHClient, fake)
-    monkeypatch.setattr("docker_mcp.tools._ssh_proxy.connect_ssh_client", lambda *a, **k: client)
+    monkeypatch.setattr("docker_mcp.backend._ssh_proxy.connect_ssh_client", lambda *a, **k: client)
     with pytest.raises(CapabilityError, match="no supported POSIX shell"):
         run_remote_exec("ssh://win-host", ["docker", "ps"], max_output_bytes=_CAP, timeout=5)
     assert fake.closed
@@ -1125,7 +1124,7 @@ class ScriptedHost:
 def _staging(host, *, docker_host="ssh://ops@prod"):
     """Open a staging session against a ScriptedHost, with paramiko's connect patched out."""
     client = cast(paramiko.SSHClient, host)
-    with unittest.mock.patch("docker_mcp.tools._ssh_proxy.connect_ssh_client", return_value=client):
+    with unittest.mock.patch("docker_mcp.backend._ssh_proxy.connect_ssh_client", return_value=client):
         with remote_staging_session(docker_host) as session:
             yield session
 
@@ -1261,7 +1260,7 @@ def test_exec_only_calls_still_work_against_a_split_brain_host(monkeypatch):
     """The guard is scoped to staging: a host whose SFTP is unusable can still run remote commands."""
     host = ScriptedHost(sftp=FakeSFTPClient(sees_exec_filesystem=False))
     client = cast(paramiko.SSHClient, host)
-    monkeypatch.setattr("docker_mcp.tools._ssh_proxy.connect_ssh_client", lambda *a, **k: client)
+    monkeypatch.setattr("docker_mcp.backend._ssh_proxy.connect_ssh_client", lambda *a, **k: client)
     result = run_remote_exec("ssh://ops@prod", ["docker", "ps"], max_output_bytes=_CAP, timeout=5)
     assert result.returncode == 0
     assert host.sftp_opens == 0  # never even asked for SFTP
@@ -1326,7 +1325,7 @@ def test_stage_tree_rejects_a_path_that_is_not_a_directory(tmp_path):
 
 
 def test_stage_tree_refuses_an_oversized_tree_with_actionable_guidance(tmp_path, monkeypatch):
-    monkeypatch.setattr("docker_mcp.tools._ssh_proxy._MAX_STAGE_BYTES", 1024)
+    monkeypatch.setattr("docker_mcp.backend._ssh_proxy._MAX_STAGE_BYTES", 1024)
     source = _project(tmp_path)
     (source / "big.bin").write_bytes(b"x" * 4096)
     host = ScriptedHost()
@@ -1341,7 +1340,7 @@ def test_stage_tree_refuses_an_oversized_tree_with_actionable_guidance(tmp_path,
 def test_stage_tree_refuses_too_many_entries(tmp_path, monkeypatch):
     # A large node_modules/.git can sit well under the byte cap and still make tar and the remote
     # extraction pathological.
-    monkeypatch.setattr("docker_mcp.tools._ssh_proxy._MAX_STAGE_FILES", 3)
+    monkeypatch.setattr("docker_mcp.backend._ssh_proxy._MAX_STAGE_FILES", 3)
     source = _project(tmp_path)
     for index in range(10):
         (source / f"f{index}").write_text("x", encoding="utf-8")
@@ -1356,7 +1355,7 @@ def test_stage_limits_are_checked_lazily_rather_than_after_a_full_walk(monkeypat
     The check consumes its entry stream, so a pathological tree is refused after a few thousand
     entries instead of being walked, tarred to local disk and pushed over SSH first.
     """
-    monkeypatch.setattr("docker_mcp.tools._ssh_proxy._MAX_STAGE_FILES", 3)
+    monkeypatch.setattr("docker_mcp.backend._ssh_proxy._MAX_STAGE_FILES", 3)
     consumed = 0
 
     def endless():
@@ -1388,7 +1387,7 @@ def test_stage_file_rejects_a_directory_and_an_oversized_file(tmp_path, monkeypa
     host = ScriptedHost()
     big = tmp_path / "big.bin"
     big.write_bytes(b"x" * 4096)
-    monkeypatch.setattr("docker_mcp.tools._ssh_proxy._MAX_STAGE_BYTES", 1024)
+    monkeypatch.setattr("docker_mcp.backend._ssh_proxy._MAX_STAGE_BYTES", 1024)
     with _staging(host) as session:
         with pytest.raises(ToolInputError, match="not a file"):
             session.stage_file(tmp_path)
@@ -1438,7 +1437,7 @@ def test_stage_build_context_keeps_a_named_dockerfile_the_patterns_would_exclude
 def test_stage_build_context_measures_only_what_dockerignore_includes(tmp_path, monkeypatch):
     # Excluding a large dataset is exactly why .dockerignore exists; the size check must respect it
     # rather than refusing a context whose staged form is tiny.
-    monkeypatch.setattr("docker_mcp.tools._ssh_proxy._MAX_STAGE_BYTES", 4096)
+    monkeypatch.setattr("docker_mcp.backend._ssh_proxy._MAX_STAGE_BYTES", 4096)
     source = _context(tmp_path, "data\n")
     (source / "data").mkdir()
     (source / "data" / "dump.bin").write_bytes(b"x" * 65_536)
@@ -1461,7 +1460,7 @@ def test_stage_build_context_rejects_a_path_that_is_not_a_directory(tmp_path):
 def test_session_exec_reuses_the_connection_and_runs_in_a_staged_directory(tmp_path):
     host = ScriptedHost()
     with unittest.mock.patch(
-        "docker_mcp.tools._ssh_proxy.connect_ssh_client", return_value=cast(paramiko.SSHClient, host)
+        "docker_mcp.backend._ssh_proxy.connect_ssh_client", return_value=cast(paramiko.SSHClient, host)
     ) as connect:
         with remote_staging_session("ssh://ops@prod") as session:
             destination = session.stage_tree(_project(tmp_path))
@@ -1477,11 +1476,11 @@ def test_session_exec_reuses_the_connection_and_runs_in_a_staged_directory(tmp_p
 def test_session_exec_propagates_a_timeout(tmp_path, monkeypatch):
     host = ScriptedHost()
     monkeypatch.setattr(
-        "docker_mcp.tools._ssh_proxy.exec_remote",
+        "docker_mcp.backend._ssh_proxy.exec_remote",
         lambda *a, **k: (_ for _ in ()).throw(subprocess.TimeoutExpired(cmd=["docker"], timeout=1)),
     )
     client = cast(paramiko.SSHClient, host)
-    with unittest.mock.patch("docker_mcp.tools._ssh_proxy.connect_ssh_client", return_value=client):
+    with unittest.mock.patch("docker_mcp.backend._ssh_proxy.connect_ssh_client", return_value=client):
         with pytest.raises(subprocess.TimeoutExpired):
             with remote_staging_session("ssh://ops@prod") as session:
                 session.exec(["docker", "ps"], timeout=1, max_output_bytes=_CAP)
@@ -1602,7 +1601,7 @@ def test_fetch_path_pulls_a_remote_file_directly(tmp_path):
 def test_read_file_reads_a_remote_file_into_memory_without_writing_here(monkeypatch):
     # Nothing lands on this host, so the in-container host-writable guard must not be reached: a server
     # in a container reading its own scratch output has no bind mount to write it to.
-    from docker_mcp.tools import _ssh_proxy
+    from docker_mcp.backend import _ssh_proxy
 
     monkeypatch.setattr(_ssh_proxy, "assert_host_writable", lambda path: pytest.fail("wrote to this host"))
     host = ScriptedHost()
@@ -1691,7 +1690,7 @@ def test_fetch_path_raises_when_the_remote_path_is_missing(tmp_path):
 
 
 def test_fetch_path_refuses_an_oversized_file(tmp_path, monkeypatch):
-    monkeypatch.setattr("docker_mcp.tools._ssh_proxy._MAX_STAGE_BYTES", 4)
+    monkeypatch.setattr("docker_mcp.backend._ssh_proxy._MAX_STAGE_BYTES", 4)
     host = ScriptedHost()
     remote_path = f"{ScriptedHost._STAGE_ROOT}/fetch1"
     host.sftp.remote_files[remote_path] = b"this is definitely too big"
@@ -1701,7 +1700,7 @@ def test_fetch_path_refuses_an_oversized_file(tmp_path, monkeypatch):
 
 
 def test_fetch_path_refuses_an_oversized_directory_by_bytes(tmp_path, monkeypatch):
-    monkeypatch.setattr("docker_mcp.tools._ssh_proxy._MAX_STAGE_BYTES", 4)
+    monkeypatch.setattr("docker_mcp.backend._ssh_proxy._MAX_STAGE_BYTES", 4)
     remote_path = f"{ScriptedHost._STAGE_ROOT}/fetch1"
     host = ScriptedHost(directories={remote_path}, remote_content={remote_path: {"big.bin": b"x" * 4096}})
     with _staging(host) as session:
@@ -1713,7 +1712,7 @@ def test_fetch_path_refuses_an_oversized_directory_by_bytes(tmp_path, monkeypatc
 
 
 def test_fetch_path_refuses_a_directory_with_too_many_entries(tmp_path, monkeypatch):
-    monkeypatch.setattr("docker_mcp.tools._ssh_proxy._MAX_STAGE_FILES", 2)
+    monkeypatch.setattr("docker_mcp.backend._ssh_proxy._MAX_STAGE_FILES", 2)
     remote_path = f"{ScriptedHost._STAGE_ROOT}/fetch1"
     content = {f"f{i}": b"x" for i in range(5)}
     host = ScriptedHost(directories={remote_path}, remote_content={remote_path: content})

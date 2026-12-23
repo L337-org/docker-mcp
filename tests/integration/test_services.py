@@ -1,18 +1,17 @@
 # integration tests for swarm service tools that need a real daemon in swarm mode.
 # run with: uv run pytest -m integration (requires `docker swarm init` first)
 
-import json
 import uuid
 
 import pytest
 
-from docker_mcp.tools.resources import get_service_tasks_resource
-from docker_mcp.tools.services import (
+from docker_mcp.backend.services import (
+    _read_service_task_summary,
     service_create,
     service_remove,
     service_scale,
 )
-from docker_mcp.tools.system import system_wait
+from docker_mcp.backend.system import system_wait
 
 
 def _wait_running(service):
@@ -57,7 +56,7 @@ def test_system_wait_service_running_converges_after_scale_real(running_service)
     assert result["detail"]["running_tasks"] == 3
 
 
-def test_service_resource_reflects_running_service(running_service):
+def test_service_task_summary_reflects_running_service(running_service):
     _wait_running(running_service)
-    summary = json.loads(get_service_tasks_resource(running_service))
+    summary = _read_service_task_summary(running_service)
     assert summary["running_tasks"] == 2

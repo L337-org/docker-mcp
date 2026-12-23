@@ -2,8 +2,7 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
-from docker_mcp.exceptions import RemoteFailureError
-from docker_mcp.tools.swarm import (
+from docker_mcp.backend.swarm import (
     swarm_init,
     swarm_inspect,
     swarm_join,
@@ -13,10 +12,11 @@ from docker_mcp.tools.swarm import (
     swarm_unlock_key,
     swarm_update,
 )
+from docker_mcp.exceptions import RemoteFailureError
 
 
 def _patch():
-    return patch("docker_mcp.tools.swarm._get_client")
+    return patch("docker_mcp.backend.swarm._get_client")
 
 
 def test_swarm_init():

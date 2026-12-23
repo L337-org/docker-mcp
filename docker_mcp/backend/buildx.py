@@ -8,7 +8,7 @@ instances and their history.
 #
 # Buildx is a CLI plugin layered on BuildKit; it covers multi-platform builds, modern
 # cache export/import, attestations (SBOM/provenance), and manifest-list operations.
-# These tools wrap the CLI via tools/_cli.py for cross-platform safety.
+# These tools wrap the CLI via backend/_cli.py for cross-platform safety.
 #
 # Remote-exec fallback (no local buildx plugin + an ssh:// target) splits this module three ways:
 # the query/lifecycle tools name nothing local and just run there; `buildx_bake` stages a working
@@ -22,9 +22,7 @@ import os
 import re
 from pathlib import Path
 
-from docker_mcp.exceptions import CapabilityError, ToolInputError, ToolRefusalError
-from docker_mcp.server import tool
-from docker_mcp.tools._cli import (
+from docker_mcp.backend._cli import (
     MAX_CLI_OUTPUT_BYTES,
     CliResult,
     RemoteStagingSession,
@@ -44,9 +42,10 @@ from docker_mcp.tools._cli import (
     should_remote_exec,
     values_by_name,
 )
-from docker_mcp.tools._results import call_identity, first_page, next_page, refuse_cursor_without_verbose
-from docker_mcp.tools._utils import drop_none
-from docker_mcp.tools.system import _get_client
+from docker_mcp.backend._results import call_identity, first_page, next_page, refuse_cursor_without_verbose
+from docker_mcp.backend._utils import drop_none
+from docker_mcp.backend.system import _get_client
+from docker_mcp.exceptions import CapabilityError, ToolInputError, ToolRefusalError
 
 # Per-operation timeout ceilings (seconds). Builds and pulls against slow registries or
 # large contexts routinely run for many minutes, so they get longer ceilings than queries.
@@ -334,7 +333,6 @@ def _stage_composite_paths(session: RemoteStagingSession, args: list[str], flag:
             args[index + 1] = f"{name}={staged}"
 
 
-@tool()
 def buildx_build(  # noqa: DOC101,DOC103,DOC501,DOC503
     context: str,
     tags: list[str] | None = None,
@@ -578,7 +576,6 @@ def _run_buildx_build_remotely(  # noqa: DOC502
         return run_in_session(session, ["buildx", *staged_args], timeout=timeout, extra_env=cli_env)
 
 
-@tool()
 def buildx_bake(  # noqa: DOC101,DOC103
     targets: list[str] | None = None,
     files: list[str] | None = None,
@@ -648,7 +645,6 @@ def buildx_bake(  # noqa: DOC101,DOC103
     ).to_dict()
 
 
-@tool()
 def buildx_imagetools_inspect(  # noqa: DOC101,DOC103,DOC501,DOC503
     image: str,
     raw: bool = False,
@@ -693,7 +689,6 @@ def buildx_imagetools_inspect(  # noqa: DOC101,DOC103,DOC501,DOC503
     return _run_buildx(args, timeout=_TIMEOUT_QUERY, host=host).to_dict()
 
 
-@tool()
 def buildx_imagetools_create(  # noqa: DOC101,DOC103,DOC501,DOC503
     target: str,
     sources: list[str],
@@ -746,7 +741,6 @@ def buildx_imagetools_create(  # noqa: DOC101,DOC103,DOC501,DOC503
     return _run_buildx(args, timeout=timeout_seconds, host=host, path_values=list(descriptor_files or [])).to_dict()
 
 
-@tool()
 def buildx_list(host: str | None = None) -> list:  # noqa: DOC101,DOC103
     """
     List builder instances.
@@ -764,7 +758,6 @@ def buildx_list(host: str | None = None) -> list:  # noqa: DOC101,DOC103
     return parse_ndjson(result.stdout, truncated=result.truncated, what="buildx ls output")
 
 
-@tool()
 def buildx_history_list(builder: str | None = None, host: str | None = None) -> list:  # noqa: DOC101,DOC103
     """
     List recent build records (BuildKit build history), parsed from `--format '{{json .}}'`.
@@ -788,7 +781,6 @@ def buildx_history_list(builder: str | None = None, host: str | None = None) -> 
     return parse_ndjson(result.stdout, truncated=result.truncated, what="buildx history ls output")
 
 
-@tool()
 def buildx_history_inspect(  # noqa: DOC101,DOC103
     ref: str = "",
     builder: str | None = None,
@@ -835,7 +827,6 @@ def buildx_history_inspect(  # noqa: DOC101,DOC103
     return parsed if isinstance(parsed, dict) else {"raw": result.stdout}
 
 
-@tool()
 def buildx_inspect(  # noqa: DOC101,DOC103
     name: str | None = None,
     bootstrap: bool = False,
@@ -918,7 +909,6 @@ def _du_summary(builder: str | None, host: str | None) -> dict:
     )
 
 
-@tool()
 def buildx_du(  # noqa: DOC101,DOC103
     verbose: bool = False, cursor: str | None = None, builder: str | None = None, host: str | None = None
 ) -> dict:
@@ -962,7 +952,6 @@ def buildx_du(  # noqa: DOC101,DOC103
     return first_page(call, summary | {"truncated": result.truncated}, items, host=host)
 
 
-@tool()
 def buildx_prune(  # noqa: DOC101,DOC103,DOC501,DOC503
     all: bool = False,
     filters: dict | None = None,
@@ -1066,7 +1055,6 @@ def _prune_build_cache_through_engine(
     return _get_client(host).images.prune_builds(**drop_none(filters=filters, all=True if all else None))
 
 
-@tool()
 def buildx_create(  # noqa: DOC101,DOC103
     name: str | None = None,
     # Not an enum: buildx drivers are pluggable (docker, docker-container, kubernetes, remote,
@@ -1132,7 +1120,6 @@ def buildx_create(  # noqa: DOC101,DOC103
     ).to_dict()
 
 
-@tool()
 def buildx_use(  # noqa: DOC101,DOC103
     name: str,
     default: bool = False,
@@ -1166,7 +1153,6 @@ def buildx_use(  # noqa: DOC101,DOC103
     return _run_buildx(args, timeout=_TIMEOUT_QUERY, host=host).to_dict()
 
 
-@tool()
 def buildx_remove(  # noqa: DOC101,DOC103,DOC501,DOC503
     name: str | None = None,
     all_inactive: bool = False,

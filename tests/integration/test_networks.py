@@ -5,7 +5,7 @@ import uuid
 
 import pytest
 
-from docker_mcp.tools.networks import network_create, network_list, network_remove
+from docker_mcp.backend.networks import network_create, network_list, network_remove
 from tests.integration.conftest import fail_unless_environmental_error
 
 

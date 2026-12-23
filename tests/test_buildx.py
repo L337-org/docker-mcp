@@ -7,11 +7,10 @@ from unittest.mock import patch
 import pytest
 
 from docker_mcp._json_text import compact_json
-from docker_mcp.exceptions import CapabilityError, RemoteFailureError, ToolInputError, ToolRefusalError
-from docker_mcp.tools import _results
-from docker_mcp.tools._cli import CliResult
-from docker_mcp.tools._results import PAGE_BUDGET_CHARS
-from docker_mcp.tools.buildx import (
+from docker_mcp.backend import _results
+from docker_mcp.backend._cli import CliResult
+from docker_mcp.backend._results import PAGE_BUDGET_CHARS
+from docker_mcp.backend.buildx import (
     buildx_bake,
     buildx_build,
     buildx_create,
@@ -26,11 +25,12 @@ from docker_mcp.tools.buildx import (
     buildx_remove,
     buildx_use,
 )
+from docker_mcp.exceptions import CapabilityError, RemoteFailureError, ToolInputError, ToolRefusalError
 
 
 @pytest.fixture(autouse=True)
 def _stub_plugin_check():  # pyright: ignore[reportUnusedFunction]
-    with patch("docker_mcp.tools.buildx.require_plugin"):
+    with patch("docker_mcp.backend.buildx.require_plugin"):
         yield
 
 
@@ -46,7 +46,7 @@ def _fail(stderr: str, returncode: int = 1) -> CliResult:
 
 
 def test_buildx_build_minimal_context_only():
-    with patch("docker_mcp.tools.buildx.run_docker", return_value=_ok()) as run:
+    with patch("docker_mcp.backend.buildx.run_docker", return_value=_ok()) as run:
         buildx_build(context=".")
     args = run.call_args.args[0]
     assert args[:3] == ["buildx", "build", "--progress=plain"]
@@ -54,7 +54,7 @@ def test_buildx_build_minimal_context_only():
 
 
 def test_buildx_build_passes_tags_and_platforms():
-    with patch("docker_mcp.tools.buildx.run_docker", return_value=_ok()) as run:
+    with patch("docker_mcp.backend.buildx.run_docker", return_value=_ok()) as run:
         buildx_build(context=".", tags=["org/app:v1", "org/app:latest"], platforms=["linux/amd64", "linux/arm64"])
     args = run.call_args.args[0]
     assert args.count("--tag") == 2
@@ -65,7 +65,7 @@ def test_buildx_build_passes_tags_and_platforms():
 
 
 def test_buildx_build_single_platform_passes_one_flag():
-    with patch("docker_mcp.tools.buildx.run_docker", return_value=_ok()) as run:
+    with patch("docker_mcp.backend.buildx.run_docker", return_value=_ok()) as run:
         buildx_build(context=".", platforms=["linux/amd64"])
     args = run.call_args.args[0]
     assert args.count("--platform") == 1
@@ -73,13 +73,13 @@ def test_buildx_build_single_platform_passes_one_flag():
 
 
 def test_buildx_build_omits_platform_when_not_supplied():
-    with patch("docker_mcp.tools.buildx.run_docker", return_value=_ok()) as run:
+    with patch("docker_mcp.backend.buildx.run_docker", return_value=_ok()) as run:
         buildx_build(context=".")
     assert "--platform" not in run.call_args.args[0]
 
 
 def test_buildx_build_dict_args_emit_repeated_flags():
-    with patch("docker_mcp.tools.buildx.run_docker", return_value=_ok()) as run:
+    with patch("docker_mcp.backend.buildx.run_docker", return_value=_ok()) as run:
         buildx_build(
             context=".",
             build_args={"VERSION": "1.0", "DEBUG": "1"},
@@ -97,17 +97,17 @@ def test_buildx_build_dict_args_emit_repeated_flags():
 
 
 def test_buildx_build_push_and_load_flags_independent():
-    with patch("docker_mcp.tools.buildx.run_docker", return_value=_ok()) as run:
+    with patch("docker_mcp.backend.buildx.run_docker", return_value=_ok()) as run:
         buildx_build(context=".", push=True)
     assert "--push" in run.call_args.args[0]
 
-    with patch("docker_mcp.tools.buildx.run_docker", return_value=_ok()) as run:
+    with patch("docker_mcp.backend.buildx.run_docker", return_value=_ok()) as run:
         buildx_build(context=".", load=True)
     assert "--load" in run.call_args.args[0]
 
 
 def test_buildx_build_cache_and_attestation_flags():
-    with patch("docker_mcp.tools.buildx.run_docker", return_value=_ok()) as run:
+    with patch("docker_mcp.backend.buildx.run_docker", return_value=_ok()) as run:
         buildx_build(
             context=".",
             cache_from=["type=registry,ref=org/cache"],
@@ -127,7 +127,7 @@ def test_buildx_build_cache_and_attestation_flags():
 
 
 def test_buildx_build_secret_and_ssh():
-    with patch("docker_mcp.tools.buildx.run_docker", return_value=_ok()) as run:
+    with patch("docker_mcp.backend.buildx.run_docker", return_value=_ok()) as run:
         buildx_build(context=".", secret=["id=npmrc,src=/home/user/.npmrc"], ssh=["default"])
     args = run.call_args.args[0]
     assert args[args.index("--secret") + 1] == "id=npmrc,src=/home/user/.npmrc"
@@ -137,7 +137,7 @@ def test_buildx_build_secret_and_ssh():
 def test_buildx_build_expands_a_leading_tilde_in_secret_src_and_build_contexts():
     # The CLI gets its argv without a shell, so a literal `~` would name nothing.
     home = str(pathlib.Path.home())
-    with patch("docker_mcp.tools.buildx.run_docker", return_value=_ok()) as run:
+    with patch("docker_mcp.backend.buildx.run_docker", return_value=_ok()) as run:
         buildx_build(
             context=".",
             secret=["id=npmrc,src=~/.npmrc", "id=token,env=NPM_TOKEN"],
@@ -153,7 +153,7 @@ def test_buildx_build_expands_a_leading_tilde_in_secret_src_and_build_contexts()
 def test_buildx_build_expands_a_leading_tilde_in_context_and_file():
     # The same no-shell argument as for secrets: `~/app` would otherwise reach buildx literally.
     home = str(pathlib.Path.home())
-    with patch("docker_mcp.tools.buildx.run_docker", return_value=_ok()) as run:
+    with patch("docker_mcp.backend.buildx.run_docker", return_value=_ok()) as run:
         buildx_build(context="~/app", file="~/app/Dockerfile.prod")
     args = run.call_args.args[0]
     assert args[-1] == f"{home}/app"
@@ -161,14 +161,14 @@ def test_buildx_build_expands_a_leading_tilde_in_context_and_file():
 
 
 def test_buildx_build_leaves_a_url_context_alone():
-    with patch("docker_mcp.tools.buildx.run_docker", return_value=_ok()) as run:
+    with patch("docker_mcp.backend.buildx.run_docker", return_value=_ok()) as run:
         buildx_build(context="https://github.com/acme/app.git#main")
     assert run.call_args.args[0][-1] == "https://github.com/acme/app.git#main"
 
 
 def test_buildx_build_expands_nothing_but_a_leading_tilde():
     # Globs and variables pass through untouched, and so does a `~user` with no such user.
-    with patch("docker_mcp.tools.buildx.run_docker", return_value=_ok()) as run:
+    with patch("docker_mcp.backend.buildx.run_docker", return_value=_ok()) as run:
         buildx_build(
             context=".",
             secret=["id=a,src=$HOME/a", "id=b,src=/tmp/*.txt", "id=c,src=/x/~/y", "id=d,src=~dmcpnosuchuser/x"],
@@ -183,7 +183,7 @@ def test_buildx_build_expands_nothing_but_a_leading_tilde():
 
 
 def test_buildx_build_returns_returncode_dict():
-    with patch("docker_mcp.tools.buildx.run_docker", return_value=_fail("build failed", returncode=2)):
+    with patch("docker_mcp.backend.buildx.run_docker", return_value=_fail("build failed", returncode=2)):
         result = buildx_build(context=".")
     assert result["returncode"] == 2
     assert result["stderr"] == "build failed"
@@ -198,14 +198,14 @@ def test_buildx_build_rejects_push_and_load_together():
 
 
 def test_buildx_bake_minimal_uses_progress_plain():
-    with patch("docker_mcp.tools.buildx.run_docker", return_value=_ok()) as run:
+    with patch("docker_mcp.backend.buildx.run_docker", return_value=_ok()) as run:
         buildx_bake()
     args = run.call_args.args[0]
     assert args[:3] == ["buildx", "bake", "--progress=plain"]
 
 
 def test_buildx_bake_targets_appended_last():
-    with patch("docker_mcp.tools.buildx.run_docker", return_value=_ok()) as run:
+    with patch("docker_mcp.backend.buildx.run_docker", return_value=_ok()) as run:
         buildx_bake(targets=["app", "tests"], files=["docker-bake.hcl"], push=True)
     args = run.call_args.args[0]
     # Targets are positional, must come after all flags
@@ -215,7 +215,7 @@ def test_buildx_bake_targets_appended_last():
 
 
 def test_buildx_bake_set_overrides_repeat():
-    with patch("docker_mcp.tools.buildx.run_docker", return_value=_ok()) as run:
+    with patch("docker_mcp.backend.buildx.run_docker", return_value=_ok()) as run:
         buildx_bake(set_overrides=["app.platform=linux/amd64", "tests.no-cache=true"])
     args = run.call_args.args[0]
     assert args.count("--set") == 2
@@ -225,7 +225,7 @@ def test_buildx_bake_set_overrides_repeat():
 
 
 def test_buildx_imagetools_inspect_default_args():
-    with patch("docker_mcp.tools.buildx.run_docker", return_value=_ok("[ ... ]")) as run:
+    with patch("docker_mcp.backend.buildx.run_docker", return_value=_ok("[ ... ]")) as run:
         result = buildx_imagetools_inspect("alpine:3.19")
     args = run.call_args.args[0]
     assert args[:3] == ["buildx", "imagetools", "inspect"]
@@ -236,11 +236,11 @@ def test_buildx_imagetools_inspect_default_args():
 
 
 def test_buildx_imagetools_inspect_raw_and_format():
-    with patch("docker_mcp.tools.buildx.run_docker", return_value=_ok()) as run:
+    with patch("docker_mcp.backend.buildx.run_docker", return_value=_ok()) as run:
         buildx_imagetools_inspect("alpine:3.19", raw=True)
     assert "--raw" in run.call_args.args[0]
 
-    with patch("docker_mcp.tools.buildx.run_docker", return_value=_ok()) as run:
+    with patch("docker_mcp.backend.buildx.run_docker", return_value=_ok()) as run:
         buildx_imagetools_inspect("alpine:3.19", format="{{json .}}")
     args = run.call_args.args[0]
     assert args[args.index("--format") + 1] == "{{json .}}"
@@ -255,7 +255,7 @@ def test_buildx_imagetools_inspect_rejects_raw_and_format_together():
 
 
 def test_buildx_imagetools_create_target_and_sources():
-    with patch("docker_mcp.tools.buildx.run_docker", return_value=_ok()) as run:
+    with patch("docker_mcp.backend.buildx.run_docker", return_value=_ok()) as run:
         buildx_imagetools_create(
             target="org/app:v1",
             sources=["org/app:v1-amd64", "org/app:v1-arm64"],
@@ -267,7 +267,7 @@ def test_buildx_imagetools_create_target_and_sources():
 
 
 def test_buildx_imagetools_create_append_dry_run_annotations():
-    with patch("docker_mcp.tools.buildx.run_docker", return_value=_ok()) as run:
+    with patch("docker_mcp.backend.buildx.run_docker", return_value=_ok()) as run:
         buildx_imagetools_create(
             target="org/app:v1",
             sources=["org/app:v1-amd64"],
@@ -294,7 +294,7 @@ def test_buildx_ls_parses_ndjson():
         '{"Name":"default","Driver":"docker","Current":true}\n'
         '{"Name":"remote","Driver":"docker-container","Current":false}\n'
     )
-    with patch("docker_mcp.tools.buildx.run_docker", return_value=_ok(body)) as run:
+    with patch("docker_mcp.backend.buildx.run_docker", return_value=_ok(body)) as run:
         result = buildx_list()
     args = run.call_args.args[0]
     assert args == ["buildx", "ls", "--format", "{{json .}}"]
@@ -305,7 +305,7 @@ def test_buildx_ls_parses_ndjson():
 
 
 def test_buildx_ls_raises_on_failure():
-    with patch("docker_mcp.tools.buildx.run_docker", return_value=_fail("daemon error")):
+    with patch("docker_mcp.backend.buildx.run_docker", return_value=_fail("daemon error")):
         with pytest.raises(RemoteFailureError, match="daemon error"):
             buildx_list()
 
@@ -313,7 +313,7 @@ def test_buildx_ls_raises_on_failure():
 def test_buildx_ls_drops_partial_record_when_truncated():
     body = '{"Name":"default","Current":true}\n{"Name":"remote",'  # second record cut off
     truncated_result = CliResult(returncode=0, stdout=body, stderr="", truncated=True)
-    with patch("docker_mcp.tools.buildx.run_docker", return_value=truncated_result):
+    with patch("docker_mcp.backend.buildx.run_docker", return_value=truncated_result):
         result = buildx_list()
     assert result == [{"Name": "default", "Current": True}]
 
@@ -340,7 +340,7 @@ _DU_TABLE_UNSHARED = (
 
 
 def test_buildx_du_returns_the_clis_own_totals_by_default():
-    with patch("docker_mcp.tools.buildx.run_docker", return_value=_ok(_DU_TABLE)) as run:
+    with patch("docker_mcp.backend.buildx.run_docker", return_value=_ok(_DU_TABLE)) as run:
         result = buildx_du(builder="builder-x")
     assert run.call_count == 1
     assert run.call_args.args[0] == ["buildx", "du", "--builder", "builder-x"]
@@ -354,13 +354,13 @@ def test_buildx_du_returns_the_clis_own_totals_by_default():
 
 
 def test_buildx_du_reports_only_the_totals_the_cli_prints_when_nothing_is_shared():
-    with patch("docker_mcp.tools.buildx.run_docker", return_value=_ok(_DU_TABLE_UNSHARED)):
+    with patch("docker_mcp.backend.buildx.run_docker", return_value=_ok(_DU_TABLE_UNSHARED)):
         assert buildx_du() == {"Total": "12.29MB", "Reclaimable": "12.29MB", "Records": 1}
 
 
 def test_buildx_du_on_an_empty_cache_reports_zero_records():
     table = "ID    RECLAIMABLE    SIZE    LAST ACCESSED\nReclaimable:\t0B\nTotal:\t\t0B\n"
-    with patch("docker_mcp.tools.buildx.run_docker", return_value=_ok(table)):
+    with patch("docker_mcp.backend.buildx.run_docker", return_value=_ok(table)):
         assert buildx_du() == {"Total": "0B", "Reclaimable": "0B", "Records": 0}
 
 
@@ -373,7 +373,7 @@ def _empty_store():
 
 def test_buildx_du_verbose_adds_the_records_to_the_totals(_empty_store):
     records = '{"ID":"abc","Size":"1MB"}\n{"ID":"def","Size":"2MB"}\n'
-    with patch("docker_mcp.tools.buildx.run_docker", side_effect=[_ok(_DU_TABLE), _ok(records)]) as run:
+    with patch("docker_mcp.backend.buildx.run_docker", side_effect=[_ok(_DU_TABLE), _ok(records)]) as run:
         result = buildx_du(verbose=True, builder="builder-x")
     assert [call.args[0] for call in run.call_args_list] == [
         ["buildx", "du", "--builder", "builder-x"],
@@ -387,7 +387,7 @@ def test_buildx_du_verbose_adds_the_records_to_the_totals(_empty_store):
 def test_buildx_du_verbose_pages_records_too_many_for_one_reply_from_one_run(_empty_store):
     # A builder in use holds hundreds of records; every page comes from the one listing, within budget.
     records = "".join(json.dumps({"ID": f"rec{n:04}", "Description": "x" * 300}) + "\n" for n in range(400))
-    with patch("docker_mcp.tools.buildx.run_docker", side_effect=[_ok(_DU_TABLE), _ok(records)]) as run:
+    with patch("docker_mcp.backend.buildx.run_docker", side_effect=[_ok(_DU_TABLE), _ok(records)]) as run:
         pages = [buildx_du(verbose=True)]
         while pages[-1]["next_cursor"]:
             pages.append(buildx_du(verbose=True, cursor=pages[-1]["next_cursor"]))
@@ -403,7 +403,7 @@ def test_buildx_du_refuses_a_cursor_without_verbose():
 
 def test_buildx_du_refuses_a_cursor_from_another_builder(_empty_store):
     records = "".join(json.dumps({"ID": f"rec{n:04}", "Description": "x" * 300}) + "\n" for n in range(400))
-    with patch("docker_mcp.tools.buildx.run_docker", side_effect=[_ok(_DU_TABLE), _ok(records)]):
+    with patch("docker_mcp.backend.buildx.run_docker", side_effect=[_ok(_DU_TABLE), _ok(records)]):
         cursor = buildx_du(verbose=True)["next_cursor"]
     with pytest.raises(ToolInputError, match="different arguments"):
         buildx_du(verbose=True, cursor=cursor, builder="other")
@@ -411,27 +411,27 @@ def test_buildx_du_refuses_a_cursor_from_another_builder(_empty_store):
 
 def test_buildx_du_verbose_says_when_the_output_cap_cut_the_records_short(_empty_store):
     cut = CliResult(returncode=0, stdout='{"ID":"abc"}\n{"ID":"de', stderr="", truncated=True)
-    with patch("docker_mcp.tools.buildx.run_docker", side_effect=[_ok(_DU_TABLE), cut]):
+    with patch("docker_mcp.backend.buildx.run_docker", side_effect=[_ok(_DU_TABLE), cut]):
         result = buildx_du(verbose=True)
     assert result["items"] == [{"ID": "abc"}] and result["truncated"] is True
 
 
 @pytest.mark.parametrize("verbose", [False, True])
 def test_buildx_du_raises_the_clis_error_when_it_fails(verbose):
-    with patch("docker_mcp.tools.buildx.run_docker", return_value=_fail("no builder found")):
+    with patch("docker_mcp.backend.buildx.run_docker", return_value=_fail("no builder found")):
         with pytest.raises(RemoteFailureError, match="buildx du.*no builder found"):
             buildx_du(verbose=verbose)
 
 
 def test_buildx_du_verbose_raises_when_the_record_listing_fails():
-    with patch("docker_mcp.tools.buildx.run_docker", side_effect=[_ok(_DU_TABLE), _fail("builder went away")]):
+    with patch("docker_mcp.backend.buildx.run_docker", side_effect=[_ok(_DU_TABLE), _fail("builder went away")]):
         with pytest.raises(RemoteFailureError, match="builder went away"):
             buildx_du(verbose=True)
 
 
 def test_buildx_du_refuses_when_the_output_cap_cut_off_the_totals():
     cut = CliResult(returncode=0, stdout=_DU_TABLE.split("Shared:")[0], stderr="", truncated=True)
-    with patch("docker_mcp.tools.buildx.run_docker", return_value=cut):
+    with patch("docker_mcp.backend.buildx.run_docker", return_value=cut):
         with pytest.raises(ToolRefusalError) as caught:
             buildx_du(builder="busy")
     message = str(caught.value)
@@ -448,13 +448,13 @@ def test_buildx_du_refuses_when_the_output_cap_cut_off_the_totals():
     ],
 )
 def test_buildx_du_fails_loudly_when_the_clis_layout_changes(stdout):
-    with patch("docker_mcp.tools.buildx.run_docker", return_value=_ok(stdout)):
+    with patch("docker_mcp.backend.buildx.run_docker", return_value=_ok(stdout)):
         with pytest.raises(RuntimeError, match="Could not read the totals from `docker buildx du` for the current"):
             buildx_du()
 
 
 def test_buildx_inspect_with_bootstrap():
-    with patch("docker_mcp.tools.buildx.run_docker", return_value=_ok("Name: default")) as run:
+    with patch("docker_mcp.backend.buildx.run_docker", return_value=_ok("Name: default")) as run:
         buildx_inspect(bootstrap=True)
     args = run.call_args.args[0]
     assert "--bootstrap" in args
@@ -467,13 +467,13 @@ def test_buildx_inspect_with_bootstrap():
 def _buildx_installed():  # pyright: ignore[reportUnusedFunction]
     # buildx_prune probes for the plugin to choose between the CLI and the Engine API; pin the answer
     # so these tests do not depend on what the machine running them has installed.
-    with patch("docker_mcp.tools.buildx.has_plugin", return_value=True):
+    with patch("docker_mcp.backend.buildx.has_plugin", return_value=True):
         yield
 
 
 @pytest.mark.usefixtures("_buildx_installed")
 def test_buildx_prune_always_passes_force():
-    with patch("docker_mcp.tools.buildx.run_docker", return_value=_ok()) as run:
+    with patch("docker_mcp.backend.buildx.run_docker", return_value=_ok()) as run:
         buildx_prune()
     args = run.call_args.args[0]
     assert args[:3] == ["buildx", "prune", "--force"]
@@ -481,7 +481,7 @@ def test_buildx_prune_always_passes_force():
 
 @pytest.mark.usefixtures("_buildx_installed")
 def test_buildx_prune_filter_and_space_flags():
-    with patch("docker_mcp.tools.buildx.run_docker", return_value=_ok()) as run:
+    with patch("docker_mcp.backend.buildx.run_docker", return_value=_ok()) as run:
         buildx_prune(
             all=True,
             filters={"until": "24h", "type": "exec.cachemount"},
@@ -501,10 +501,10 @@ def test_buildx_prune_filter_and_space_flags():
 def _no_buildx_and_no_ssh():
     """No buildx plugin here and a host not reached over ssh://: the Engine API path."""
     with (
-        patch("docker_mcp.tools.buildx.should_remote_exec", return_value=False),
-        patch("docker_mcp.tools.buildx.has_plugin", return_value=False),
-        patch("docker_mcp.tools.buildx._get_client") as client,
-        patch("docker_mcp.tools.buildx.run_docker") as run,
+        patch("docker_mcp.backend.buildx.should_remote_exec", return_value=False),
+        patch("docker_mcp.backend.buildx.has_plugin", return_value=False),
+        patch("docker_mcp.backend.buildx._get_client") as client,
+        patch("docker_mcp.backend.buildx.run_docker") as run,
     ):
         yield client, run
 
@@ -556,9 +556,9 @@ def test_buildx_prune_never_sends_the_deprecated_keep_storage():
 
 def test_buildx_prune_on_an_ssh_host_without_the_plugin_runs_remotely_not_through_the_engine():
     with (
-        patch("docker_mcp.tools.buildx.should_remote_exec", return_value=True),
-        patch("docker_mcp.tools.buildx.remote_exec_cli", return_value=_ok()) as remote,
-        patch("docker_mcp.tools.buildx._get_client") as client,
+        patch("docker_mcp.backend.buildx.should_remote_exec", return_value=True),
+        patch("docker_mcp.backend.buildx.remote_exec_cli", return_value=_ok()) as remote,
+        patch("docker_mcp.backend.buildx._get_client") as client,
     ):
         buildx_prune(reserved_space="10GB")
     assert remote.call_args.args[1][:3] == ["buildx", "prune", "--force"]
@@ -569,7 +569,7 @@ def test_buildx_prune_on_an_ssh_host_without_the_plugin_runs_remotely_not_throug
 
 
 def test_buildx_create_driver_opts_repeat():
-    with patch("docker_mcp.tools.buildx.run_docker", return_value=_ok()) as run:
+    with patch("docker_mcp.backend.buildx.run_docker", return_value=_ok()) as run:
         buildx_create(
             name="builder-x",
             driver="docker-container",
@@ -591,7 +591,7 @@ def test_buildx_create_driver_opts_repeat():
 
 
 def test_buildx_use_with_default_flags():
-    with patch("docker_mcp.tools.buildx.run_docker", return_value=_ok()) as run:
+    with patch("docker_mcp.backend.buildx.run_docker", return_value=_ok()) as run:
         buildx_use("builder-x", default=True, global_default=True)
     args = run.call_args.args[0]
     assert "--default" in args
@@ -610,7 +610,7 @@ def test_buildx_rm_rejects_name_and_all_inactive_together():
 
 
 def test_buildx_rm_all_inactive():
-    with patch("docker_mcp.tools.buildx.run_docker", return_value=_ok()) as run:
+    with patch("docker_mcp.backend.buildx.run_docker", return_value=_ok()) as run:
         buildx_remove(all_inactive=True, keep_state=True)
     args = run.call_args.args[0]
     assert args[:2] == ["buildx", "rm"]
@@ -619,7 +619,7 @@ def test_buildx_rm_all_inactive():
 
 
 def test_buildx_rm_named_with_force():
-    with patch("docker_mcp.tools.buildx.run_docker", return_value=_ok()) as run:
+    with patch("docker_mcp.backend.buildx.run_docker", return_value=_ok()) as run:
         buildx_remove(name="builder-x", force=True)
     args = run.call_args.args[0]
     assert "--force" in args
@@ -649,7 +649,7 @@ def test_buildx_imagetools_create_rejects_flag_like_source():
 
 def test_buildx_history_ls_parses_ndjson():
     ndjson = '{"ref":"a1","name":"build-a","status":"Completed"}\n{"ref":"b2","name":"build-b","status":"Error"}'
-    with patch("docker_mcp.tools.buildx.run_docker", return_value=_ok(ndjson)) as run:
+    with patch("docker_mcp.backend.buildx.run_docker", return_value=_ok(ndjson)) as run:
         result = buildx_history_list()
     assert [r["ref"] for r in result] == ["a1", "b2"]
     argv = run.call_args.args[0]
@@ -658,21 +658,21 @@ def test_buildx_history_ls_parses_ndjson():
 
 
 def test_buildx_history_ls_passes_builder():
-    with patch("docker_mcp.tools.buildx.run_docker", return_value=_ok("")) as run:
+    with patch("docker_mcp.backend.buildx.run_docker", return_value=_ok("")) as run:
         buildx_history_list(builder="mybuilder")
     argv = run.call_args.args[0]
     assert "--builder" in argv and "mybuilder" in argv
 
 
 def test_buildx_history_ls_raises_on_failure():
-    with patch("docker_mcp.tools.buildx.run_docker", return_value=_fail('unknown command "history"')):
+    with patch("docker_mcp.backend.buildx.run_docker", return_value=_fail('unknown command "history"')):
         with pytest.raises(RemoteFailureError, match="buildx history ls"):
             buildx_history_list()
 
 
 def test_buildx_history_inspect_parses_json_object():
     body = '{"Name":"build-a","Ref":"a1","Duration":72500142,"Status":"completed"}'
-    with patch("docker_mcp.tools.buildx.run_docker", return_value=_ok(body)) as run:
+    with patch("docker_mcp.backend.buildx.run_docker", return_value=_ok(body)) as run:
         result = buildx_history_inspect(ref="a1")
     assert result["Ref"] == "a1"
     argv = run.call_args.args[0]
@@ -682,7 +682,7 @@ def test_buildx_history_inspect_parses_json_object():
 
 
 def test_buildx_history_inspect_omits_ref_when_empty():
-    with patch("docker_mcp.tools.buildx.run_docker", return_value=_ok("{}")) as run:
+    with patch("docker_mcp.backend.buildx.run_docker", return_value=_ok("{}")) as run:
         buildx_history_inspect()
     argv = run.call_args.args[0]
     # No trailing ref positional — buildx then inspects the most recent build.
@@ -692,7 +692,7 @@ def test_buildx_history_inspect_omits_ref_when_empty():
 def test_buildx_history_inspect_normalizes_qualified_ls_ref():
     # A `buildx history ls` ref is "<builder>/<node>/<id>", but inspect only accepts the bare id —
     # the tool reduces it and targets the builder named in the ref.
-    with patch("docker_mcp.tools.buildx.run_docker", return_value=_ok("{}")) as run:
+    with patch("docker_mcp.backend.buildx.run_docker", return_value=_ok("{}")) as run:
         buildx_history_inspect(ref="default/default/abc123")
     argv = run.call_args.args[0]
     assert argv[-1] == "abc123"  # bare id, not the qualified path
@@ -700,7 +700,7 @@ def test_buildx_history_inspect_normalizes_qualified_ls_ref():
 
 
 def test_buildx_history_inspect_explicit_builder_overrides_ref_builder():
-    with patch("docker_mcp.tools.buildx.run_docker", return_value=_ok("{}")) as run:
+    with patch("docker_mcp.backend.buildx.run_docker", return_value=_ok("{}")) as run:
         buildx_history_inspect(ref="default/default/abc123", builder="other")
     argv = run.call_args.args[0]
     assert argv[argv.index("--builder") + 1] == "other"
@@ -708,7 +708,7 @@ def test_buildx_history_inspect_explicit_builder_overrides_ref_builder():
 
 
 def test_buildx_history_inspect_caret_ref_passes_through():
-    with patch("docker_mcp.tools.buildx.run_docker", return_value=_ok("{}")) as run:
+    with patch("docker_mcp.backend.buildx.run_docker", return_value=_ok("{}")) as run:
         buildx_history_inspect(ref="^0")
     argv = run.call_args.args[0]
     assert argv[-1] == "^0"  # no "/", unchanged
@@ -718,7 +718,7 @@ def test_buildx_history_inspect_caret_ref_passes_through():
 def test_buildx_history_inspect_non_object_wrapped_in_raw():
     # Valid JSON that isn't an object (e.g. an array) falls back to {"raw": <stdout>}.
     # (Genuinely unparseable output raises instead, surfacing the parse error.)
-    with patch("docker_mcp.tools.buildx.run_docker", return_value=_ok("[1, 2, 3]")):
+    with patch("docker_mcp.backend.buildx.run_docker", return_value=_ok("[1, 2, 3]")):
         result = buildx_history_inspect(ref="a1")
     assert result == {"raw": "[1, 2, 3]"}
 
@@ -751,10 +751,10 @@ class _FakeSession:
     def join(self, *parts):
         return "/".join(parts)
 
-    # Signature mirrors `RemoteStagingSession.exec` in docker_mcp/tools/_ssh_proxy.py.
+    # Signature mirrors `RemoteStagingSession.exec` in docker_mcp/backend/_ssh_proxy.py.
     def exec(self, argv, *, timeout, max_output_bytes, cwd=None, env=None):
         self.calls.append({"argv": list(argv), "cwd": cwd, "timeout": timeout, "env": env})
-        from docker_mcp.tools._ssh_proxy import RemoteExecResult
+        from docker_mcp.backend._ssh_proxy import RemoteExecResult
 
         return RemoteExecResult(returncode=0, stdout=b"", stderr=b"", truncated=False)
 
@@ -767,9 +767,9 @@ def _fake_session_ctx(session):
 def _remote_build(session):
     """Patch buildx onto the remote path with a fake staging session."""
     return (
-        patch("docker_mcp.tools.buildx.should_remote_exec", return_value=True),
-        patch("docker_mcp.tools.buildx.remote_cli_session", lambda *a, **k: _fake_session_ctx(session)),
-        patch("docker_mcp.tools.buildx.run_docker"),
+        patch("docker_mcp.backend.buildx.should_remote_exec", return_value=True),
+        patch("docker_mcp.backend.buildx.remote_cli_session", lambda *a, **k: _fake_session_ctx(session)),
+        patch("docker_mcp.backend.buildx.run_docker"),
     )
 
 
@@ -785,9 +785,9 @@ def test_buildx_queries_run_remotely_without_staging_anything():
         (lambda: buildx_imagetools_inspect("alpine:3.19", host="prod"), ["buildx", "imagetools", "inspect"], "{}"),
     ):
         with (
-            patch("docker_mcp.tools.buildx.should_remote_exec", return_value=True),
-            patch("docker_mcp.tools.buildx.remote_stage_and_exec") as staged,
-            patch("docker_mcp.tools.buildx.remote_exec_cli", return_value=_ok(stdout)) as remote,
+            patch("docker_mcp.backend.buildx.should_remote_exec", return_value=True),
+            patch("docker_mcp.backend.buildx.remote_stage_and_exec") as staged,
+            patch("docker_mcp.backend.buildx.remote_exec_cli", return_value=_ok(stdout)) as remote,
         ):
             call()
         staged.assert_not_called()
@@ -796,8 +796,8 @@ def test_buildx_queries_run_remotely_without_staging_anything():
 
 def test_buildx_bake_stages_its_working_directory_and_its_files():
     with (
-        patch("docker_mcp.tools.buildx.should_remote_exec", return_value=True),
-        patch("docker_mcp.tools.buildx.remote_stage_and_exec", return_value=_ok("")) as staged,
+        patch("docker_mcp.backend.buildx.should_remote_exec", return_value=True),
+        patch("docker_mcp.backend.buildx.remote_stage_and_exec", return_value=_ok("")) as staged,
     ):
         buildx_bake(targets=["app"], files=["docker-bake.hcl"], cwd="/srv/app", host="prod")
     assert staged.call_args.kwargs["cwd"] == "/srv/app"
@@ -816,8 +816,8 @@ def test_buildx_bake_target_named_like_a_flag_is_refused():
 
 def test_buildx_create_and_imagetools_create_stage_only_the_files_they_name():
     with (
-        patch("docker_mcp.tools.buildx.should_remote_exec", return_value=True),
-        patch("docker_mcp.tools.buildx.remote_stage_and_exec", return_value=_ok("")) as staged,
+        patch("docker_mcp.backend.buildx.should_remote_exec", return_value=True),
+        patch("docker_mcp.backend.buildx.remote_stage_and_exec", return_value=_ok("")) as staged,
     ):
         buildx_create(name="builder", config="/etc/buildkitd.toml", host="prod")
     assert staged.call_args.kwargs["path_values"] == ["/etc/buildkitd.toml"]
@@ -825,8 +825,8 @@ def test_buildx_create_and_imagetools_create_stage_only_the_files_they_name():
     assert staged.call_args.kwargs["stage_cwd"] is False
 
     with (
-        patch("docker_mcp.tools.buildx.should_remote_exec", return_value=True),
-        patch("docker_mcp.tools.buildx.remote_stage_and_exec", return_value=_ok("")) as staged,
+        patch("docker_mcp.backend.buildx.should_remote_exec", return_value=True),
+        patch("docker_mcp.backend.buildx.remote_stage_and_exec", return_value=_ok("")) as staged,
     ):
         buildx_imagetools_create("org/app:v1", ["org/app:amd64"], descriptor_files=["desc.json"], host="prod")
     assert staged.call_args.kwargs["path_values"] == ["desc.json"]
@@ -834,9 +834,9 @@ def test_buildx_create_and_imagetools_create_stage_only_the_files_they_name():
 
 def test_buildx_create_without_a_config_needs_no_staging():
     with (
-        patch("docker_mcp.tools.buildx.should_remote_exec", return_value=True),
-        patch("docker_mcp.tools.buildx.remote_stage_and_exec") as staged,
-        patch("docker_mcp.tools.buildx.remote_exec_cli", return_value=_ok("")) as remote,
+        patch("docker_mcp.backend.buildx.should_remote_exec", return_value=True),
+        patch("docker_mcp.backend.buildx.remote_stage_and_exec") as staged,
+        patch("docker_mcp.backend.buildx.remote_exec_cli", return_value=_ok("")) as remote,
     ):
         buildx_create(name="builder", host="prod")
     staged.assert_not_called()
@@ -1032,10 +1032,10 @@ def test_buildx_build_uses_the_local_cli_when_it_can(tmp_path):
     context = tmp_path / "ctx"
     context.mkdir()
     with (
-        patch("docker_mcp.tools.buildx.should_remote_exec", return_value=False),
-        patch("docker_mcp.tools.buildx.remote_cli_session") as session_factory,
-        patch("docker_mcp.tools.buildx.run_docker", return_value=_ok("")) as run,
-        patch("docker_mcp.tools.buildx.require_plugin") as require,
+        patch("docker_mcp.backend.buildx.should_remote_exec", return_value=False),
+        patch("docker_mcp.backend.buildx.remote_cli_session") as session_factory,
+        patch("docker_mcp.backend.buildx.run_docker", return_value=_ok("")) as run,
+        patch("docker_mcp.backend.buildx.require_plugin") as require,
     ):
         buildx_build(str(context), output=["type=local,dest=out"], ssh=["default"], host="prod")
     session_factory.assert_not_called()
@@ -1156,7 +1156,7 @@ def test_buildx_build_does_not_let_a_relative_dockerfile_resolve_inside_the_stag
 
 
 def test_buildx_build_vars_and_build_args_reach_the_cli_environment_only():
-    with patch("docker_mcp.tools.buildx.run_docker", return_value=_ok()) as run:
+    with patch("docker_mcp.backend.buildx.run_docker", return_value=_ok()) as run:
         buildx_build(
             context=".",
             build_args={"VERSION": "1.0"},
@@ -1168,7 +1168,7 @@ def test_buildx_build_vars_and_build_args_reach_the_cli_environment_only():
 
 
 def test_buildx_bake_vars_reach_the_cli_environment_only():
-    with patch("docker_mcp.tools.buildx.run_docker", return_value=_ok()) as run:
+    with patch("docker_mcp.backend.buildx.run_docker", return_value=_ok()) as run:
         buildx_bake(targets=["app"], vars={"REGISTRY_TOKEN": "s3 cret"})
     assert run.call_args.kwargs["extra_env"] == {"REGISTRY_TOKEN": "s3 cret"}
     assert not any("s3 cret" in token for token in run.call_args.args[0])
@@ -1182,7 +1182,7 @@ def test_buildx_bake_vars_reach_the_cli_environment_only():
     ],
 )
 def test_buildx_refuses_a_reserved_name_in_vars_before_anything_runs(call):
-    with patch("docker_mcp.tools.buildx.run_docker") as run, pytest.raises(ToolInputError, match="is reserved"):
+    with patch("docker_mcp.backend.buildx.run_docker") as run, pytest.raises(ToolInputError, match="is reserved"):
         call()
     run.assert_not_called()
 
