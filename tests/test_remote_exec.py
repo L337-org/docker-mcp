@@ -8,7 +8,6 @@ a mock cannot verify.
 """
 
 import contextlib
-import glob
 import io
 import logging
 import os
@@ -559,14 +558,14 @@ def test_real_shell_mktemp_failure_exits_125_without_running_argv():
 
 
 @pytestmark_posix
-def test_real_shell_leaves_no_marker_file_behind():
+def test_real_shell_leaves_no_marker_file_behind(tmp_path, monkeypatch):
     """Covers the happy path and the early-`cd`-failure path, which used to strand its marker."""
-    pattern = os.path.join(os.environ.get("TMPDIR", "/tmp"), "docker-mcp-server.*")
-    before = set(glob.glob(pattern))
+    # A directory of its own: in the shared one, another test run's live marker looks like a stray.
+    monkeypatch.setenv("TMPDIR", str(tmp_path))
     _run_script(["true"], timeout=5)
     _run_script(["echo", "x"], timeout=5, cwd="/no-such-dir-zzz")
     _run_script(["sh", "-c", "exec sleep 30"], timeout=1, capture_timeout=15)  # timeout path
-    assert set(glob.glob(pattern)) - before == set()
+    assert list(tmp_path.iterdir()) == []
 
 
 @pytestmark_posix
