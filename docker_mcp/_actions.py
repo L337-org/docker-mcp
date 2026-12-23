@@ -66,11 +66,13 @@ class Action:
         rows: the result's key holding its rows, which `match`, `regex`, `limit` and `cursor` then act on.
         in_time_order: the rows run oldest to newest, so the first page is the last of them, a cursor gives earlier
             ones, and `context` applies.
+        largest_first: what to put the rows in order of, largest first, once those of every host are together.
     """
 
     run: Callable[..., Any]
     rows: str | None = None
     in_time_order: bool = False
+    largest_first: Callable[[dict[str, Any]], float] | None = None
 
     @cached_property
     def takes(self) -> dict[str, inspect.Parameter]:  # noqa: DOC201 - an attribute
@@ -103,17 +105,23 @@ class Action:
         return get_type_hints(self.run, include_extras=True)["return"]
 
 
-def action(*, rows: str | None = None, in_time_order: bool = False) -> Callable[[Callable[..., Any]], Action]:
+def action(
+    *,
+    rows: str | None = None,
+    in_time_order: bool = False,
+    largest_first: Callable[[dict[str, Any]], float] | None = None,
+) -> Callable[[Callable[..., Any]], Action]:
     """Make a function an action of a tool.
 
     Args:
         rows: the result's key holding its rows, for one that returns a list of things
         in_time_order: its rows run oldest to newest, as a log's lines do
+        largest_first: gives the figure in a row that puts the rows in order, largest first
 
     Returns:
         Callable: a decorator turning the function into an `Action`
     """
-    return lambda run: Action(run, rows, in_time_order)
+    return lambda run: Action(run, rows, in_time_order, largest_first)
 
 
 def _optional(parameter: inspect.Parameter) -> inspect.Parameter:
@@ -345,6 +353,11 @@ def _refuse_for_action(tool: Tool, model: type[BaseModel], arguments: Mapping[st
         )
     if COUNT in given and (unused := given & _OF_ROWS):
         raise ToolInputError(f"`{COUNT}` gives no rows, so leave out {names(sorted(unused))}. Nothing was run.")
+    if action.rows and tool.target in given - action.needs and (unused := given & ROW_PARAMETERS.keys()):
+        raise ToolInputError(
+            f'action "{name}" gives no rows for one `{tool.target}`, so leave out {names(sorted(unused))}, or '
+            f"`{tool.target}` for all of them. Nothing was run."
+        )
     for key in sorted(action.needs - given - {HOST}):
         raise ToolInputError(f'action "{name}" needs `{key}`. Nothing was run.')
 

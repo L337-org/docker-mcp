@@ -71,6 +71,9 @@ of that works, change the shared module, once.
 
    With `rows`, a client can also give `match`, `regex`, `limit` and `cursor`, and with `in_time_order=True`,
    `context`.  Take `match` only where the action itself does something different for a search.
+   Rank rows with `largest_first=`, not in the function, which sees one host.
+   An action that covers every object when `target` is left out returns a union of two shapes, with the rows in the
+   second; for one named object there are none, so these parameters are refused.
 6. **`register(Tool(...))`**: the name, what the tool is for, its actions, which parameter names the object
    (`target`) and how to find the right name (`not_found`).  Everything else follows from the actions: a tool that
    changes nothing can be asked about several hosts at once, and an action whose rows are not about one object gives
@@ -85,7 +88,11 @@ of that works, change the shared module, once.
    in `tests/integration/`, with a test like `test_reading_changes_nothing` for a tool that only reads.
 10. **Sizes**: raise the ceilings in `tests/test_surface_budget.py` to what the tool measures plus about two per
    cent, and add its default results there, on objects of ordinary size.
-11. **`README.md`**, if what an agent can do has changed.
+11. **Tasks for an agent**: in `scripts/measure-agents.py`, a few everyday questions the tool should answer, on
+   objects planted for them.  Run them with `--tool <name>` and read the transcripts it saves: a call that was
+   refused, repeated or not needed, or an answer unsure of something the result could have said, is a reason to change
+   the tool.  A run uses model time, so an assistant asks before making one.
+12. **`README.md`**, if what an agent can do has changed.
 
 ## Names that mean the same on every tool
 

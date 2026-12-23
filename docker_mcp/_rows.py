@@ -128,6 +128,9 @@ def page(
         return payload
     header = {key: value for key, value in payload.items() if key != action.rows}
     rows = payload[action.rows]
+    if action.largest_first is not None:
+        # Here and not in the action, which sees one host: `limit` must take the largest of them all.
+        rows = sorted(rows, key=action.largest_first, reverse=True)
     if shared["match"] is not None:
         header["searched"] = len(rows)
         rows, header["matched"] = _search(rows, shared["match"], bool(shared["regex"]), shared[CONTEXT] or 0)
