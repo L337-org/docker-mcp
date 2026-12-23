@@ -1437,12 +1437,11 @@ def _is_content(result: Any) -> bool:
 def _compact_results[F: Callable[..., Any]](func: F, conversion: dict[str, Callable[[Any], Any]]) -> F:
     """Return a tool's data as one compact JSON text block, keeping the SDK's structured content.
 
-    The SDK renders a returned value as indented JSON text, and a list as one text block per item, so a
-    client reading the text pays for the indentation and gets an empty list as no block at all.  Here
-    the SDK's own conversion still builds the result, structured content and its output-schema
-    validation included, and only the text is replaced: the whole value as compact JSON in one block.
-    The SDK passes a returned `CallToolResult` through, checking its structured content against the
-    output schema again.
+    The SDK renders a returned list as one text block per item, so a client reading the text gets the items
+    with nothing to say they are one list.  Here the SDK's own conversion still builds the result, structured
+    content and its output-schema validation included, and only the text is replaced: the whole value as
+    compact JSON in one block. The SDK passes a returned `CallToolResult` through, checking its structured
+    content against the output schema again.
 
     `conversion` is filled in once the tool is registered, because the conversion belongs to the
     registered tool; until then, or if it cannot be found, the value goes to the SDK unchanged.
@@ -1582,7 +1581,7 @@ def tool[F: Callable[..., Any]](**kwargs: Any) -> Callable[[F], F]:
         # and redundant `additionalProperties: true`), then apply the host-param surgery (enum + required
         # in multi-host, or strip it in single-host), and hand the compact rendering the tool's own result
         # conversion. All of it reaches into MCPServer internals (`_tool_manager.get_tool(...)`); guard it
-        # so a future MCPServer refactor degrades to "schema not slimmed" and "results indented" (tests
+        # so a future MCPServer refactor degrades to "schema not slimmed" and "lists split into blocks" (tests
         # catch both) rather than crashing the server at import time.
         try:
             registered_tool = mcp._tool_manager.get_tool(kwargs.get("name") or name)
