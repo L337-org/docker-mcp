@@ -32,11 +32,12 @@ from pydantic import BaseModel
 import docker_mcp._hosts as _hosts
 from docker_mcp._env import env_flag, read_env
 from docker_mcp._json_text import compact_json
+from docker_mcp.backend._utils import package_version
 from docker_mcp.exceptions import DockerMcpError, HostGuardError, RemoteFailureError, ToolInputError
 from docker_mcp.redaction import settings as redaction_settings
 from docker_mcp.redaction import wire as redaction_wire
 
-mcp = MCPServer("docker-mcp-server")
+mcp = MCPServer("docker-mcp-server", version=package_version())
 
 
 class ToolCategory(Enum):

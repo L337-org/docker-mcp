@@ -31,3 +31,11 @@ def test_main_without_version_flag_runs_server():
         docker_mcp.main()
     mock_preflight.assert_called_once()
     mock_run.assert_called_once_with(transport="stdio")
+
+
+def test_clients_are_told_the_installed_version_when_they_connect():
+    from importlib.metadata import version
+
+    assert docker_mcp.mcp._lowlevel_server.create_initialization_options().server_version == version(
+        "docker-mcp-server"
+    )
