@@ -22,7 +22,7 @@ from docker_mcp.exceptions import (
 
 # Failures raised by a library rather than by this code, and the project type whose meaning each
 # one carries. Converting them here rather than at every call site that touches the SDK is the
-# whole point: a client only ever sees a message when the exception is a `ToolError`/`ResourceError`,
+# whole point: a client only ever sees a message when the exception is a `ToolError`,
 # and before this table the daemon's own "No such container: x", a registry's 401, and a CLI timeout
 # all reached the model as `Error executing tool <name>` with the text withheld and a traceback
 # logged at ERROR - the same failure the project-exception translation was written to prevent,

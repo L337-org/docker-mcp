@@ -103,7 +103,7 @@ def on_the_wire():
 
         from docker_mcp.server import mcp
 
-        return anyio.run(mcp.call_tool, name, arguments)
+        return anyio.run(mcp.call_tool, name, {"action": "call", **arguments})
 
     return call
 
@@ -141,14 +141,10 @@ def ask():
 @pytest.fixture
 def configure_hosts(monkeypatch):
     """Give the running server these hosts, as `DOCKER_MCP_SERVER_HOSTS` would have at startup."""
-    from dataclasses import replace
-
-    from docker_mcp import _hosts, server
+    from docker_mcp import _hosts
 
     def configure(value: str) -> None:
         monkeypatch.setattr(_hosts, "_registry", _hosts.parse_registry(value))
-        for name, check in server._argument_checks.items():
-            monkeypatch.setitem(server._argument_checks, name, replace(check, hidden=frozenset()))
 
     return configure
 

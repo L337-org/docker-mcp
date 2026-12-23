@@ -1,6 +1,6 @@
 """The redactor: replaces credentials in what a redacted host returns, and reads markers back.
 
-`redact` walks a tool result or resource body - dict keys and values, lists, strings - and replaces
+`redact` walks a tool result - dict keys and values, lists, strings - and replaces
 every stored value's forms and everything a shape rule finds with a marker.  `remember` stores a value
 read directly from the daemon (the harvest, wired in by the change that redacts output).  `resolve`
 turns a marker back into the text it replaced, for swapping back in writes, or says why it cannot.
@@ -152,7 +152,7 @@ class Redactor:
     # --- redacting --------------------------------------------------------------------------------
 
     def redact(self, value: Any, host: str) -> Any:
-        """Replace every credential in a tool result or resource body with a marker.
+        """Replace every credential in a tool result with a marker.
 
         Strings are redacted wherever they are, dict keys included; other scalars and bytes are
         returned as they are.  Under a public field (`rules.PUBLIC_FIELDS`) the shape rules are not

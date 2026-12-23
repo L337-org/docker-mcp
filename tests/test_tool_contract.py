@@ -16,19 +16,20 @@ import typing
 import pytest
 from docker.errors import DockerException
 from mcp import Client
+from mcp.server.mcpserver.exceptions import ToolError
+from mcp.types import CallToolResult
 
-from docker_mcp import _hosts, _output, server
-from docker_mcp._actions import ROW_PARAMETERS, ToolSpec
+from docker_mcp import _hosts, server
+from docker_mcp._actions import ROW_PARAMETERS, Tool
+from docker_mcp._operations import Effect
 from docker_mcp.exceptions import RemoteFailureError
 from docker_mcp.redaction import settings, wire
 from tests.conftest import docker_clients
 from tests.stand_in import TOOLS as STAND_INS
 from tests.test_container_tool import Docker, daemon, daemons, made  # noqa: F401 - fixtures
 
-SPECS: dict[str, ToolSpec] = {
-    tool.name: getattr(tool.fn, _output.WAY_OUT)
-    for tool in server.mcp._tool_manager.list_tools()
-    if hasattr(tool.fn, _output.WAY_OUT)
+OFFERED: dict[str, Tool] = {
+    name: record.tool for name, record in server._tool_registry.items() if record.registered and name not in STAND_INS
 }
 
 EXAMPLES: dict[str, dict[str, dict]] = {
@@ -57,25 +58,29 @@ def advertised():
 # --- every tool goes through the shared code --------------------------------------------------------
 
 
-def test_every_tool_offered_leaves_through_the_one_way_out():
+def test_every_tool_offered_goes_through_the_one_route():
     offered = {tool.name for tool in server.mcp._tool_manager.list_tools()} - set(STAND_INS)
-    assert offered == set(SPECS), "a tool registered without `@tool(spec=...)` writes its own results"
+    assert offered == set(OFFERED), "a tool given to the SDK other than by `register` writes its own results"
 
 
 def test_every_action_is_called_through_the_protocol_here():
-    assert {tool: set(spec.actions) for tool, spec in SPECS.items()} == {
+    assert {name: set(tool.actions) for name, tool in OFFERED.items()} == {
         tool: set(actions) for tool, actions in EXAMPLES.items()
     }
 
 
+def test_every_tool_has_what_docker_sends_it_here():
+    assert set(SENT) == set(OFFERED), "add what Docker sends the tool, so a secret can be planted in all of it"
+
+
 def test_the_actions_a_tool_advertises_are_those_it_declares(advertised):
-    for name, spec in SPECS.items():
-        assert advertised[name].input_schema["properties"]["action"]["enum"] == list(spec.actions)
+    for name, tool in OFFERED.items():
+        assert advertised[name].input_schema["properties"]["action"]["enum"] == list(tool.actions)
 
 
 def test_every_parameter_belongs_to_an_action_and_every_action_to_the_tool(advertised):
-    for name, spec in SPECS.items():
-        used = set().union(*(action.accepts for action in spec.actions.values())) | {"action"}
+    for name, tool in OFFERED.items():
+        used = set().union(*(action.accepts for action in tool.actions.values())) | {"action"}
         assert set(advertised[name].input_schema["properties"]) == used
 
 
@@ -99,7 +104,7 @@ def _values(node):
 
 
 def test_schemas_refuse_what_is_not_in_them_and_are_objects(advertised):
-    for name in SPECS:
+    for name in OFFERED:
         assert advertised[name].input_schema["additionalProperties"] is False
         schema = advertised[name].output_schema
         assert schema["type"] == "object"
@@ -110,9 +115,9 @@ def test_schemas_refuse_what_is_not_in_them_and_are_objects(advertised):
 # --- arguments --------------------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize("tool", SPECS)
+@pytest.mark.parametrize("tool", OFFERED)
 def test_an_unknown_argument_is_refused_and_its_value_not_repeated(ask, tool):
-    result = ask(tool, action=next(iter(SPECS[tool].actions)), hots="hunter2")
+    result = ask(tool, action=next(iter(OFFERED[tool].actions)), hots="hunter2")
     assert result.is_error
     assert "has no argument 'hots'" in result.content[0].text
     assert "Nothing was run" in result.content[0].text
@@ -125,16 +130,25 @@ def test_a_very_long_name_is_cut_in_the_error(daemon, ask):  # noqa: F811
 
 
 def test_a_tool_that_acts_on_something_says_how_to_find_it():
-    for name, spec in SPECS.items():
-        assert not spec.target or spec.not_found, name
+    for name, tool in OFFERED.items():
+        assert not tool.target or tool.not_found, name
 
 
 def test_what_several_hosts_join_can_be_joined():
-    for name, spec in SPECS.items():
-        for action in spec.actions.values():
-            kinds = typing.get_type_hints(action.result) if action.joins else {}
+    for name, tool in OFFERED.items():
+        for action_name, action in tool.actions.items():
+            kinds = typing.get_type_hints(action.result) if tool.joins(action_name) else {}
             for key in kinds.keys() - {"host", "next_cursor"}:
                 assert (typing.get_origin(kinds[key]) or kinds[key]) in (int, list, dict), (name, key)
+            if action.rows and tool.joins(action_name):
+                [row] = typing.get_args(kinds[action.rows])
+                assert "host" in typing.get_type_hints(row), f"{name} {action_name}: a row says which host it is from"
+
+
+def test_a_failed_command_is_an_error_not_a_result():
+    for name, tool in OFFERED.items():
+        for action_name, action in tool.actions.items():
+            assert "returncode" not in typing.get_type_hints(action.result), f"{name} {action_name}: raise instead"
 
 
 # --- failures ---------------------------------------------------------------------------------------
@@ -147,7 +161,7 @@ def test_a_failure_names_what_was_done_to_what_and_why(ask, caplog, failure, too
         result = ask(tool, action=action, **arguments)
     text = result.content[0].text
     assert result.is_error
-    target = arguments.get(SPECS[tool].target)
+    target = arguments.get(OFFERED[tool].target)
     of = f" of {target!r}" if target else ""
     assert f"`{tool}` {action}{of} failed" in text
     # A fault in the server is named for the client, and its text and traceback are in the log.
@@ -220,6 +234,94 @@ def test_a_secret_is_hidden_everywhere_and_a_search_cannot_find_it(daemon, ask, 
         assert redacted not in text
     found = ask("container", action="logs", container="web", match=redacted).structured_content
     assert (found["searched"], found["matched"]) == (2, 0)
+
+
+def _answer(tool, **arguments):
+    """The text of a result or of an error, without a client checking the schema again for each of many calls."""
+    try:
+        result = typing.cast(CallToolResult, asyncio.run(server.mcp.call_tool(tool, arguments)))
+    except ToolError as exc:
+        return str(exc)
+    return json.dumps(result.structured_content, ensure_ascii=False)
+
+
+def _texts_in(node):
+    """Where each text in a document is, as a list of (holder, key)."""
+    for key, value in node.items() if isinstance(node, dict) else enumerate(node):
+        if isinstance(value, str):
+            yield node, key
+        elif isinstance(value, dict | list):
+            yield from _texts_in(value)
+
+
+def _what_docker_sends_the_container_tool(docker_client, monkeypatch):
+    """Every document and text the actions of `container` read, to be changed in place."""
+    web = docker_client.found["web"]
+    web.attrs |= {"Path": "sh", "Args": ["-c", "run"], "RestartCount": 1}
+    web.attrs["Config"] |= {"Labels": {"team": "a"}, "Entrypoint": ["sh"], "Cmd": ["run"], "WorkingDir": "/w"}
+    web.attrs["State"]["Error"] = "none"
+    web.stats.return_value["name"] = "/web"
+    attributes = {"name": "web", "exitCode": "1"}
+    events = [{"time": 1767323045, "Action": "die", "Actor": {"ID": web.attrs["Id"], "Attributes": attributes}}]
+    monkeypatch.setattr("docker_mcp.backend.containers.system_events", lambda **_: events)
+    log = ["ready", "Error: boom"]
+    web.logs.side_effect = lambda **_: iter(["".join(f"2026-01-02T03:04:05Z {line}\n" for line in log).encode()])
+    return [web.attrs, web.entry, web.stats.return_value, web.top.return_value, web.diff.return_value, events, log]
+
+
+SENT = {"container": _what_docker_sends_the_container_tool}
+# The forms of a result that show more than its default does.
+MORE = [{}, {"full": True}, {"timestamps": True}, {"fields": ["Config", "State", "Args"]}]
+
+
+@pytest.mark.parametrize(("tool", "action", "arguments"), CALLS)
+def test_a_secret_is_replaced_as_it_arrives_wherever_docker_sends_it(
+    daemon,  # noqa: F811
+    redacted,
+    monkeypatch,
+    tool,
+    action,
+    arguments,
+):
+    """With the last pass switched off, so nothing covers for a read that skipped `redact_arrival`.
+
+    That pass sees a result after it has been cut, quoted and split, when a credential in pieces is no longer
+    recognised.  So the planted one is placed where a cut would divide it, and holds a quote.
+    """
+    monkeypatch.setattr(wire, "redact_answer", lambda operation, answer, host: answer)
+    head, tail = "pl4nted-'", "k9Vw3" * 3
+    wire.REDACTOR.remember(head + tail, "default")
+    documents = SENT[tool](daemon, monkeypatch)
+    takes = OFFERED[tool].actions[action].accepts
+    calls = [arguments | more for more in MORE if more.keys() <= takes]
+    shown = 0
+    for holder, key in [place for document in documents for place in _texts_in(document)]:
+        kept = holder[key]
+        for planted in (head + tail, "x" * 490 + head + tail):
+            holder[key] = planted
+            for call in calls:
+                text = _answer(tool, action=action, **call)
+                assert "pl4nted" not in text and "k9Vw3" not in text, (key, call)
+                shown += "[REDACTED:" in text
+        holder[key] = kept
+    assert shown, "nothing planted reached a result, so this showed nothing"
+
+
+@pytest.mark.parametrize(("tool", "action", "arguments"), CALLS)
+def test_whatever_docker_leaves_empty_the_result_has_its_shape(
+    daemon,  # noqa: F811
+    monkeypatch,
+    tool,
+    action,
+    arguments,
+):
+    # An empty value is dropped from a result, so a key that can be empty must not be one its shape requires.
+    for holder, key in [place for sent in SENT[tool](daemon, monkeypatch) for place in _texts_in(sent)]:
+        if str(key).casefold() == "id":
+            continue  # the one thing Docker always gives
+        kept, holder[key] = holder[key], ""
+        assert "does not have the shape" not in _answer(tool, action=action, **arguments), key
+        holder[key] = kept
 
 
 def test_reshaping_a_document_or_a_log_does_not_get_a_secret_past_redaction(daemon, ask, redacted):  # noqa: F811
@@ -296,24 +398,24 @@ def _child(code: str, **settings: str) -> str:
     return child.stdout
 
 
-def test_only_a_tool_that_changes_nothing_can_be_asked_of_several_hosts():
-    for name, spec in SPECS.items():
-        assert not spec.several_hosts or server.TOOL_CATEGORIES[name] is server.ToolCategory.READ_ONLY, name
-
-
 def test_read_only_mode_offers_exactly_the_tools_that_change_nothing():
     code = (
         "import asyncio, docker_mcp; from docker_mcp.server import mcp\n"
         "print(*sorted(tool.name for tool in asyncio.run(mcp.list_tools())))"
     )
     offered = set(_child(code, DOCKER_MCP_SERVER_READONLY="1").split())
-    reading = {name for name in SPECS if server.TOOL_CATEGORIES[name] is server.ToolCategory.READ_ONLY}
+    reading = {name for name in OFFERED if OFFERED[name].effect is Effect.READ_ONLY}
     assert offered == reading
 
 
+def test_a_tools_name_says_whether_it_changes_things():
+    for name, tool in OFFERED.items():
+        assert name.endswith("_write") is (tool.effect is not Effect.READ_ONLY), name
+
+
 def test_a_client_is_told_which_tools_only_read(advertised):
-    for name in SPECS:
-        reads = server.TOOL_CATEGORIES[name] is server.ToolCategory.READ_ONLY
+    for name in OFFERED:
+        reads = OFFERED[name].effect is Effect.READ_ONLY
         assert advertised[name].annotations.read_only_hint is reads
 
 
@@ -324,7 +426,7 @@ def test_with_several_hosts_the_schema_names_them_and_only_a_reading_tool_takes_
         "print(json.dumps({tool.name: tool.input_schema['properties'].get('host') for tool in tools}))"
     )
     for name, host in json.loads(_child(code, DOCKER_MCP_SERVER_HOSTS="a=ssh://a, b=ssh://b")).items():
-        if not SPECS[name].several_hosts:
+        if not OFFERED[name].several_hosts:
             assert "anyOf" not in host
             continue
         assert host["anyOf"] == [

@@ -136,7 +136,7 @@ _HOST = "tcp://10.0.0.5:2376"
 
 # Parametrized over calls rather than a field name and **kwargs: pyright cannot narrow a dynamic
 # key back to the right parameter, so the kwargs form reports a spurious type error on
-# skip_tls_verify. Explicit calls keep the checking that the generic @tool() decorator provides.
+# skip_tls_verify. Explicit calls keep that checking.
 @pytest.mark.parametrize(
     "call",
     [

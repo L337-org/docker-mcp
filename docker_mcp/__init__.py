@@ -4,15 +4,14 @@ from docker_mcp import _hosts
 from docker_mcp.redaction import settings as _redaction_settings
 from docker_mcp.server import configuration_warnings, finalize_instructions, mcp
 
-# Parse DOCKER_MCP_SERVER_HOSTS and pin the host registry before any tool registers - the @tool()
-# decorator and resources read the registry at registration time. A malformed value fail-fasts here
-# (one stderr line + non-zero exit).
+# Parse DOCKER_MCP_SERVER_HOSTS and pin the host registry before any tool registers, which reads it. A
+# malformed value fail-fasts here (one stderr line + non-zero exit).
 _hosts.load()
 # The redaction settings read the host registry (a host's `redact` option), so they load after it,
 # and fail fast the same way on a malformed DOCKER_MCP_SERVER_REDACT_NAMES.
 _redaction_settings.load()
 
-# Side-effect import: registers the @mcp.tool() functions, and must follow _hosts.load().
+# Side-effect import: registers the tools, and must follow _hosts.load().
 from docker_mcp import tools  # noqa: F401, E402
 
 # Build the server `instructions` router now that every tool has registered, so it reflects exactly the

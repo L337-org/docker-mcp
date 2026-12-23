@@ -1029,13 +1029,13 @@ def raise_on_cli_failure(result: CliResult, command: str) -> None:
 
     Raises:
         RemoteFailureError: the subprocess exited non-zero; the message carries its
-            stderr.
+            stderr and stdout.
     """
     if result.returncode != 0:
-        raise RemoteFailureError(
-            f"`docker {command}` failed with exit code {result.returncode}: "
-            f"{result.stderr.strip() or result.stdout.strip() or '<no output>'}"
-        )
+        output = [text for text in (result.stderr.strip(), result.stdout.strip()) if text] or ["<no output>"]
+        if result.truncated:
+            output.append("(the output was longer than this server keeps, so some is missing)")
+        raise RemoteFailureError(f"`docker {command}` failed with exit code {result.returncode}: " + "\n".join(output))
 
 
 def parse_ndjson(text: str, *, truncated: bool = False, what: str = "docker output") -> list[dict]:

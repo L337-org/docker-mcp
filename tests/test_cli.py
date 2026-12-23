@@ -406,6 +406,11 @@ def test_raise_on_cli_failure_falls_back_to_stdout_then_placeholder():
         raise_on_cli_failure(CliResult(1, "", "", False), "context inspect")
 
 
+def test_raise_on_cli_failure_loses_none_of_the_output_and_says_when_some_was_cut():
+    with pytest.raises(RemoteFailureError, match=r"(?s)exit code 1: denied\nstep 3 of 9\n\(the output was longer"):
+        raise_on_cli_failure(CliResult(1, "step 3 of 9", "denied", True), "compose up")
+
+
 # ---------- parse_ndjson ----------
 
 

@@ -1,3 +1,4 @@
+import inspect
 import json
 from pathlib import Path
 from types import SimpleNamespace
@@ -22,12 +23,10 @@ from docker_mcp.backend._results import (
     matches,
     next_page,
     next_rows,
-    redact_for_host,
     run_docker_to_file,
 )
-from docker_mcp.exceptions import ToolInputError, ToolRefusalError
+from docker_mcp.exceptions import ToolInputError
 from docker_mcp.redaction import settings, wire
-from docker_mcp.redaction.markers import MARKER_PATTERN
 from docker_mcp.redaction.redactor import Redactor
 from docker_mcp.redaction.settings import NameRules
 
@@ -114,7 +113,7 @@ def test_run_docker_to_file_refuses_a_file_too_large_to_parse(monkeypatch):
     with (
         patch.object(_results, "should_remote_exec", return_value=False),
         patch.object(_results, "run_docker", side_effect=_writes(b"12345")),
-        pytest.raises(ToolRefusalError, match="limit"),
+        pytest.raises(ToolInputError, match="limit"),
     ):
         run_docker_to_file(["x", "-o", OUTPUT_PATH], timeout=5)
 
@@ -166,7 +165,7 @@ def test_run_docker_to_file_refuses_a_remote_file_too_large_before_reading_it(mo
         patch.object(_results, "should_remote_exec", return_value=True),
         patch.object(_results, "remote_cli_session") as open_session,
         patch.object(_results, "run_in_session", return_value=CliResult(0, "", "", False)),
-        pytest.raises(ToolRefusalError, match="limit"),
+        pytest.raises(ToolInputError, match="limit"),
     ):
         open_session.return_value.__enter__.return_value = session
         run_docker_to_file(["x", "-o", OUTPUT_PATH], timeout=5, host="dev")
@@ -217,13 +216,6 @@ def test_keep_matching_returns_the_originals_not_the_redacted_copies(_setup):
     _setup.redactor.remember(_SECRET, "prod")
     items = [{"name": "app", "env": f"PASS={_SECRET}"}]
     assert keep_matching(items, [("app", lambda i: [i["name"]])], host="prod")[0] is items[0]
-
-
-def test_redact_for_host_leaves_an_unredacted_host_alone(_setup):
-    _setup.redactor.remember(_SECRET, "prod")
-    value = {"env": _SECRET}
-    assert redact_for_host(value, "dev") is value
-    assert MARKER_PATTERN.search(redact_for_host(value, "prod")["env"])
 
 
 def test_the_wire_redacting_a_redacted_copy_again_would_change_nothing(_setup):
@@ -353,7 +345,7 @@ def test_the_least_recently_read_result_is_evicted_for_room():
 
 def test_a_result_larger_than_the_whole_store_is_refused():
     store = ResultStore(cap_chars=1000)
-    with pytest.raises(ToolRefusalError, match="too large to page"):
+    with pytest.raises(ToolInputError, match="too large to page"):
         first_page(_call(), {}, _items(600), host="dev", store=store)
 
 
@@ -364,16 +356,13 @@ def test_a_page_round_trips_through_json():
 
 def test_every_paging_tool_states_the_expiry_the_store_applies():
     # The expiry is written into each paging tool's description; nothing else ties the two together.
-    import docker_mcp  # noqa: F401 - registers every tool
-    from docker_mcp._output import WAY_OUT
-    from docker_mcp.server import mcp
+    from tests.stand_in import called_by_a_tool, operations
 
     expiry = f"{IDLE_EXPIRY_SECONDS // 60} minutes after"
     paging = {
-        name: tool.description or ""
-        for name, tool in mcp._tool_manager._tools.items()
-        # A tool with actions takes `cursor` as every other does, and its refusal of an expired one says the time.
-        if "cursor" in tool.parameters.get("properties", {}) and not hasattr(tool.fn, WAY_OUT)
+        name: inspect.getdoc(operation) or ""
+        for name, operation in operations().items()
+        if "cursor" in inspect.signature(operation).parameters and name not in called_by_a_tool()
     }
     assert {"scout_sbom", "scout_cves", "scout_compare"} <= set(paging)
     assert not [name for name, text in paging.items() if expiry not in text], f"missing {expiry!r}"

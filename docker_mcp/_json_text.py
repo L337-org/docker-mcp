@@ -1,8 +1,7 @@
 """JSON text as this server puts it on the wire: compact, with no layout whitespace.
 
 Indentation carries nothing an agent can use, yet it is a large share of every structured result and the
-share grows with nesting depth.  Tool results and JSON resource bodies are both written through here, so
-the two cannot drift apart.
+share grows with nesting depth.  Every tool result is written through here.
 """
 
 from typing import Any

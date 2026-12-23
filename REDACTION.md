@@ -72,9 +72,8 @@ at startup and changes nothing.
 
 ## Where redaction applies
 
-Every tool result, every resource body and every error message from a redacted host is redacted.  Each
-call is judged by the host it reaches: a tool by its `host` argument, or the default host when it names
-none; a resource by the host in its URI, or the default host for the forms without one.
+Every tool result and every error message from a redacted host is redacted.  Each call is judged by the
+host it reaches: the one in its `host` argument, or the default host when it names none.
 
 - **Output from a host that is not redacted is never redacted**, even where it contains a value read
   from a redacted host.  Redacting it would tell an agent that a credential it can read in full on one

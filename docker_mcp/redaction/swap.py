@@ -261,7 +261,7 @@ _GUARDRAIL_REASONS = {
         "reserved name such as DOCKER_*, GIT_* or SSH_*) or it is not a plain shell name, so its value would "
         "go on the CLI's command line, where other users of the machine, or of the remote host, can read it. "
         "Pass the value under a plain name and set {name} from it inside the container: `env` "
-        '{{"VALUE": <marker>}} with `command` ["sh", "-c", "exec env \\"{name}=$VALUE\\" <command>"], where the '
+        '{{"VALUE": <marker>}} with `command` ["sh", "-c", "exec env \'{name}\'=\\"$VALUE\\" <command>"], where the '
         "image has a shell; or, starting the service with compose_up or compose_run, `vars` "
         '{{"VALUE": <marker>}} with `{name}: ${{VALUE}}` under the service\'s `environment` in the compose file'
     ),

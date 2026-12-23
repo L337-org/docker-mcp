@@ -1,14 +1,16 @@
 """Registers every back-end operation as a tool, so the registration machinery is tested on real functions.
 
-The host guard, the switches, redaction, schema slimming and failure translation all act on whatever `@tool()`
-is given.  Testing them on the back end's own operations covers every signature in it, and does not tie those
+The host guard, the switches, redaction, schema slimming and failure wording all act on whatever `register` is
+given.  Testing them on the back end's own operations covers every signature in it, and does not tie those
 tests to the tools the server offers.  Importing this module registers them: `tests/conftest.py` does so for the
 suite, and a test that starts a child process imports it there.  A test of what the server itself offers must
 start a child that does not.
 """
 
 import ast
+import functools
 import importlib
+import inspect
 import pkgutil
 from collections.abc import Callable
 from pathlib import Path
@@ -16,13 +18,15 @@ from typing import Any
 
 import docker_mcp.backend as backend
 import docker_mcp.tools
-from docker_mcp._json_text import compact_json
-from docker_mcp.redaction.wire import Scope
-from docker_mcp.server import TOOL_CATEGORIES, finalize_instructions, prompt, resource, tool
+from docker_mcp._actions import Action, Tool
+from docker_mcp._call import Route
+from docker_mcp._operations import OPERATIONS, Effect
+from docker_mcp._output import Result
+from docker_mcp.server import _tool_registry, finalize_instructions, prompt, register
 
 
 def operations() -> dict[str, Callable[..., Any]]:
-    """The back end's operations: the functions its modules define that `TOOL_CATEGORIES` classifies.
+    """The back end's operations: the functions its modules define that `OPERATIONS` classifies.
 
     Returns:
         dict: each operation by name, in module order then definition order
@@ -31,7 +35,7 @@ def operations() -> dict[str, Callable[..., Any]]:
     for info in pkgutil.iter_modules(backend.__path__):
         module = importlib.import_module(f"docker_mcp.backend.{info.name}")
         for name, value in vars(module).items():
-            if name in TOOL_CATEGORIES and callable(value) and value.__module__ == module.__name__:
+            if name in OPERATIONS and callable(value) and value.__module__ == module.__name__:
                 found[name] = value
     return found
 
@@ -48,15 +52,85 @@ def called_by_a_tool() -> set[str]:
         node.attr
         for path in Path(docker_mcp.tools.__file__).parent.glob("*.py")
         for node in ast.walk(ast.parse(path.read_text(encoding="utf-8")))
-        if isinstance(node, ast.Attribute) and node.attr in TOOL_CATEGORIES
+        if isinstance(node, ast.Attribute) and node.attr in OPERATIONS
     }
 
 
-# What `@tool()` returned for each, which is the guarded function when the hosts call for a guard.
-TOOLS = {name: tool()(operation) for name, operation in operations().items()}
+class Answer(Result):
+    """What an operation returns, whatever it is."""
+
+    raw: Any
 
 
-# One of each kind of prompt and resource the registrars treat differently.
+class StandIn(Tool):
+    """A tool of one action, `call`, named after the operation it runs."""
+
+    def operation(self, name: str) -> str:
+        """The operation, whose rules are under the tool's own name.
+
+        Args:
+            name: the action
+
+        Returns:
+            str: the operation
+        """
+        return self.name
+
+
+def _as_action(operation: Callable[..., Any]) -> Action:
+    signature = inspect.signature(operation)
+
+    @functools.wraps(operation)
+    def run(*args: Any, **kwargs: Any) -> Any:
+        return Answer(raw=operation(*args, **kwargs))
+
+    run.__annotations__ = {"return": Answer}
+    vars(run)["__signature__"] = signature
+    return Action(run)
+
+
+def through_the_route(name: str, operation: Callable[..., Any], *, command_line: bool = False) -> Callable[..., Any]:
+    """A function standing in for an operation, called as a client's call to it is.
+
+    Args:
+        name: the operation whose rules apply
+        operation: what to run in its place
+        command_line: whether its tool is one that uses the docker CLI
+
+    Returns:
+        Callable: takes the arguments and returns what the client gets of the function's result
+    """
+    route = Route(StandIn(name, "", {"call": _as_action(operation)}), command_line=command_line)
+
+    def call(**arguments: Any) -> Any:
+        return (route(action="call", **arguments).structured_content or {})["raw"]
+
+    return call
+
+
+TOOLS = {
+    name: StandIn(name, "A back-end operation.", {"call": _as_action(operation)})
+    for name, operation in operations().items()
+}
+for stand_in in TOOLS.values():
+    register(stand_in)
+
+
+def actions_that_change_things() -> list[tuple[str, dict[str, inspect.Parameter]]]:
+    """Every action, the stand-ins' and the server's own, that does more than read.
+
+    Returns:
+        list: the operation each is, and what its function takes
+    """
+    return [
+        (record.tool.operation(name), action.takes)
+        for record in _tool_registry.values()
+        for name, action in record.tool.actions.items()
+        if OPERATIONS[record.tool.operation(name)] is not Effect.READ_ONLY
+    ]
+
+
+# One of each kind of prompt `prompt` treats differently.
 @prompt(description="A prompt about no one domain.")
 def stand_in_general() -> str:
     """Registered whatever is disabled."""
@@ -73,27 +147,6 @@ def stand_in_scout() -> str:
 def stand_in_hosts() -> str:
     """Registered only when several hosts are configured."""
     return "hosts"
-
-
-@resource("stand-in://json", scope=Scope.DEFAULT_HOST, mime_type="application/json")
-def stand_in_json() -> str:
-    """A JSON body from the default host."""
-    return compact_json(body())
-
-
-@resource("stand-in://{host}/{name}", scope=Scope.HOST_ARGUMENT, mime_type="text/plain")
-def stand_in_text(host: str, name: str) -> str:
-    """A text body from a named host."""
-    return f"{host} {name} {body()}"
-
-
-def body() -> dict[str, Any]:
-    """What the resources serve; a test patches it to plant a value or a failure.
-
-    Returns:
-        dict: the body
-    """
-    return {"name": "web", "values": [1, 2], "nested": {"text": "a b\nc"}}
 
 
 finalize_instructions()

@@ -21,7 +21,7 @@ order.
 3. **Enumerations that drift.** Any list of domains, tools, channels or files that is copied rather
    than derived. Derive it, or assert it.
 4. **Unbounded reads of anything external.** Daemon streams, registry bodies, staged files, CLI output.
-5. **Docstring quality on any touched `@tool()`** - the ratchet in the checklist below.
+5. **Quality of any touched tool description** - the ratchet in the checklist below.
 6. **Everything else.**
 
 ## Area checks
@@ -30,13 +30,13 @@ Read the linked file before judging a substantive change to that area.
 
 | Area | Read | Watch for |
 |---|---|---|
-| `docker_mcp/backend/` | [architecture/server.md](architecture/server.md) | an import of `docker_mcp.server`, `docker_mcp.tools` or `mcp`; an operation with no `TOOL_CATEGORIES` entry |
-| `docker_mcp/tools/`, `_actions.py`, `_output.py`, `_fields.py` | [architecture/adding-a-tool.md](architecture/adding-a-tool.md) | a tool that writes JSON, pages, searches or names its host itself; a refused argument whose value is repeated; `several_hosts` on a tool that changes anything |
+| `docker_mcp/backend/` | [architecture/server.md](architecture/server.md) | an import of `docker_mcp.server`, `docker_mcp.tools` or `mcp`; a read of Docker that reshapes its answer before `redact_arrival`; an operation with no `OPERATIONS` entry |
+| `docker_mcp/tools/`, `_actions.py`, `_call.py`, `_operations.py`, `_rows.py`, `_output.py`, `_fields.py` | [architecture/adding-a-tool.md](architecture/adding-a-tool.md) | a tool that writes JSON, pages, searches or names its host itself; a refused argument whose value is repeated; a step of a call added anywhere but in `Route` |
 | `server.py`, `docker_mcp/tools/` | [architecture/server.md](architecture/server.md) | `_slim_schema` or `_apply_host_schema` changing validation rather than display; a disabled capability registered-then-refusing instead of absent |
 | `_hosts.py`, host selection | [architecture/hosts.md](architecture/hosts.md) | `use_context=False` dropped; `system_reconnect` gaining the ability to retarget an arbitrary URL; a write path that no longer requires an explicit `host` in multi-host mode |
 | `docker_mcp/redaction/`, the `redact` host option | [architecture/redaction.md](architecture/redaction.md) | `Host.redact` read directly instead of `settings.redacts` / `settings.host_redacted` (misses the global switch); a malformed setting accepted rather than failing at startup; a setting's error message repeating the value it was given |
 | `_cli.py`, `_ssh_proxy.py`, CLI-backed tools | [architecture/cli-shell-out.md](architecture/cli-shell-out.md) | `subprocess.run` called directly; `shell=True`; a missing `timeout=`; a caller's value put in argv as `KEY=VALUE` where `cli_variables` / `values_by_name` should carry it in the CLI's environment; the remote-exec fallback preferred over a usable local CLI; staging consequences absent from the docstring |
-| any `@tool()` docstring | [architecture/tool-descriptions.md](architecture/tool-descriptions.md) | the checklist below |
+| any tool's description | [architecture/tool-descriptions.md](architecture/tool-descriptions.md) | the checklist below |
 | code calling `docker` | [architecture/docker-sdk.md](architecture/docker-sdk.md) | an unverified method; a hand-built route that is not in the Engine API spec; a reach-in past the public SDK introduced without recorded sign-off |
 | `Dockerfile`, `manifest.json`, `server.json`, `claude-plugin/`, release workflows | [architecture/distribution.md](architecture/distribution.md) | a version-declaring file missing from the bump checklist there, `preflight`, or the version tests; a registry ownership marker no longer matching `server.json`'s `name` |
 | `skills/l337-docker/` | [architecture/agent-skill.md](architecture/agent-skill.md) | the skill described as equivalent to the server; tool-permission frontmatter added; a hand-edited figure in `MCP_VS_SKILLS.md` |
@@ -125,25 +125,25 @@ uv run scripts/measure-redaction.py agents
 ## Architecture
 
 The package is `docker_mcp`: `__init__.py` defines `main()` and side-effect-imports `server` and
-`tools`, which is what registers every `@tool()`. `server.py` owns the `MCPServer` singleton, the
-central `TOOL_CATEGORIES` map, the domain derivation behind `DOCKER_MCP_SERVER_DISABLE`, the schema
+`tools`, which is what registers every tool. `_call.py` is the one route every call takes, `_operations.py` says
+what each operation does to state, and `server.py` owns the `MCPServer` singleton, the domain derivation behind `DOCKER_MCP_SERVER_DISABLE`, the schema
 slimming, and the `instructions` router. `docker_mcp/backend/` holds one module per Docker feature area and knows
 nothing about MCP; `docker_mcp/tools/` registers what clients are offered from it. Each back-end module is backed by docker-py, a `docker` CLI shell-out, or direct registry HTTPS.
 
 That is the map, not the detail. **Before changing any of it, read the matching file from the table at
-the top** — [server.md](architecture/server.md) for registration, the tools package, resources and
+the top** — [server.md](architecture/server.md) for registration, the two layers and
 prompts; [hosts.md](architecture/hosts.md) for the multi-daemon registry;
 [cli-shell-out.md](architecture/cli-shell-out.md) for the CLI and SSH machinery.
 
 Two things about that surface are load-bearing enough to state here:
 
-- **A new tool module is a new domain**, so it needs a `TOOL_CATEGORIES` entry per tool *and* a
+- **A new tool module is a new domain**, so it needs an `OPERATIONS` entry per action *and* a
   `_DOMAIN_BLURBS` entry, or the `instructions` router omits the domain and a lazy-loading client
-  never learns the vocabulary that finds its tools. Both are caught by `tests/test_server.py` — the
+  never learns the vocabulary that finds its tools. Both are caught by a test — the
   router pair asserts the advertised domains equal the registered ones — so this is a "do it up
   front" note, not a silent trap. Full checklist in [CONTRIBUTING.md](CONTRIBUTING.md).
-- **Tool modules import `tool` from `docker_mcp.server`; prompt modules import `prompt`.** Only
-  resource modules import `resource` — no module imports `mcp` to register with any more.
+- **Tool modules import `register` from `docker_mcp.server`; prompt modules import `prompt`.** No module imports
+  `mcp` to register with.
 
 ## CLI shell-out policy
 
@@ -184,13 +184,12 @@ coverage audit.
 
 ## Tool function format
 
-**A tool with actions follows [architecture/adding-a-tool.md](architecture/adding-a-tool.md)**: its docstring says
-what it is for and what each action does, its parameters are described in their annotations, and it has no `Args:`
-or `Returns:`, because both schemas are published.  The rest of this section is for a function without actions.
+**A tool follows [architecture/adding-a-tool.md](architecture/adding-a-tool.md)**: each action's docstring is its
+line in the description, its parameters are described in their annotations, and it has no `Args:` or `Returns:`,
+because both schemas are published.
 
-Every other `@tool()` docstring is a one-line summary, a blank line, a usage-guidance paragraph, then
-`Args:` (`name: description`, never the type - the annotation already reaches the client in
-`inputSchema`) and `Returns:` (which does keep its type; the return shape is not in the schema).
+A back-end operation no tool calls yet keeps the description a tool will start from: a one-line summary, a blank line,
+a usage-guidance paragraph, then `Args:` (`name: description`, never the type) and `Returns:` (which does keep it).
 
 The docstring **is** the `description` the client pays context for on every session, and it is
 scored externally on a six-dimension rubric. **Read
@@ -228,7 +227,7 @@ discovery layers. Four cleanup rounds have chased the same failure.
 - Every new `docker_mcp/backend/<module>.py` must have a matching `tests/test_<module>.py`.
   `docs.py` is the exception: its tests are in `tests/test_backend_docs.py`, because `tests/test_docs.py`
   checks the documentation.
-- Tool functions are decorated with `@tool()` (imported from `docker_mcp.server`) and must have a `TOOL_CATEGORIES` entry in `docker_mcp/server.py`.
+- An action is a function decorated `@action()` (`docker_mcp/_actions.py`), and must have an `OPERATIONS` entry in `docker_mcp/_operations.py`.
 - **Bound any externally-sourced bytes before buffering/parsing them, and parse safely.** CLI output is capped in `run_docker` (`MAX_CLI_OUTPUT_BYTES`); registry HTTP bodies are streamed and capped at `_MAX_RESPONSE_BYTES` (`registry.py`) since registries are agent-pointed/untrusted (the cap is on the *decoded* stream, so it also stops a decompression bomb). New code that reads an untrusted file or network body must apply a similar bound. Always `json.loads` (never `eval`); if YAML is ever parsed in Python use `yaml.safe_load` only — today no module parses YAML (Compose YAML is read by the `docker` CLI, not us).
 - **A URL taken from a response body is pinned to the origin it came from; a URL the caller named is not.** The distinction is who chose the destination. A registry host in a tool argument is the caller's choice and the whole point of the `registry_*`/`hub_*` tools, so it is not restricted. A `next`/`Link` URL is the *response's* choice, so `_validate_hub_next` requires Hub pagination to stay on `_HUB_API_BASE`'s scheme/host/port, and the OCI tag-list path keeps only the path from a `Link` header and re-applies the registry already being queried. A new paginating or link-following tool does the same. **Cross-host redirects are deliberately followed** and must not be "hardened" away: registries answer blob fetches with a redirect to a CDN on another host as normal operation (Docker Hub answers a config-blob GET with `307` to `production.cloudfront.docker.com`), so refusing them breaks `registry_image_config`; httpx strips `Authorization` on any cross-origin redirect, and a redirect reaches nothing a tool argument could not reach directly. Note the read-only/no-destructive switches are **not** egress controls (the registry tools are read-only); `DOCKER_MCP_SERVER_DISABLE=registry` is.
 - **A parameter whose legal values are a genuinely closed set is typed `Literal[...]`, not `str`.**
@@ -243,15 +242,6 @@ discovery layers. Four cleanup rounds have chased the same failure.
   values for `isolation`), leave it a `str` and record why at the parameter, so a later pass does
   not re-propose it. `tests/test_server.py::test_closed_value_sets_are_advertised_as_enums` pins
   the current set.
-- **The `@tool()` decorator is generic (`def tool[F: Callable[..., Any]](...) -> Callable[[F], F]`)
-  so pyright checks arguments at every tool call site**, in tests and at internal callers alike.
-  Annotating it as a bare `Callable` erases the parameter list and silently disables that checking
-  everywhere: a wrong type, an unknown keyword and a value outside a `Literal` all passed the gate
-  until this was fixed. `tests/test_server.py::test_pyright_still_checks_arguments_at_tool_call_sites`
-  runs pyright over those three deliberate errors, so it also fails if only the return annotation is
-  loosened while the type parameter stays. A test that must pass a deliberately invalid value marks
-  that one call `# pyright: ignore[reportArgumentType]` with a reason, rather than being softened to
-  a legal one.
 - Line length limit: 120 characters, enforced by
   `tests/test_docstrings.py::test_no_python_line_exceeds_the_documented_limit` over every `.py`
   file git would commit. Do not rely on ruff for it; the test's docstring says why.
@@ -286,13 +276,10 @@ and no obvious symptom.
 
 - **Raise a `DockerMcpError` subclass for a failure the caller can act on; leave a bare
   `RuntimeError`/`ValueError` for one that means this server is broken.** The MCP SDK decides what a
-  failure tells the client purely by type: `@tool()` translates `DockerMcpError` into the SDK's
-  `ToolError`, whose message survives, and anything else is reported as `Error executing tool
-  <name>` with the text withheld and a traceback logged. Get this backwards and either a refusal
-  arrives saying nothing actionable, or a bug's internals go on the wire untraced. Never widen the
-  translation to `Exception`.  A tool with actions differs in one way (`_explained` in `server.py`): an
-  exception nobody anticipated is still logged with its traceback and its text still withheld, but the client is
-  given its type and told to tell the user, because an agent told nothing can only try again.
+  failure tells the client purely by type, so `Route` (`docker_mcp/_call.py`) raises its `ToolError` for both: with the
+  text of a `DockerMcpError`, and for anything else with only its type and word to tell the user, its text and
+  traceback going to the log. Get this backwards and either a refusal
+  arrives saying nothing actionable, or a bug's internals go on the wire untraced.
 - **Pick the subclass by what the caller does next**, since that is the only thing the distinction
   buys: `ToolInputError` (fix the argument), `ToolRefusalError` (this server declined; do not retry
   as-is), `RemoteFailureError` (the far end failed and said why; may be transient),
@@ -303,7 +290,7 @@ and no obvious symptom.
   A daemon rejection, a registry status or a CLI timeout is as deliberate from the caller's side as
   anything this code raises, and its text is the useful part, passed through with the request URL docker-py
   and `requests` put in it removed - without the table they reached the
-  model as `Error executing tool <name>` with the explanation withheld. Order in that table is
+  model with the explanation withheld. Order in that table is
   load-bearing: `NotFound` subclasses `APIError` subclasses `DockerException`, so the narrow entry
   goes first. Do not add `OSError`: `docker.errors.APIError` is one, so it would capture every
   daemon error along with whatever local problem you meant.
@@ -314,16 +301,12 @@ and no obvious symptom.
   builtin exception rather than a chosen few, because `raise FileNotFoundError("pass from_url
   instead")` is exactly as invisible as a bare `ValueError` - it named two classes once, and two
   actionable messages walked past it.
-- **Register every tool through `@tool()` and every resource through `@resource()`**, never
-  `@mcp.tool`/`@mcp.resource` directly. A direct registration
-  returns the right payload and passes every behaviour test, and only stops explaining itself when
-  something fails - so the guard is mechanical:
-  `tests/test_server.py` walks the built server and fails any tool, resource or template whose
-  callable is not translated, including one in a module that does not exist yet.
-- **The `@tool()` decorator must stay generic** (`def tool[F: Callable[..., Any]](...) -> Callable[[F], F]`).
-  Annotating it as a bare `Callable` erases the parameter list and silently disables pyright's argument
-  checking at *every* tool call site. Flag any loosening, including loosening only the return
-  annotation while keeping the type parameter.
+- **Redact what Docker sends as it arrives, in the back end, before reshaping it** (`redact_arrival`,
+  `redact_arriving_lines`).  A credential that has been cut, quoted or split is no longer recognised, and the pass
+  every answer gets on its way out lets it through.  `tests/test_tool_contract.py` plants one in everything Docker
+  sends each tool.
+- **Register a tool only with `register(Tool(...))`**, never on `mcp`.  One given to the SDK directly returns the right
+  payload, and has no guard, no redaction and no explained failures.  `tests/test_tool_contract.py` fails on it.
 - **`from_env` must always be passed `use_context=False`.** Without it docker-py resolves the active
   CLI context itself, reintroducing the mid-session `docker context use` drift that pinning exists to
   prevent, and can disagree with the endpoint the CLI shell-out targets for the same label.
@@ -357,7 +340,7 @@ and no obvious symptom.
 
 ## Docstring review checklist
 
-Applies to **every `@tool()` docstring added or modified in the PR** - a ratchet, not a sweep of
+Applies to **every tool description added or modified in the PR** - a ratchet, not a sweep of
 untouched neighbours. Push back on any of these:
 
 1. **Summary** is a specific verb plus resource, with the distinguishing trait up front where a sibling
@@ -475,26 +458,17 @@ Do not park a docstring rule in configuration. A rule that fails is a change to 
 to add.
 
 **Only tools are exempt, and only from the parameter codes.** The exemption holds where a
-docstring is advertised *and* a schema already carries the same facts - true of a tool's
-`inputSchema`, false of a prompt (its description comes from `@prompt(description=...)`) and of a
-resource (which advertises nothing about its parameters). It needs two mechanisms: ruff's
+docstring is advertised *and* a schema already carries the same facts - true of an action's
+`inputSchema`, false of a prompt (its description comes from `@prompt(description=...)`). It needs two mechanisms: ruff's
 `ignore-decorators`, and a per-tool `# noqa: DOC101,DOC103` because pydoclint has none.
 `tests/test_server.py` and `tests/test_docstrings.py` assert both; do not remove a marker to make
 a run green.
 
-**A resource docstring is advertised too**, via `list_resources()` and `list_resource_templates()`
-- two separate calls, and a check omitting the second reports identical while a whole category
-moves. If a resource trips a `DOC` code, mark the definition rather than answering in the
-docstring: a `Raises:` block added to one put the surface 109 bytes over
-`tests/test_surface_budget.py`.
-
-**`ignore-decorators` matches decorator syntax only.** A tool registered as `tool()(fn)` is invisible to
-it, so back-end functions that hold a tool's description are exempted by path in `pyproject.toml`.
+**`ignore-decorators` matches decorator syntax only.** Back-end functions that hold a tool's description are exempted by path in `pyproject.toml`.
 
 DOC501/DOC502/DOC503 markers are a decision, not a backlog. Where a marker sits on an advertised
 docstring the omission is deliberate, because a `Raises:` section is wire cost every client pays -
-and the type it names is unobservable, since `_translate_failures` re-raises as
-`error_cls(str(exc))` and the client only ever sees the message. No advertised docstring carries a
+and the type it names is unobservable, since the client only ever sees the message. No advertised docstring carries a
 section, and `test_no_advertised_docstring_carries_a_raises_section` keeps it that way. Do not add
 one to clear a code, and read the raise site first rather than trusting the name already written
 there. Error behaviour a caller can act on goes in the usage paragraph instead, in terms of what

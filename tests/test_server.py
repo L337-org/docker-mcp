@@ -1,10 +1,8 @@
 import ast
 import asyncio
-import inspect
 import json
 import os
 import re
-import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -17,31 +15,24 @@ import pytest
 
 import docker_mcp._hosts as _hosts
 from docker_mcp._hosts import parse_registry
-from docker_mcp.exceptions import HostGuardError
+from docker_mcp._operations import CONNECTION_CONTROL, OPERATIONS, Effect
 from docker_mcp.server import (
-    _NO_DOMAIN_TOOLS,
     _SCHEMA_NAME_MAPS,
     ALWAYS_ON_DOMAINS,
-    TOOL_CATEGORIES,
-    TRANSLATES_FAILURES,
-    ToolCategory,
-    _annotations_for,
-    _apply_host_schema,
     _domain_enabled,
-    _domain_for,
-    _enforce_host_guard,
-    _host_guard_needed,
     _parse_domains,
     _prompt_registry,
-    _seen_tool_names,
-    _should_register,
     _slim_schema,
     _title_for,
     _tool_registry,
-    _wrap_with_host_guard,
     build_instructions,
     mcp,
 )
+from tests.stand_in import TOOLS as STAND_INS
+
+# Every tool there is in this process: one for each back-end operation, and those the server offers.
+_ALL_TOOLS = set(_tool_registry)
+_OFFERED = _ALL_TOOLS - set(STAND_INS)
 
 
 def _set_multi_host(monkeypatch, spec="local=auto, prod=ssh://h(ro)"):
@@ -49,243 +40,6 @@ def _set_multi_host(monkeypatch, spec="local=auto, prod=ssh://h(ro)"):
     monkeypatch.setattr(_hosts, "resolve_auto", lambda: "unix:///auto.sock")
     monkeypatch.setattr(_hosts, "resolve_local", lambda: "unix:///local.sock")
     monkeypatch.setattr(_hosts, "_registry", parse_registry(spec))
-
-
-def _set_single_host(monkeypatch, spec="ssh://h(ro)"):
-    """Pin a single-host registry so the host machinery sees single-host mode (default (ro) by default)."""
-    monkeypatch.setattr(_hosts, "resolve_auto", lambda: "unix:///auto.sock")
-    monkeypatch.setattr(_hosts, "resolve_local", lambda: "unix:///local.sock")
-    monkeypatch.setattr(_hosts, "_registry", parse_registry(spec))
-
-
-def _host_schema(*, default=True, required=("name",)):
-    """A freshly-slimmed schema for a tool with `host: str | None = None` plus a required `name`."""
-    host: dict[str, object] = {"type": "string"}
-    if default:
-        host["default"] = None
-    return {"type": "object", "properties": {"host": host, "name": {"type": "string"}}, "required": list(required)}
-
-
-# ---------- host param: schema surgery ----------
-
-
-def test_apply_host_schema_strips_host_in_single_host_mode(monkeypatch):
-    monkeypatch.setattr(_hosts, "resolve_auto", lambda: "unix:///auto.sock")
-    monkeypatch.setattr(_hosts, "_registry", parse_registry(None))  # one synthesized host
-    schema = _host_schema()
-    _apply_host_schema(schema, "container_list", ToolCategory.READ_ONLY)
-    assert "host" not in schema["properties"]
-
-
-def test_apply_host_schema_strips_host_from_required(monkeypatch):
-    monkeypatch.setattr(_hosts, "resolve_auto", lambda: "unix:///auto.sock")
-    monkeypatch.setattr(_hosts, "_registry", parse_registry(None))
-    schema = {"type": "object", "properties": {"host": {"type": "string"}}, "required": ["host"]}
-    _apply_host_schema(schema, "container_remove", ToolCategory.DESTRUCTIVE)
-    assert "host" not in schema["properties"]
-    assert "required" not in schema  # emptied -> dropped
-
-
-def test_apply_host_schema_injects_enum_for_read_only(monkeypatch):
-    _set_multi_host(monkeypatch)
-    schema = _host_schema()
-    _apply_host_schema(schema, "container_list", ToolCategory.READ_ONLY)
-    assert schema["properties"]["host"]["enum"] == ["local", "prod"]
-    assert "host" not in schema.get("required", [])  # optional for reads
-    assert schema["properties"]["host"]["default"] is None  # retained
-    assert "local" in schema["properties"]["host"]["description"]  # names the default
-
-
-def test_apply_host_schema_requires_host_for_writes(monkeypatch):
-    _set_multi_host(monkeypatch)
-    schema = _host_schema()
-    _apply_host_schema(schema, "container_remove", ToolCategory.DESTRUCTIVE)
-    assert schema["properties"]["host"]["enum"] == ["local", "prod"]
-    assert "host" in schema["required"]
-    assert "default" not in schema["properties"]["host"]  # required field carries no default
-
-
-def test_apply_host_schema_connection_control_stays_optional(monkeypatch):
-    _set_multi_host(monkeypatch)
-    schema = _host_schema()
-    _apply_host_schema(schema, "system_close", ToolCategory.MUTATING)  # MUTATING but connection-control
-    assert schema["properties"]["host"]["enum"] == ["local", "prod"]
-    assert "host" not in schema.get("required", [])
-
-
-def test_apply_host_schema_noop_without_host_property(monkeypatch):
-    _set_multi_host(monkeypatch)
-    schema = {"type": "object", "properties": {"name": {"type": "string"}}}
-    _apply_host_schema(schema, "host_list", ToolCategory.READ_ONLY)
-    assert schema == {"type": "object", "properties": {"name": {"type": "string"}}}
-
-
-def test_apply_host_schema_unaffected_by_non_destructive_marker(monkeypatch):
-    # (nd) changes call-time enforcement only — the advertised schema is identical to a plain host.
-    _set_multi_host(monkeypatch, spec="local=auto, prod=ssh://h(nd)")
-    schema = _host_schema()
-    _apply_host_schema(schema, "container_remove", ToolCategory.DESTRUCTIVE)
-    assert schema["properties"]["host"]["enum"] == ["local", "prod"]
-    assert "host" in schema["required"]
-
-
-# ---------- host param: call-time guard ----------
-
-
-def test_guard_allows_read_only_without_host(monkeypatch):
-    _set_multi_host(monkeypatch)
-    _enforce_host_guard("container_list", ToolCategory.READ_ONLY, None)  # no raise
-
-
-def test_guard_requires_host_for_write(monkeypatch):
-    _set_multi_host(monkeypatch)
-    with pytest.raises(HostGuardError, match="'host' is required"):
-        _enforce_host_guard("container_remove", ToolCategory.DESTRUCTIVE, None)
-
-
-def test_guard_rejects_unknown_host(monkeypatch):
-    _set_multi_host(monkeypatch)
-    with pytest.raises(HostGuardError, match="unknown host 'staging'"):
-        _enforce_host_guard("container_list", ToolCategory.READ_ONLY, "staging")
-
-
-def test_guard_rejects_write_to_read_only_host(monkeypatch):
-    _set_multi_host(monkeypatch)  # prod is (ro)
-    with pytest.raises(HostGuardError, match="read-only"):
-        _enforce_host_guard("container_remove", ToolCategory.DESTRUCTIVE, "prod")
-
-
-def test_guard_allows_connection_control_on_read_only_host(monkeypatch):
-    _set_multi_host(monkeypatch)
-    _enforce_host_guard("system_close", ToolCategory.MUTATING, "prod")  # conn-control exempt from ro-refusal
-
-
-def test_guard_checks_unknown_host_even_for_connection_control(monkeypatch):
-    _set_multi_host(monkeypatch)
-    with pytest.raises(HostGuardError, match="unknown host"):
-        _enforce_host_guard("system_close", ToolCategory.MUTATING, "typo")
-
-
-def test_guard_allows_mutating_write_to_non_destructive_host(monkeypatch):
-    _set_multi_host(monkeypatch, spec="local=auto, prod=ssh://h(nd)")
-    _enforce_host_guard("container_start", ToolCategory.MUTATING, "prod")  # no raise
-
-
-def test_guard_rejects_destructive_write_to_non_destructive_host(monkeypatch):
-    _set_multi_host(monkeypatch, spec="local=auto, prod=ssh://h(nd)")
-    with pytest.raises(HostGuardError, match="non-destructive"):
-        _enforce_host_guard("container_remove", ToolCategory.DESTRUCTIVE, "prod")
-
-
-def test_guard_allows_connection_control_on_non_destructive_host(monkeypatch):
-    _set_multi_host(monkeypatch, spec="local=auto, prod=ssh://h(nd)")
-    _enforce_host_guard("system_close", ToolCategory.MUTATING, "prod")  # conn-control always exempt
-
-
-def test_guard_rejects_destructive_write_to_read_only_and_non_destructive_host(monkeypatch):
-    # A host with both markers is refused by (ro) first — it's strictly stronger.
-    _set_multi_host(monkeypatch, spec="local=auto, prod=ssh://h(ro)(nd)")
-    with pytest.raises(HostGuardError, match="read-only"):
-        _enforce_host_guard("container_remove", ToolCategory.DESTRUCTIVE, "prod")
-
-
-# ---------- host param: single-host (ro) enforcement ----------
-
-
-def test_guard_refuses_write_to_single_read_only_host(monkeypatch):
-    # One (ro) host: the schema carries no host param to pass, but writes must still be refused.
-    _set_single_host(monkeypatch, "ssh://h(ro)")
-    with pytest.raises(HostGuardError, match="read-only"):
-        _enforce_host_guard("container_remove", ToolCategory.DESTRUCTIVE, None)
-
-
-def test_guard_allows_read_on_single_read_only_host(monkeypatch):
-    _set_single_host(monkeypatch, "ssh://h(ro)")
-    _enforce_host_guard("container_list", ToolCategory.READ_ONLY, None)  # no raise
-
-
-def test_guard_allows_connection_control_on_single_read_only_host(monkeypatch):
-    _set_single_host(monkeypatch, "ssh://h(ro)")
-    _enforce_host_guard("system_close", ToolCategory.MUTATING, None)  # conn-control exempt from ro-refusal
-
-
-def test_guard_allows_write_on_single_writable_host(monkeypatch):
-    _set_single_host(monkeypatch, "ssh://h")  # no (ro) marker
-    _enforce_host_guard("container_remove", ToolCategory.DESTRUCTIVE, None)  # no raise
-
-
-def test_guard_refuses_destructive_write_to_single_non_destructive_host(monkeypatch):
-    _set_single_host(monkeypatch, "ssh://h(nd)")
-    with pytest.raises(HostGuardError, match="non-destructive"):
-        _enforce_host_guard("container_remove", ToolCategory.DESTRUCTIVE, None)
-
-
-def test_guard_allows_mutating_write_on_single_non_destructive_host(monkeypatch):
-    _set_single_host(monkeypatch, "ssh://h(nd)")
-    _enforce_host_guard("container_start", ToolCategory.MUTATING, None)  # no raise
-
-
-def test_guard_allows_read_on_single_non_destructive_host(monkeypatch):
-    _set_single_host(monkeypatch, "ssh://h(nd)")
-    _enforce_host_guard("container_list", ToolCategory.READ_ONLY, None)  # no raise
-
-
-def test_host_guard_needed_matrix(monkeypatch):
-    _set_single_host(monkeypatch, "ssh://h(ro)")
-    assert _host_guard_needed() is True  # single (ro): wrap to refuse writes
-    monkeypatch.setattr(_hosts, "_registry", parse_registry("ssh://h(nd)"))
-    assert _host_guard_needed() is True  # single (nd): wrap to refuse destructive calls
-    monkeypatch.setattr(_hosts, "_registry", parse_registry("ssh://h"))
-    assert _host_guard_needed() is False  # single unrestricted: footprint-neutral, no wrap
-    monkeypatch.setattr(_hosts, "_registry", parse_registry("a=ssh://x, b=ssh://y"))
-    assert _host_guard_needed() is True  # multi-host
-
-
-# ---------- host param: wrapper ----------
-
-
-def test_wrap_preserves_signature_and_name_and_enforces_guard(monkeypatch):
-    _set_multi_host(monkeypatch)
-
-    def container_remove(container_id: str, host: str | None = None) -> str:
-        return f"removed {container_id} on {host}"
-
-    wrapped = _wrap_with_host_guard(container_remove, "container_remove", ToolCategory.DESTRUCTIVE)
-    assert wrapped.__name__ == "container_remove"
-    assert inspect.signature(wrapped) == inspect.signature(container_remove)
-    with pytest.raises(HostGuardError, match="'host' is required"):
-        wrapped(container_id="abc")  # write without host
-    assert wrapped(container_id="abc", host="local") == "removed abc on local"
-
-
-def test_wrap_guards_an_async_tool(monkeypatch):
-    # No registered tool is async today, but FastMCP supports async tools, so the wrapper has an async
-    # branch — exercise it directly so the guard provably fires on a coroutine function too.
-    import asyncio
-
-    _set_multi_host(monkeypatch)
-
-    async def container_remove(container_id: str, host: str | None = None) -> str:
-        return f"removed {container_id} on {host}"
-
-    wrapped = _wrap_with_host_guard(container_remove, "container_remove", ToolCategory.DESTRUCTIVE)
-    assert inspect.iscoroutinefunction(wrapped)
-    assert inspect.signature(wrapped) == inspect.signature(container_remove)
-    with pytest.raises(HostGuardError, match="'host' is required"):
-        asyncio.run(wrapped(container_id="abc"))  # write without host
-    assert asyncio.run(wrapped(container_id="abc", host="local")) == "removed abc on local"
-
-
-def test_wrap_enforces_non_destructive_guard(monkeypatch):
-    _set_multi_host(monkeypatch, spec="local=auto, prod=ssh://h(nd)")
-
-    def container_remove(container_id: str, host: str | None = None) -> str:
-        return f"removed {container_id} on {host}"
-
-    wrapped = _wrap_with_host_guard(container_remove, "container_remove", ToolCategory.DESTRUCTIVE)
-    with pytest.raises(HostGuardError, match="non-destructive"):
-        wrapped(container_id="abc", host="prod")
-    assert wrapped(container_id="abc", host="local") == "removed abc on local"
 
 
 _VARS_TOOLS = {"compose_up", "compose_run", "compose_build", "stack_deploy", "buildx_build", "buildx_bake"}
@@ -314,7 +68,7 @@ def test_the_docs_name_exactly_the_tools_that_take_vars(document, start, end):
     # The prose lists the set rather than describing it, so it is held to `_VARS_TOOLS` here.
     text = (Path(__file__).parent.parent / document).read_text(encoding="utf-8")
     passage = text.split(start, 1)[1].split(end, 1)[0]
-    assert set(re.findall(r"`([a-z_]+)`", passage)) & set(TOOL_CATEGORIES) == _VARS_TOOLS
+    assert set(re.findall(r"`([a-z_]+)`", passage)) & set(OPERATIONS) == _VARS_TOOLS
 
 
 def test_vars_is_offered_by_exactly_the_cli_tools_that_take_a_credential_and_never_under_readonly():
@@ -344,50 +98,7 @@ def _registered_prompts() -> dict:
     return mcp._prompt_manager._prompts
 
 
-# ---------- classification stays in sync with the registered tools ----------
-
-
-def test_every_registered_tool_is_classified():
-    # Decorating a tool records its name in _seen_tool_names regardless of registration.  The stand-in
-    # registers only what the table names, so a stale entry fails here and an unclassified operation in
-    # the test below.
-    assert _seen_tool_names == set(TOOL_CATEGORIES)
-
-
-# Public functions of the back end that are not an operation on Docker a tool would offer, each with what it is.
-_NOT_OPERATIONS = {
-    "containers.container_events": "part of what the `container` tool reads to diagnose one",
-    "containers.is_running": "says whether a row is of a running container",
-    "containers.readable_size": "words a size",
-    "containers.short_id": "shortens an id",
-    "docs.enabled_sections": "says which sections to offer",
-    "docs.fetch_section": "fetches a documentation page, and reaches no daemon",
-    "docs.section_url": "a lookup `fetch_section` uses",
-    "system.enabled_wait_kinds": "says which waits to offer",
-    "system.guard_not_self": "a check other operations make",
-    "system.startup_preflight": "run once, by `main()`",
-}
-
-
-def test_every_back_end_operation_is_classified():
-    """What an operation does to Docker decides who may call it, so none may be missing from the table."""
-    import importlib
-    import pkgutil
-
-    import docker_mcp.backend as backend
-
-    public = set()
-    for info in pkgutil.iter_modules(backend.__path__):
-        if info.name.startswith("_"):
-            continue
-        module = importlib.import_module(f"docker_mcp.backend.{info.name}")
-        public |= {
-            f"{info.name}.{name}"
-            for name, value in vars(module).items()
-            if inspect.isfunction(value) and value.__module__ == module.__name__ and not name.startswith("_")
-        }
-    unclassified = {entry for entry in public if entry.split(".")[1] not in TOOL_CATEGORIES}
-    assert unclassified == set(_NOT_OPERATIONS)
+# ---------- what is offered ----------
 
 
 def test_the_server_offers_these_tools_and_no_prompts_or_resources():
@@ -404,21 +115,20 @@ def test_the_server_offers_these_tools_and_no_prompts_or_resources():
     assert result.stdout.splitlines() == ["['container']", "0", "0", "0"]
 
 
-def test_all_classified_tools_are_registered_by_default():
-    # With no env switches set (the test environment), every classified tool is actually registered.
-    assert set(_registered_tools()) == set(TOOL_CATEGORIES)
+def test_every_tool_is_registered_by_default():
+    assert set(_registered_tools()) == _ALL_TOOLS
 
 
 # ---------- annotations ----------
 
 
-def test_registered_tools_carry_annotations_matching_their_category():
+def test_registered_tools_carry_annotations_matching_what_they_do():
     for name, registered in _registered_tools().items():
         ann = registered.annotations
         assert ann is not None, f"{name} has no ToolAnnotations"
-        category = TOOL_CATEGORIES[name]
-        assert ann.read_only_hint is (category is ToolCategory.READ_ONLY), name
-        assert ann.destructive_hint is (category is ToolCategory.DESTRUCTIVE), name
+        effect = _tool_registry[name].tool.effect
+        assert ann.read_only_hint is (effect is Effect.READ_ONLY), name
+        assert ann.destructive_hint is (effect is Effect.DESTRUCTIVE), name
 
 
 def test_registered_tools_carry_a_title_distinct_from_their_name():
@@ -441,58 +151,6 @@ def test_title_for_fixes_known_acronyms():
     assert _title_for("scout_sbom") == "Scout SBOM"
 
 
-def test_annotations_for_read_only():
-    ann = _annotations_for("container_list", ToolCategory.READ_ONLY)
-    assert ann.title == "Container List"
-    assert ann.read_only_hint is True
-    assert ann.destructive_hint is False
-
-
-def test_annotations_for_mutating():
-    ann = _annotations_for("container_run", ToolCategory.MUTATING)
-    assert ann.read_only_hint is False
-    assert ann.destructive_hint is False
-
-
-def test_annotations_for_destructive_prune_is_idempotent():
-    ann = _annotations_for("image_prune", ToolCategory.DESTRUCTIVE)
-    assert ann.read_only_hint is False
-    assert ann.destructive_hint is True
-    assert ann.idempotent_hint is True
-
-
-def test_annotations_for_destructive_non_prune_not_marked_idempotent():
-    ann = _annotations_for("container_remove", ToolCategory.DESTRUCTIVE)
-    assert ann.destructive_hint is True
-    assert ann.idempotent_hint is None
-
-
-# ---------- env-switch logic ----------
-
-
-def test_should_register_default_registers_everything():
-    for category in ToolCategory:
-        assert _should_register(category, readonly=False, no_destructive=False) is True
-
-
-def test_should_register_readonly_keeps_only_read_only():
-    assert _should_register(ToolCategory.READ_ONLY, readonly=True, no_destructive=False) is True
-    assert _should_register(ToolCategory.MUTATING, readonly=True, no_destructive=False) is False
-    assert _should_register(ToolCategory.DESTRUCTIVE, readonly=True, no_destructive=False) is False
-
-
-def test_should_register_no_destructive_drops_only_destructive():
-    assert _should_register(ToolCategory.READ_ONLY, readonly=False, no_destructive=True) is True
-    assert _should_register(ToolCategory.MUTATING, readonly=False, no_destructive=True) is True
-    assert _should_register(ToolCategory.DESTRUCTIVE, readonly=False, no_destructive=True) is False
-
-
-def test_should_register_readonly_wins_when_both_set():
-    # READONLY is the stricter switch, so a mutating tool is dropped even though NO_DESTRUCTIVE alone
-    # would keep it.
-    assert _should_register(ToolCategory.MUTATING, readonly=True, no_destructive=True) is False
-
-
 # ---------- domain switch (DOCKER_MCP_SERVER_DISABLE) ----------
 
 
@@ -502,22 +160,14 @@ def test_parse_domains_splits_normalizes_and_drops_blanks():
     assert _parse_domains("") == frozenset()
 
 
-def test_domain_for_derives_module_leaf():
-    assert _domain_for(test_domain_for_derives_module_leaf) == "test_server"
-
-
 def test_domain_enabled_respects_disabled_set():
     assert _domain_enabled("compose", frozenset()) is True
     assert _domain_enabled("swarm", frozenset({"swarm", "plugins"})) is False
     assert _domain_enabled("compose", frozenset({"swarm"})) is True
 
 
-def test_every_registered_tool_has_a_domain():
-    # The registry records a domain for every tool, derived from its defining module, except any in
-    # _NO_DOMAIN_TOOLS, which never gate on DOCKER_MCP_SERVER_DISABLE at all.
-    assert set(_tool_registry) == set(TOOL_CATEGORIES)
-    assert all(rec.domain or rec.name in _NO_DOMAIN_TOOLS for rec in _tool_registry.values())
-    # Sanity-check a couple of known module -> domain mappings.
+def test_a_tools_domain_is_the_module_its_actions_are_in():
+    assert _tool_registry["container"].domain == "containers"
     assert _tool_registry["container_list"].domain == "containers"
     assert _tool_registry["compose_up"].domain == "compose"
 
@@ -560,38 +210,63 @@ def test_system_and_containers_cannot_be_disabled_and_the_instructions_say_somet
     assert "configuration has warnings" in _live_instructions(env)
 
 
-def _names_by_category(*categories: ToolCategory) -> set[str]:
-    return {name for name, c in TOOL_CATEGORIES.items() if c in categories}
+def _names_by_effect(*effects: Effect) -> set[str]:
+    return {name for name, record in _tool_registry.items() if record.tool.effect in effects}
+
+
+def test_a_switch_leaves_out_an_action_but_a_read_only_server_the_whole_tool():
+    code = (
+        "import docker_mcp\n"
+        "from docker_mcp import server\n"
+        "from docker_mcp._actions import Tool, action\n"
+        "from docker_mcp._output import Result\n"
+        "@action()\n"
+        "def _do(host: str | None) -> Result:\n"
+        "    return Result()\n"
+        "server.register(Tool('swarm_write', '', {'leave': _do, 'init': _do, 'join_tokens': _do}))\n"
+        "tool = server.mcp._tool_manager.get_tool('swarm_write')\n"
+        "print(tool and tool.parameters['properties']['action']['enum'], tool and tool.annotations.destructive_hint)\n"
+    )
+
+    def offered(*env_vars):
+        result = subprocess.run(  # noqa: S603 - fixed argv, sys.executable, no shell; trusted test input
+            [sys.executable, "-c", code], capture_output=True, text=True, env=_env_with(list(env_vars)), check=True
+        )
+        return result.stdout.strip()
+
+    assert offered() == "['leave', 'init', 'join_tokens'] True"
+    assert offered("DOCKER_MCP_SERVER_NO_DESTRUCTIVE=1") == "['init', 'join_tokens'] False"
+    # Its join tokens are only read, but are secrets, so they go with the tool.
+    assert offered("DOCKER_MCP_SERVER_READONLY=1") == "None None"
 
 
 def test_readonly_env_registers_exactly_the_read_only_tools():
     # Exact set comparison, not a count: registering the right number of wrong tools must fail.
-    assert _registered_names(["DOCKER_MCP_SERVER_READONLY=1"]) == _names_by_category(ToolCategory.READ_ONLY)
+    assert _registered_names(["DOCKER_MCP_SERVER_READONLY=1"]) == _names_by_effect(Effect.READ_ONLY)
 
 
 def test_no_destructive_env_registers_exactly_the_non_destructive_tools():
-    expected = _names_by_category(ToolCategory.READ_ONLY, ToolCategory.MUTATING)
+    expected = _names_by_effect(Effect.READ_ONLY, Effect.MUTATING)
     assert _registered_names(["DOCKER_MCP_SERVER_NO_DESTRUCTIVE=1"]) == expected
 
 
 def test_default_env_registers_all_tools():
-    assert _registered_names([]) == set(TOOL_CATEGORIES)
+    assert _registered_names([]) == _ALL_TOOLS
 
 
 def test_both_switches_set_readonly_wins_end_to_end():
-    # The precedence rule (_should_register unit-tests it) must hold through real registration too.
     names = _registered_names(["DOCKER_MCP_SERVER_READONLY=1", "DOCKER_MCP_SERVER_NO_DESTRUCTIVE=1"])
-    assert names == _names_by_category(ToolCategory.READ_ONLY)
+    assert names == _names_by_effect(Effect.READ_ONLY)
 
 
 def test_truthy_spelling_accepted_end_to_end():
     # The switches accept "true"/"yes"/"on" spellings, not just "1".
-    assert _registered_names(["DOCKER_MCP_SERVER_READONLY=true"]) == _names_by_category(ToolCategory.READ_ONLY)
+    assert _registered_names(["DOCKER_MCP_SERVER_READONLY=true"]) == _names_by_effect(Effect.READ_ONLY)
 
 
 def _names_by_domain(*domains: str) -> set[str]:
     wanted = set(domains)
-    return {rec.name for rec in _tool_registry.values() if rec.domain in wanted}
+    return {name for name, record in _tool_registry.items() if record.domain in wanted}
 
 
 def test_disable_env_drops_whole_domains_end_to_end():
@@ -599,24 +274,24 @@ def test_disable_env_drops_whole_domains_end_to_end():
     dropped = _names_by_domain("swarm", "plugins")
     assert dropped, "fixture sanity: expected swarm/plugins tools to exist"
     names = _registered_names(["DOCKER_MCP_SERVER_DISABLE=swarm,plugins"])
-    assert names == set(TOOL_CATEGORIES) - dropped
+    assert names == _ALL_TOOLS - dropped
 
 
 def test_disable_env_normalizes_whitespace_and_case_end_to_end():
     names = _registered_names(["DOCKER_MCP_SERVER_DISABLE= Compose , SCOUT "])
-    assert names == set(TOOL_CATEGORIES) - _names_by_domain("compose", "scout")
+    assert names == _ALL_TOOLS - _names_by_domain("compose", "scout")
 
 
 def test_disable_env_combines_with_readonly_end_to_end():
     # The domain switch and the category switch stack: read-only AND not in a disabled domain.
     names = _registered_names(["DOCKER_MCP_SERVER_READONLY=1", "DOCKER_MCP_SERVER_DISABLE=registry"])
-    expected = _names_by_category(ToolCategory.READ_ONLY) - _names_by_domain("registry")
+    expected = _names_by_effect(Effect.READ_ONLY) - _names_by_domain("registry")
     assert names == expected
 
 
 def test_unknown_disabled_domain_is_a_no_op_end_to_end():
     # A typo'd domain disables nothing; disable_switch_warnings() reports it.
-    assert _registered_names(["DOCKER_MCP_SERVER_DISABLE=swrm"]) == set(TOOL_CATEGORIES)
+    assert _registered_names(["DOCKER_MCP_SERVER_DISABLE=swrm"]) == _ALL_TOOLS
 
 
 # ---------- instructions router stays in sync with the registered surface ----------
@@ -807,9 +482,8 @@ def test_remote_exec_domains_match_the_modules_that_implement_the_fallback():
 
 def test_instructions_default_to_the_live_registered_surface():
     # No argument -> reads _tool_registry; with everything registered, every domain blurb appears.
-    # _NO_DOMAIN_TOOLS (domain=None) are excluded — they never get a per-domain router line.
     text = build_instructions()
-    present = {rec.domain for rec in _tool_registry.values() if rec.registered and rec.domain is not None}
+    present = {record.domain for record in _tool_registry.values() if record.registered}
     for domain in present:
         assert f"- {domain} -" in text
 
@@ -864,8 +538,7 @@ def test_router_domain_lines_track_registered_domains_under_every_switch():
         ["DOCKER_MCP_SERVER_DISABLE=swarm,scout"],
         ["DOCKER_MCP_SERVER_READONLY=1", "DOCKER_MCP_SERVER_DISABLE=registry"],
     ):
-        # _NO_DOMAIN_TOOLS (domain=None) are excluded — they never get a per-domain router line.
-        expected = {_tool_registry[name].domain for name in _registered_names(env)} - {None}
+        expected = {_tool_registry[name].domain for name in _registered_names(env)}
         assert _router_domain_lines(_live_instructions(env)) == expected, env
 
 
@@ -948,54 +621,6 @@ def test_closed_value_sets_are_advertised_as_enums():
             assert sorted(found) == sorted(expected), (
                 f"{tool_name}.{param} advertises enum {found!r}, expected {expected!r}"
             )
-
-
-def test_pyright_still_checks_arguments_at_tool_call_sites(tmp_path):
-    # The @tool() decorator used to be typed `Callable[[Callable], Callable]`. A bare `Callable`
-    # carries no parameter list, so pyright -- a required CI gate that covers `tests` as well as
-    # `docker_mcp` -- silently checked nothing about how any of the 159 tools were called, and
-    # these three deliberate errors all passed it.
-    #
-    # This asserts the property rather than the mechanism: a structural check (that the decorator
-    # is still generic) would keep passing if someone reannotated the return type while leaving
-    # the type parameter in place, which is exactly the regression worth catching. Costs about a
-    # second, because pyright reuses the project's own configuration and environment.
-    pyright = shutil.which("pyright")
-    if pyright is None:
-        pytest.skip("pyright is not installed; it is a dev dependency, so the CI gate always has it")
-    # One deliberate error per line, so each can be asserted independently. Keep the line numbers
-    # in `expected` below in step with this source.
-    probe = tmp_path / "probe.py"
-    probe.write_text(
-        "from docker_mcp.backend.stack import stack_deploy\n"
-        'stack_deploy("web", compose_files=["c.yml"], resolve_image="sometimes")\n'
-        'stack_deploy(123, compose_files=["c.yml"])\n'
-        'stack_deploy("web", compose_files=["c.yml"], no_such_kwarg=True)\n'
-    )
-    result = subprocess.run(  # noqa: S603 — fixed argv, resolved binary, no shell; trusted test input
-        [pyright, "--outputjson", str(probe)],
-        capture_output=True,
-        text=True,
-        cwd=Path(__file__).resolve().parents[1],
-        timeout=300,
-    )
-    rules_by_line: dict[int, set[str]] = {}
-    for diagnostic in json.loads(result.stdout)["generalDiagnostics"]:
-        rules_by_line.setdefault(diagnostic["range"]["start"]["line"] + 1, set()).add(diagnostic.get("rule", ""))
-    # Keyed on line and rule id rather than message text: pyright's prose is human-readable output
-    # and can be reworded between versions, whereas the rule a diagnostic carries and the line it
-    # lands on are stable. Per-line also proves each error is caught individually, where matching
-    # substrings across the pooled output could let one diagnostic satisfy two assertions.
-    expected = {
-        2: ("reportArgumentType", "a value outside a Literal's set"),
-        3: ("reportArgumentType", "an int for a str parameter"),
-        4: ("reportCallIssue", "an unknown keyword argument"),
-    }
-    for line, (rule, what) in expected.items():
-        assert rule in rules_by_line.get(line, set()), (
-            f"{what} went unreported on line {line}: pyright is no longer checking arguments at tool "
-            f"call sites. Rules reported per line: {rules_by_line}"
-        )
 
 
 def test_no_registered_tool_schema_carries_title_annotations():
@@ -1103,7 +728,7 @@ def test_slim_schema_preserves_enum_including_through_a_nullable_collapse():
     assert props["in_items"]["items"]["enum"] == ["critical", "high"]
 
 
-# ---------- prompt + doc-resource disabling (DOCKER_MCP_SERVER_DISABLE covers more than tools) ----------
+# ---------- prompt disabling (DOCKER_MCP_SERVER_DISABLE covers more than tools) ----------
 
 
 def test_every_prompt_recorded_in_registry():
@@ -1170,12 +795,25 @@ def _tool_schema_in(env_vars: list[str], tool_name: str) -> dict:
 
 def test_multi_host_injects_host_enum_into_tool_schemas_end_to_end():
     env = ["DOCKER_MCP_SERVER_HOSTS=local=ssh://a, prod=ssh://b(ro)"]
-    read = _tool_schema_in(env, "container_list")  # READ_ONLY: enum + optional
-    assert read["properties"]["host"]["enum"] == ["local", "prod"]
+    read = _tool_schema_in(env, "container_list")  # reads: one, several or all, and optional
+    assert read["properties"]["host"] == {
+        "anyOf": [
+            {"type": "string", "enum": ["local", "prod", "*"]},
+            {"type": "array", "items": {"type": "string", "enum": ["local", "prod"]}},
+        ],
+        "default": None,
+        "description": "`*` for all; omit for 'local'.",
+    }
     assert "host" not in read.get("required", [])
     dest = _tool_schema_in(env, "container_remove")  # DESTRUCTIVE: enum + required
     assert dest["properties"]["host"]["enum"] == ["local", "prod"]
+    assert "default" not in dest["properties"]["host"]
     assert "host" in dest["required"]
+    for control in sorted(CONNECTION_CONTROL):  # changes nothing on the host, so need not name one
+        schema = _tool_schema_in(env, control)
+        assert schema["properties"]["host"]["enum"] == ["local", "prod"]
+        assert schema["properties"]["host"]["default"] is None
+        assert "host" not in schema.get("required", [])
     reg = _tool_schema_in(env, "registry_tags")  # daemon-agnostic: no host param
     assert "host" not in reg.get("properties", {})
 
@@ -1196,40 +834,13 @@ def test_single_non_destructive_host_still_strips_host_param_end_to_end():
     assert "host" not in schema.get("properties", {})
 
 
-def test_single_read_only_host_refuses_write_end_to_end():
-    # Proves the guard is actually wrapped onto write tools at import time for a single (ro) host.
-    code = (
-        "from docker_mcp.exceptions import HostGuardError\n"
-        "from tests.stand_in import TOOLS\n"
-        "try:\n"
-        "    TOOLS['container_stop']('x')\n"
-        "    print('NOGUARD')\n"
-        "except HostGuardError as e:\n"
-        "    print('REFUSED' if 'read-only' in str(e) else 'OTHER')\n"
-    )
-    env = _env_with(["DOCKER_MCP_SERVER_HOSTS=ssh://h(ro)"])
-    out = subprocess.run(  # noqa: S603
-        [sys.executable, "-c", code], capture_output=True, text=True, env=env, check=True
-    ).stdout
-    assert "REFUSED" in out
-
-
-def test_single_non_destructive_host_refuses_destructive_write_end_to_end():
-    # Proves the guard is actually wrapped onto destructive tools at import time for a single (nd) host.
-    code = (
-        "from docker_mcp.exceptions import HostGuardError\n"
-        "from tests.stand_in import TOOLS\n"
-        "try:\n"
-        "    TOOLS['container_remove']('x')\n"
-        "    print('NOGUARD')\n"
-        "except HostGuardError as e:\n"
-        "    print('REFUSED' if 'non-destructive' in str(e) else 'OTHER')\n"
-    )
-    env = _env_with(["DOCKER_MCP_SERVER_HOSTS=ssh://h(nd)"])
-    out = subprocess.run(  # noqa: S603
-        [sys.executable, "-c", code], capture_output=True, text=True, env=env, check=True
-    ).stdout
-    assert "REFUSED" in out
+@pytest.mark.parametrize(
+    ("marker", "tool", "reason"), [("ro", "container_stop", "read-only"), ("nd", "container_remove", "non-destructive")]
+)
+def test_a_single_marked_host_refuses_what_it_should_end_to_end(marker, tool, reason):
+    kind, _, message = _call_tool_in_child(f"ssh://h({marker})", tool, {"id_or_name": "x"}).partition("|")
+    assert kind == "ToolError", message
+    assert reason in message
 
 
 def test_multi_host_router_caveat_present_end_to_end():
@@ -1262,6 +873,7 @@ def test_sdk_tool_threads_host_to_get_client(monkeypatch):
         client.containers.list.return_value = []
         return client
 
+    _set_multi_host(monkeypatch)
     monkeypatch.setattr(containers, "_get_client", fake_get_client)
     containers.container_list(host="prod")
     assert captured["host"] == "prod"
@@ -1289,22 +901,21 @@ def test_cli_tool_threads_host_to_run_docker(monkeypatch):
 #
 # Everything else in this file calls a tool function directly, which asserts a message no client
 # ever sees: the SDK decides what reaches the caller from the exception's *type*, and only
-# ToolError/ResourceError keep their text. These go through `call_tool`, the path a client uses.
+# ToolError keeps its text. These go through `call_tool`, the path a client uses.
 
 
 def _call_tool_in_child(hosts: str, tool: str, arguments: dict) -> str:
     """Drive `call_tool` in a child process with `hosts` configured.
 
-    The host guard is wired onto tools at import time from the environment, so an in-process
-    monkeypatch cannot reach an already-registered tool - the same reason the two end-to-end guard
-    tests below shell out. Prints `<exception class>|<message>` for the caller to assert on.
+    What a tool is shown to take depends on the hosts it was registered with, so this starts a server with them.
+    Prints `<exception class>|<message>` for the caller to assert on.
     """
     code = (
         "import anyio, json\n"
         "from docker_mcp.server import mcp\n"
         "import docker_mcp, tests.stand_in\n"
         "try:\n"
-        f"    anyio.run(mcp.call_tool, {tool!r}, {arguments!r})\n"
+        f"    anyio.run(mcp.call_tool, {tool!r}, { ({'action': 'call'} | arguments)!r})\n"
         "    print('NORAISE|')\n"
         "except Exception as e:\n"
         "    print(f'{type(e).__name__}|{e}')\n"
@@ -1331,51 +942,11 @@ def test_a_host_guard_refusal_reaches_the_caller_with_its_reason():
 
 
 def test_an_unknown_host_names_the_configured_hosts_on_the_wire():
-    kind, _, message = _call_tool_in_child("local=auto, prod=ssh://h", "container_list", {"host": "staging"}).partition(
-        "|"
-    )
+    kind, _, message = _call_tool_in_child(
+        "local=auto, prod=ssh://h", "container_remove", {"id_or_name": "x", "host": "staging"}
+    ).partition("|")
     assert kind == "ToolError", f"refusal arrived as {kind}: {message}"
     assert "unknown host 'staging'" in message
-
-
-def test_a_bug_stays_a_crash_with_its_text_withheld(monkeypatch, on_the_wire):
-    """The other half of the contract, and why the translation names DockerMcpError and not Exception.
-
-    A bug dressed as a deliberate refusal is neither logged with its traceback nor kept off the
-    wire, which is exactly what the SDK's classification exists to guarantee.
-
-    `monkeypatch.setattr` is deliberately left at `raising=True`: an earlier version of this test
-    patched `_client_for`, a name `containers.py` does not have, with `raising=False`. That planted
-    nothing, and the test passed only because the real code happened to raise something untranslated
-    - so it asserted the right outcome for the wrong reason and would have kept passing after the
-    behaviour it guards was gone.
-    """
-    from mcp.server.mcpserver.exceptions import UnexpectedToolError
-
-    monkeypatch.setattr(
-        "docker_mcp.backend.containers._get_client",
-        MagicMock(side_effect=AttributeError("'NoneType' object has no attribute 'containers'")),
-    )
-    with pytest.raises(UnexpectedToolError) as excinfo:
-        on_the_wire("container_list", {})
-    assert "NoneType" not in str(excinfo.value)
-
-
-def test_every_registered_tool_translates_its_anticipated_failures():
-    """The guard that makes a bypass impossible to miss.
-
-    A tool registered with a bare `@mcp.tool` returns the right payload and passes every behaviour
-    test in this file; it only stops explaining itself when something fails, which no payload
-    assertion can see. So the check is on the built server rather than on the source of the modules
-    that happen to register tools today, and it reaches a module that does not exist yet.
-    """
-    unwrapped = sorted(
-        name for name, tool in _registered_tools().items() if not getattr(tool.fn, TRANSLATES_FAILURES, False)
-    )
-    assert not unwrapped, (
-        f"tools {unwrapped} do not translate DockerMcpError - register through @tool() so a refusal "
-        f"reaches the caller with its reason instead of a bare 'Error executing tool <name>'"
-    )
 
 
 # Every bare `raise ValueError`/`RuntimeError` left in `docker_mcp`, with why it stays one. These
@@ -1384,6 +955,8 @@ def test_every_registered_tool_translates_its_anticipated_failures():
 # than line so ordinary edits do not churn it, and exact rather than a ceiling so removing one is
 # noticed too.
 DELIBERATE_CRASHES = {
+    # A tool whose actions disagree about a parameter: raised at import, by whoever is adding it.
+    ("_actions.py", "signature"): 2,
     # An internal guard, not an answer to a caller: the comment at the site reads "no consumer needs
     # it today", so reaching it means an internal caller passed something unforwardable.
     ("backend/_cli.py", "_reject_stdin"): 1,
@@ -1615,54 +1188,6 @@ def test_a_bare_builtin_raise_is_a_deliberate_crash_or_a_mistake():
     )
 
 
-def test_every_registered_resource_translates_its_anticipated_failures():
-    """The resource half of the same guard.
-
-    A resource registered with a bare `@mcp.resource` serves the right payload and passes every
-    behaviour test; it only stops explaining itself when a read fails, which no payload assertion
-    can see. Templates are checked alongside static resources because the SDK routes both through
-    `read_resource` and classifies a template's own creation failure the same way.
-    """
-    registry = mcp._resource_manager
-    # getattr, not `.fn`: the SDK's `Resource` base does not declare it - only the function-backed
-    # subclasses do. `test_the_resource_guard_is_reading_a_full_surface` asserts every entry has one,
-    # so a missing `fn` is caught there rather than being silently skipped here.
-    entries = [(str(r.uri), getattr(r, "fn", None)) for r in registry._resources.values()]
-    entries += [(uri, getattr(template, "fn", None)) for uri, template in registry._templates.items()]
-    unwrapped = sorted(uri for uri, fn in entries if not getattr(fn, TRANSLATES_FAILURES, False))
-    assert not unwrapped, (
-        f"resources {unwrapped} do not translate DockerMcpError - register through @resource() so a "
-        f"failed read says why instead of a bare 'Error reading resource <uri>'"
-    )
-
-
-def test_every_registered_tool_and_resource_is_classified_for_redaction():
-    """Every call is judged by the host it reaches, so every registered callable must say which that is.
-
-    A tool with a `host` argument is judged by it; one without must be in `wire.NO_DAEMON_TOOLS`, which is
-    held here to exactly the tools that take no `host`, so a new one forces the decision.  A resource with
-    `{host}` in its URI is judged by it.
-    """
-    from docker_mcp.redaction import wire
-
-    scopes = {name: getattr(tool.fn, wire.REDACTION_SCOPE, None) for name, tool in _registered_tools().items()}
-    assert None not in scopes.values(), sorted(n for n, s in scopes.items() if s is None)
-    no_host = {
-        name for name, tool in _registered_tools().items() if "host" not in inspect.signature(tool.fn).parameters
-    }
-    assert {n for n, s in scopes.items() if s is wire.Scope.NO_DAEMON} == no_host == wire.NO_DAEMON_TOOLS & set(scopes)
-    registry = mcp._resource_manager
-    entries = [(str(r.uri), getattr(r, "fn", None)) for r in registry._resources.values()]
-    entries += [(uri, getattr(t, "fn", None)) for uri, t in registry._templates.items()]
-    for uri, fn in entries:
-        scope = getattr(fn, wire.REDACTION_SCOPE, None)
-        assert scope is not None, f"resource {uri} is not wrapped for redaction"
-        if "{host}" in uri:
-            assert scope is wire.Scope.HOST_ARGUMENT, uri
-        else:
-            assert scope in (wire.Scope.DEFAULT_HOST, wire.Scope.NO_DAEMON), uri
-
-
 def test_under_global_redaction_the_byte_tools_are_not_offered():
     code = (
         "import asyncio, docker_mcp, tests.stand_in; from docker_mcp.server import mcp; "
@@ -1679,27 +1204,6 @@ def test_under_global_redaction_the_byte_tools_are_not_offered():
     assert run([]) == "True"
 
 
-def test_the_resource_guard_is_reading_a_full_surface():
-    """As above: "no bad entries found" is also what an empty registry says."""
-    registry = mcp._resource_manager
-    assert len(registry._resources) >= 1, f"enumerated only {len(registry._resources)} static resources"
-    assert len(registry._templates) >= 1, f"enumerated only {len(registry._templates)} templates"
-    assert all(callable(getattr(r, "fn", None)) for r in registry._resources.values()), "Resource.fn moved"
-    assert all(callable(getattr(t, "fn", None)) for t in registry._templates.values()), "ResourceTemplate.fn moved"
-
-
-def test_the_translation_guard_is_reading_a_full_surface():
-    """ "No bad entries found" is also what an empty list says.
-
-    If the SDK renames `_tool_manager` or stops holding the callable on `.fn`, the check above goes
-    green while checking nothing. This fails instead - the difference between a check that skipped
-    and one that passed.
-    """
-    tools = _registered_tools()
-    assert len(tools) > 100, f"enumerated only {len(tools)} tools; the surface is far larger"
-    assert all(callable(getattr(tool, "fn", None)) for tool in tools.values()), "Tool.fn is no longer the callable"
-
-
 def test_the_docstring_exemption_names_the_decorators_in_use() -> None:
     """The docstring rules must keep skipping the registrations that advertise a schema.
 
@@ -1708,19 +1212,15 @@ def test_the_docstring_exemption_names_the_decorators_in_use() -> None:
     and is paid for on every session that loads the surface. That argument holds only where
     there is a schema to duplicate:
 
-    - a **tool** advertises its docstring as the description *and* an `inputSchema` carrying
+    - an **action** advertises its docstring in the tool's description *and* an `inputSchema` carrying
       every parameter's type, so an `Args:` entry naming a type duplicates the schema. Exempt.
     - a **prompt** takes its advertised description from `@prompt(description=...)`, so its
       docstring reaches no client at all and there is nothing to trade off. Not exempt.
-    - a **resource** advertises `uri_template`, `name`, `description` and `mime_type`, and
-      nothing about its parameters, so there is no duplication to avoid. Not exempt.
-
-    `prompt` and `resource` are therefore asserted *absent* below. Each was exempt once on the
-    assumption that "advertised" was the test; the test is actually whether a schema would be
-    duplicated, and only a tool has one.
+    `prompt` is therefore asserted *absent* below.  It was exempt once on the assumption that "advertised" was
+    the test; the test is actually whether a schema would be duplicated, and only a tool has one.
 
     pyproject.toml exempts by fully-qualified decorator path, and a path goes stale silently:
-    move or rename `tool` and every advertised description falls under D417 with nothing saying
+    move or rename `action` and every advertised description falls under D417 with nothing saying
     so.
     """
     import tomllib
@@ -1731,26 +1231,15 @@ def test_the_docstring_exemption_names_the_decorators_in_use() -> None:
     # ruff matches the fully-qualified path; the call site uses the bare name it imported.
     bare = {path.rsplit(".", 1)[-1] for path in exempt}
 
-    missing = sorted({"tool"} - bare)
+    missing = sorted({"action"} - bare)
     assert not missing, (
         f"pyproject.toml's ignore-decorators does not cover {missing}, so those advertised "
         f"docstrings would fall under the docstring convention. It names {sorted(bare)}."
     )
-    for kind, why in (
-        (
-            "prompt",
-            "a prompt's advertised description comes from `@prompt(description=...)`, so its "
-            "docstring reaches no client",
-        ),
-        (
-            "resource",
-            "a resource advertises no schema for its parameters, so there is nothing for a docstring to duplicate",
-        ),
-    ):
-        assert kind not in bare, (
-            f"ignore-decorators names `{kind}`, but {why} - the exemption buys nothing and its "
-            f"docstrings follow the ordinary convention."
-        )
+    assert "prompt" not in bare, (
+        "ignore-decorators names `prompt`, but its advertised description comes from `@prompt(description=...)`, so "
+        "its docstring reaches no client and follows the ordinary convention."
+    )
 
     # And the qualified paths must actually resolve, or ruff silently matches nothing.
     import importlib
@@ -1852,7 +1341,7 @@ def test_the_instructions_explain_markers_only_while_redaction_is_on():
     assert "[REDACTED:" not in _live_instructions([])
 
 
-def test_a_connection_control_tool_still_works_on_a_redacted_host_whose_harvest_would_fail(monkeypatch):
+def test_a_connection_control_tool_still_works_on_a_redacted_host_whose_harvest_would_fail(monkeypatch, on_the_wire):
     # system_reconnect and system_close exist to recover a wedged client, which a harvest run first would
     # fail on; the registered tool must not run one.
     from docker_mcp.redaction import wire
@@ -1866,5 +1355,4 @@ def test_a_connection_control_tool_still_works_on_a_redacted_host_whose_harvest_
         harvest_if_unseen = ensure_fresh
 
     monkeypatch.setattr(wire, "_harvest_for", lambda label: _Wedged())
-    # The registered callable hands back the finished wire result, compact text and structured content.
-    assert _registered_tools()["system_close"].fn(host="prod").structured_content == {"result": True}
+    assert on_the_wire("system_close", {"host": "prod"}).structured_content == {"host": "prod", "raw": True}

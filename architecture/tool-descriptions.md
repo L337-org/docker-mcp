@@ -4,21 +4,18 @@
 # Tool docstrings: format and quality standard
 
 Deep detail behind the summaries in [../AGENTS.md](../AGENTS.md).
-Read this before changing any `@tool()` docstring.
+Read this before changing any tool's description.
 
-A tool with actions follows [adding-a-tool.md](adding-a-tool.md) for its format: no `Args:` or `Returns:`, since its
-parameters are described in their annotations and its results by a published schema.  The rest of this file is for a
-function without actions, though what makes a description good is the same for both.
+A tool follows [adding-a-tool.md](adding-a-tool.md) for its format: no `Args:` or `Returns:`, since its parameters are
+described in their annotations and its results by a published schema.  The format below is that of a back-end operation
+no tool calls yet, whose docstring is the starting point for the tool built on it.  What makes a description good is
+the same for both.
 
 ## Tool function format
 
-All `@tool()` functions must follow this exact docstring format:
+Such a function follows this exact docstring format:
 
 ```python
-from docker_mcp.server import tool
-
-
-@tool()
 def mcp_example(name: str):
     """Say hello to someone by name.
 
@@ -60,7 +57,7 @@ misname it. Four rounds of cleanup (#97, the 2.0 rename, #129, and the 2026-07 b
 pass - see [[project_glama_docstring_quality]] in memory) all chased the same failure: docstrings
 that state *what* the tool does but never *when to use it over its neighbours*, plus `Args:` /
 `Returns:` entries that merely restate the schema. The standard below exists to prevent a fifth
-round. It applies to **every `@tool()` docstring added or modified in a PR** (a ratchet - untouched
+round. It applies to **every description added or modified in a PR** (a ratchet - untouched
 legacy docstrings are cleaned opportunistically, not churned):
 
 1. **Summary = specific verb + resource**, with the distinguishing trait up front when a sibling
@@ -153,8 +150,8 @@ Four of the rules above fail CI rather than waiting for a reviewer, all in
   than the body.
 
 - `test_no_advertised_docstring_carries_a_raises_section` - an advertised docstring documents no
-  exceptions. The type is unobservable anyway: `_translate_failures` re-raises as
-  `error_cls(str(exc))`, so the client gets the message and never the class. Where a `DOC50x` code
+  exceptions. The type is unobservable anyway: the client gets the message and never the
+  class. Where a `DOC50x` code
   fires, mark the definition. Error behaviour a caller can act on belongs in the usage paragraph,
   in terms of what happens rather than which class was constructed.
 

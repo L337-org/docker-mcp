@@ -1,61 +1,29 @@
-"""The MCP server itself: the registration decorators and the shared plumbing.
+"""The MCP server itself: what a tool or a prompt becomes when it is registered, and what the switches leave out.
 
-`tool`, `prompt` and `resource` here are what every module in `tools/` decorates with, and what
-`pyproject.toml`'s ruff `ignore-decorators` names - an advertised docstring is governed by the
-AI-consumer rules rather than by the docstring convention.
+A module in `tools/` describes its tool as a `Tool` and gives it to `register` here, never to `mcp` directly.  That
+one place reads what the tool's actions do to state (`docker_mcp/_operations.py`), applies the switches, builds what
+a client is shown, and sends every call through `docker_mcp/_call.py`.
 """
 
-# MCP server singleton plus the central tool-registration helper.
-#
-# Tool modules import `tool` from here (never `mcp` directly) and decorate with `@tool()`.
-# That indirection lets one place own (a) the read-only / destructive classification of every
-# tool, (b) the two env switches that decide what gets registered, and (c) the ToolAnnotations
-# attached to each registered tool. `mcp` is still exported for `@mcp.prompt` / `@mcp.resource`.
-
-import functools
-import inspect
-import logging
+import dataclasses
 from collections.abc import Callable
 from dataclasses import dataclass
-from enum import Enum
-from typing import Any, NoReturn, cast
+from typing import Any
 
 from mcp.server.extension import Extension
 from mcp.server.mcpserver import MCPServer
-from mcp.server.mcpserver.exceptions import ResourceError, ToolError
-from mcp.server.mcpserver.utilities.types import Audio, Image
-from mcp.types import CallToolRequestParams, CallToolResult, ToolAnnotations
-from pydantic import BaseModel
+from mcp.types import CallToolRequestParams, ToolAnnotations
 
 import docker_mcp._hosts as _hosts
-from docker_mcp._actions import ALL_HOSTS, ToolSpec, check_arguments, shown
+from docker_mcp._actions import ALL_HOSTS, HOST, Tool, check_arguments
+from docker_mcp._call import Route
 from docker_mcp._env import env_flag, read_env
-from docker_mcp._failures import LIBRARY_FAILURE_TYPES, as_project_failure, explain
-from docker_mcp._output import as_error, as_result, way_out
+from docker_mcp._operations import OPERATIONS, Effect, changes_host
+from docker_mcp._output import as_error, published
 from docker_mcp.backend._utils import package_version
-from docker_mcp.exceptions import DockerMcpError, HostGuardError, ToolInputError
+from docker_mcp.exceptions import ToolInputError
 from docker_mcp.redaction import settings as redaction_settings
 from docker_mcp.redaction import wire as redaction_wire
-
-logger = logging.getLogger(__name__)
-
-
-@dataclass(frozen=True)
-class _ArgumentCheck:
-    """What a call's arguments are checked against, for one tool.
-
-    Attributes:
-        spec: what a grouped tool declares, or None for a tool without actions.
-        metadata: the SDK's own, which holds the model of the arguments.
-        hidden: parameters the tool takes and does not advertise.
-    """
-
-    spec: ToolSpec | None
-    metadata: Any
-    hidden: frozenset[str]
-
-
-_argument_checks: dict[str, _ArgumentCheck] = {}
 
 
 class StrictArguments(Extension):
@@ -80,222 +48,18 @@ class StrictArguments(Extension):
         Returns:
             Any: the refusal, or the call's own result
         """
-        check = _argument_checks.get(params.name)
-        if check is not None:
+        record = _tool_registry.get(params.name)
+        if record is not None and record.metadata is not None:
             # As the SDK is about to read them: some clients send a list as a string of JSON.
-            arguments = check.metadata.pre_parse_json(params.arguments or {})
+            arguments = record.metadata.pre_parse_json(params.arguments or {})
             try:
-                check_arguments(params.name, check.spec, check.metadata.arg_model, arguments, check.hidden)
+                check_arguments(record.tool, record.metadata.arg_model, arguments)
             except ToolInputError as exc:
                 return as_error(str(exc))
         return await call_next(ctx)
 
 
 mcp = MCPServer("docker-mcp-server", version=package_version(), extensions=[StrictArguments()])
-
-
-class ToolCategory(Enum):
-    """How a tool affects state - drives both ToolAnnotations and the read-only env switches.
-
-    Attributes:
-        READ_ONLY: reads state and changes nothing.
-        MUTATING: changes state without destroying anything.
-        DESTRUCTIVE: removes or replaces something that cannot be recovered.
-    """
-
-    READ_ONLY = "read_only"  # no state change: queries, log/data reads, scans
-    MUTATING = "mutating"  # changes state but does not destroy data
-    DESTRUCTIVE = "destructive"  # removes/destroys data, kills a process, or prunes
-
-
-# What every back-end operation does to state, by function name.  Auditable in one place, and consumed by
-# the read-only env switches (what to register), the host guard and the ToolAnnotations a tool is given.
-# tests/test_server.py holds it to the back end in both directions, so an operation cannot be added
-# unclassified or leave a stale entry behind, and fails any registered tool with no entry.
-TOOL_CATEGORIES: dict[str, ToolCategory] = {
-    "container": ToolCategory.READ_ONLY,
-    # system
-    "system_ping": ToolCategory.READ_ONLY,
-    "system_version": ToolCategory.READ_ONLY,
-    "system_info": ToolCategory.READ_ONLY,
-    "system_df": ToolCategory.READ_ONLY,
-    "system_events": ToolCategory.READ_ONLY,
-    "system_wait": ToolCategory.READ_ONLY,
-    "system_login": ToolCategory.MUTATING,
-    "system_logout": ToolCategory.MUTATING,
-    "system_close": ToolCategory.MUTATING,
-    "system_reconnect": ToolCategory.MUTATING,
-    # containers
-    "container_run": ToolCategory.MUTATING,
-    "container_create": ToolCategory.MUTATING,
-    "container_inspect": ToolCategory.READ_ONLY,
-    "container_list": ToolCategory.READ_ONLY,
-    "container_prune": ToolCategory.DESTRUCTIVE,
-    "container_start": ToolCategory.MUTATING,
-    "container_stop": ToolCategory.MUTATING,
-    "container_restart": ToolCategory.MUTATING,
-    "container_kill": ToolCategory.DESTRUCTIVE,
-    "container_pause": ToolCategory.MUTATING,
-    "container_unpause": ToolCategory.MUTATING,
-    "container_remove": ToolCategory.DESTRUCTIVE,
-    "container_logs": ToolCategory.READ_ONLY,
-    "container_stats": ToolCategory.READ_ONLY,
-    "container_top": ToolCategory.READ_ONLY,
-    "container_exec": ToolCategory.MUTATING,
-    "container_commit": ToolCategory.MUTATING,
-    "container_diff": ToolCategory.READ_ONLY,
-    "container_rename": ToolCategory.MUTATING,
-    "container_update": ToolCategory.MUTATING,
-    "container_export": ToolCategory.MUTATING,  # can write a file on the server host (dest_path)
-    "container_archive_get": ToolCategory.READ_ONLY,
-    "container_archive_get_to_file": ToolCategory.MUTATING,  # writes a file on the server host
-    "container_archive_put": ToolCategory.MUTATING,
-    # images
-    "image_build": ToolCategory.MUTATING,
-    "image_inspect": ToolCategory.READ_ONLY,
-    "image_registry_data": ToolCategory.READ_ONLY,
-    "image_list": ToolCategory.READ_ONLY,
-    "image_pull": ToolCategory.MUTATING,
-    "image_push": ToolCategory.MUTATING,
-    "image_remove": ToolCategory.DESTRUCTIVE,
-    "image_search": ToolCategory.READ_ONLY,
-    "image_prune": ToolCategory.DESTRUCTIVE,
-    "image_load": ToolCategory.MUTATING,
-    "image_import": ToolCategory.MUTATING,
-    "image_save": ToolCategory.MUTATING,  # can write a file on the server host (dest_path)
-    "image_tag": ToolCategory.MUTATING,
-    "image_history": ToolCategory.READ_ONLY,
-    # networks
-    "network_create": ToolCategory.MUTATING,
-    "network_inspect": ToolCategory.READ_ONLY,
-    "network_list": ToolCategory.READ_ONLY,
-    "network_prune": ToolCategory.DESTRUCTIVE,
-    "network_remove": ToolCategory.DESTRUCTIVE,
-    "network_connect": ToolCategory.MUTATING,
-    "network_disconnect": ToolCategory.MUTATING,
-    # volumes
-    "volume_create": ToolCategory.MUTATING,
-    "volume_inspect": ToolCategory.READ_ONLY,
-    "volume_list": ToolCategory.READ_ONLY,
-    "volume_prune": ToolCategory.DESTRUCTIVE,
-    "volume_remove": ToolCategory.DESTRUCTIVE,
-    # configs
-    "config_create": ToolCategory.MUTATING,
-    "config_inspect": ToolCategory.READ_ONLY,
-    "config_list": ToolCategory.READ_ONLY,
-    "config_remove": ToolCategory.DESTRUCTIVE,
-    # secrets
-    "secret_create": ToolCategory.MUTATING,
-    "secret_inspect": ToolCategory.READ_ONLY,
-    "secret_list": ToolCategory.READ_ONLY,
-    "secret_remove": ToolCategory.DESTRUCTIVE,
-    # nodes
-    "node_inspect": ToolCategory.READ_ONLY,
-    "node_list": ToolCategory.READ_ONLY,
-    "node_update": ToolCategory.MUTATING,
-    "node_remove": ToolCategory.DESTRUCTIVE,
-    # services
-    "service_create": ToolCategory.MUTATING,
-    "service_inspect": ToolCategory.READ_ONLY,
-    "service_list": ToolCategory.READ_ONLY,
-    "service_update": ToolCategory.MUTATING,
-    "service_remove": ToolCategory.DESTRUCTIVE,
-    "service_ps": ToolCategory.READ_ONLY,
-    "service_logs": ToolCategory.READ_ONLY,
-    "service_scale": ToolCategory.MUTATING,
-    "service_rollback": ToolCategory.MUTATING,
-    # swarm
-    "swarm_init": ToolCategory.MUTATING,
-    "swarm_join": ToolCategory.MUTATING,
-    "swarm_leave": ToolCategory.DESTRUCTIVE,
-    "swarm_update": ToolCategory.MUTATING,
-    "swarm_inspect": ToolCategory.READ_ONLY,
-    "swarm_unlock": ToolCategory.MUTATING,
-    "swarm_unlock_key": ToolCategory.READ_ONLY,
-    "swarm_join_tokens": ToolCategory.READ_ONLY,
-    # plugins
-    "plugin_inspect": ToolCategory.READ_ONLY,
-    "plugin_install": ToolCategory.MUTATING,
-    "plugin_list": ToolCategory.READ_ONLY,
-    "plugin_configure": ToolCategory.MUTATING,
-    "plugin_disable": ToolCategory.MUTATING,
-    "plugin_enable": ToolCategory.MUTATING,
-    "plugin_remove": ToolCategory.DESTRUCTIVE,
-    "plugin_upgrade": ToolCategory.MUTATING,
-    # compose
-    "compose_up": ToolCategory.MUTATING,
-    "compose_down": ToolCategory.DESTRUCTIVE,
-    "compose_ps": ToolCategory.READ_ONLY,
-    "compose_logs": ToolCategory.READ_ONLY,
-    "compose_config": ToolCategory.READ_ONLY,
-    "compose_build": ToolCategory.MUTATING,
-    "compose_pull": ToolCategory.MUTATING,
-    "compose_restart": ToolCategory.MUTATING,
-    "compose_stop": ToolCategory.MUTATING,
-    "compose_start": ToolCategory.MUTATING,
-    "compose_run": ToolCategory.MUTATING,
-    "compose_exec": ToolCategory.MUTATING,
-    "compose_list": ToolCategory.READ_ONLY,
-    "compose_images": ToolCategory.READ_ONLY,
-    "compose_port": ToolCategory.READ_ONLY,
-    "compose_top": ToolCategory.READ_ONLY,
-    "compose_cp": ToolCategory.MUTATING,
-    "compose_kill": ToolCategory.DESTRUCTIVE,
-    "compose_pause": ToolCategory.MUTATING,
-    "compose_unpause": ToolCategory.MUTATING,
-    # stack (Compose-on-Swarm; deploy via the CLI, the rest via docker-py)
-    "stack_deploy": ToolCategory.MUTATING,
-    "stack_list": ToolCategory.READ_ONLY,
-    "stack_ps": ToolCategory.READ_ONLY,
-    "stack_services": ToolCategory.READ_ONLY,
-    "stack_remove": ToolCategory.DESTRUCTIVE,
-    # context
-    "context_list": ToolCategory.READ_ONLY,
-    "context_inspect": ToolCategory.READ_ONLY,
-    "context_create": ToolCategory.MUTATING,
-    "context_use": ToolCategory.MUTATING,
-    "context_remove": ToolCategory.DESTRUCTIVE,
-    # buildx
-    "buildx_build": ToolCategory.MUTATING,
-    "buildx_bake": ToolCategory.MUTATING,
-    "buildx_imagetools_inspect": ToolCategory.READ_ONLY,
-    "buildx_imagetools_create": ToolCategory.MUTATING,
-    "buildx_list": ToolCategory.READ_ONLY,
-    "buildx_history_list": ToolCategory.READ_ONLY,
-    "buildx_history_inspect": ToolCategory.READ_ONLY,
-    "buildx_inspect": ToolCategory.READ_ONLY,
-    "buildx_du": ToolCategory.READ_ONLY,
-    "buildx_prune": ToolCategory.DESTRUCTIVE,
-    "buildx_create": ToolCategory.MUTATING,
-    "buildx_use": ToolCategory.MUTATING,
-    "buildx_remove": ToolCategory.DESTRUCTIVE,
-    # scout
-    "scout_cves": ToolCategory.READ_ONLY,
-    "scout_quickview": ToolCategory.READ_ONLY,
-    "scout_recommendations": ToolCategory.READ_ONLY,
-    "scout_compare": ToolCategory.READ_ONLY,
-    "scout_sbom": ToolCategory.READ_ONLY,
-    # registry (HTTPS, no daemon)
-    "registry_tags": ToolCategory.READ_ONLY,
-    "registry_manifest": ToolCategory.READ_ONLY,
-    "registry_image_config": ToolCategory.READ_ONLY,
-    "hub_tags": ToolCategory.READ_ONLY,
-    "hub_repo_info": ToolCategory.READ_ONLY,
-    "hub_rate_limit": ToolCategory.READ_ONLY,
-}
-
-# Destructive tools whose effect is idempotent - re-running has no additional effect (the targets
-# are already gone). Surfaced via ToolAnnotations.idempotent_hint so clients can treat retries as safe.
-_IDEMPOTENT_TOOLS = frozenset({"container_prune", "image_prune", "network_prune", "volume_prune", "buildx_prune"})
-
-# The optional per-call parameter that selects which configured host a daemon-targeting tool acts on.
-_HOST_PARAM = "host"
-
-# Tools that take a `host` param but are client-connection control, not daemon writes: they're exempt
-# from the "host required for writes" rule and the (ro)-host refusal (you must be able to close/reconnect
-# a read-only host's client, and login/logout touch an in-process cache). The unknown-host check still
-# applies to them. They are MUTATING in TOOL_CATEGORIES but never mutate daemon state.
-_CONNECTION_CONTROL = frozenset({"system_close", "system_reconnect", "system_login", "system_logout"})
 
 
 # Read-only env switches, evaluated once at import (registration time):
@@ -345,27 +109,22 @@ DISABLED_DOMAINS = _REQUESTED_DISABLED_DOMAINS - ALWAYS_ON_DOMAINS
 
 @dataclass(frozen=True)
 class ToolRecord:
-    """What the `@tool()` decorator saw for one tool: its taxonomy and whether it actually registered.
+    """A tool the server has been given, registered or not.
 
     Attributes:
-        name: the tool's advertised name.
-        domain: the module it came from, or None.
-        category: its ToolCategory.
-        registered: whether the switches actually registered it.
-        grouped: whether it has actions, and so the parameters every such tool shares.
+        tool: the tool, with only the actions the switches leave it.
+        domain: the module it came from.
+        registered: whether it is offered to clients.
+        metadata: the SDK's own, which holds the model of the arguments; None when it is not registered.
     """
 
-    name: str
-    domain: str | None
-    category: ToolCategory
+    tool: Tool
+    domain: str
     registered: bool
-    grouped: bool = False
+    metadata: Any = None
 
 
-# Every tool the `@tool()` decorator has processed this run, whether or not it was registered (the
-# restrictive modes and domain switch skip registration). `_seen_tool_names` keeps the drift test's
-# simple set comparison; `_tool_registry` carries the domain, category and outcome of each.
-_seen_tool_names: set[str] = set()
+# Every tool put together this run, by name, whether or not the switches let it register.
 _tool_registry: dict[str, ToolRecord] = {}
 
 
@@ -393,45 +152,19 @@ class PromptRecord:
 _prompt_registry: dict[str, PromptRecord] = {}
 
 
-# Tools with no domain at all - never gated by DOCKER_MCP_SERVER_DISABLE, since their value doesn't
-# correspond to a specific Docker feature area being enabled/disabled. Mirrors `@prompt(domain=None)`'s
-# identical "cross-cutting, always available" semantics for prompts.
-_NO_DOMAIN_TOOLS: frozenset[str] = frozenset()
-
-
-def _domain_for(func: Callable) -> str | None:
-    """Derive a tool's domain from its defining module: docker_mcp.backend.containers -> 'containers'.
-
-    Returns None for `_NO_DOMAIN_TOOLS` members, which then never get gated by
-    DOCKER_MCP_SERVER_DISABLE (see `_domain_enabled`'s call sites).
+def _offers(operation: str) -> bool:
+    """Whether the switches leave an operation in the tool that has it.
 
     Args:
-        func: the decorated function
+        operation: the operation
 
     Returns:
-        str or None: the module it came from, or None when it has none
+        bool: False for one that destroys when nothing may, or that returns raw bytes, which cannot be redacted, when
+            every host is redacted
     """
-    if func.__name__ in _NO_DOMAIN_TOOLS:
-        return None
-    return (func.__module__ or "").rsplit(".", 1)[-1]
-
-
-def _should_register(category: ToolCategory, *, readonly: bool, no_destructive: bool) -> bool:
-    """Decide whether a tool of `category` is registered under the given category-switch state.
-
-    Args:
-        category: the tool's category
-        readonly: whether the read-only switch is set
-        no_destructive: whether the no-destructive switch is set
-
-    Returns:
-        bool: True when this tool registers under those switches
-    """
-    if readonly:
-        return category is ToolCategory.READ_ONLY
-    if no_destructive:
-        return category is not ToolCategory.DESTRUCTIVE
-    return True
+    if NO_DESTRUCTIVE and OPERATIONS[operation] is Effect.DESTRUCTIVE:
+        return False
+    return not (redaction_settings.enabled_globally() and operation in redaction_wire.BYTE_TOOLS)
 
 
 def _domain_enabled(domain: str, disabled: frozenset[str]) -> bool:
@@ -593,7 +326,7 @@ def build_instructions(registered_domains: set[str] | None = None) -> str:
     present = (
         registered_domains
         if registered_domains is not None
-        else {r.domain for r in _tool_registry.values() if r.registered}
+        else {record.domain for record in _tool_registry.values() if record.registered}
     )
 
     lines = [
@@ -610,7 +343,7 @@ def build_instructions(registered_domains: set[str] | None = None) -> str:
     domain_lines = [f"- {domain} - {blurb}" for domain, blurb in _DOMAIN_BLURBS.items() if domain in present]
     if domain_lines:
         lines += ["Domains (and the words that find them):", *domain_lines]
-    if any(record.registered and record.grouped for record in _tool_registry.values()):
+    if any(record.registered for record in _tool_registry.values()):
         lines += ["", *_VOCABULARY]
 
     # Most consequential first: a wrong host or a call that runs on another machine is worse than a
@@ -695,21 +428,19 @@ def _title_for(name: str) -> str:
     return " ".join(_TITLE_ACRONYMS.get(word, word) for word in words)
 
 
-def _annotations_for(name: str, category: ToolCategory) -> ToolAnnotations:
-    """Build the ToolAnnotations a client uses to auto-allow reads and gate destructive calls.
+def _annotations_for(tool: Tool) -> ToolAnnotations:
+    """The hints a client groups tools and asks for approval by.
 
     Args:
-        name: the tool's name
-        category: the tool's category
+        tool: the tool
 
     Returns:
-        ToolAnnotations: the annotations advertised for that tool
+        ToolAnnotations: the annotations advertised for it
     """
     return ToolAnnotations(
-        title=_title_for(name),
-        read_only_hint=category is ToolCategory.READ_ONLY,
-        destructive_hint=category is ToolCategory.DESTRUCTIVE,
-        idempotent_hint=True if name in _IDEMPOTENT_TOOLS else None,
+        title=_title_for(tool.name),
+        read_only_hint=tool.effect is Effect.READ_ONLY,
+        destructive_hint=tool.effect is Effect.DESTRUCTIVE,
     )
 
 
@@ -783,592 +514,88 @@ def _slim_schema(node: Any) -> None:
             _slim_schema(item)
 
 
-def _has_host_param(func: Callable) -> bool:
-    """A tool is daemon-targeting iff its signature declares the `host` param.
+def _apply_host_schema(parameters: dict[str, Any], tool: Tool) -> None:
+    """Fit the advertised `host` to the hosts configured.  Display only: calls are checked by `check_arguments`.
 
-    Registry, hub and context tools do not, so they are untouched by the host
-    machinery.
-
-    Args:
-        func: the function to inspect
-
-    Returns:
-        bool: True when it takes a ``host`` parameter
-    """
-    return _HOST_PARAM in inspect.signature(func).parameters
-
-
-def _is_host_write(name: str, category: ToolCategory) -> bool:
-    """A host-targeting *write*: a MUTATING or DESTRUCTIVE tool that is not connection-control.
-
-    These require an explicit host in multi-host mode and refuse an (ro) host; everything else may
-    default.
-
-    Args:
-        name: the tool's name, for the message
-        category: the tool's category
-
-    Returns:
-        bool: True when the tool writes to the daemon
-    """
-    return category in (ToolCategory.MUTATING, ToolCategory.DESTRUCTIVE) and name not in _CONNECTION_CONTROL
-
-
-def _is_host_destructive(name: str, category: ToolCategory) -> bool:
-    """A host-targeting *destructive* call: a DESTRUCTIVE tool that is not connection-control.
-
-    This is what the per-host (nd) marker blocks, while still allowing READ_ONLY and MUTATING
-    calls.
-
-    Args:
-        name: the tool's name, for the message
-        category: the tool's category
-
-    Returns:
-        bool: True when the tool destroys daemon state
-    """
-    return category is ToolCategory.DESTRUCTIVE and name not in _CONNECTION_CONTROL
-
-
-def _host_param_description(name: str, category: ToolCategory) -> str:
-    """The advertised `host` description in multi-host mode - the enum carries the valid labels.
-
-    Args:
-        name: the tool's name, for the message
-        category: the tool's category
-
-    Returns:
-        str: the description advertised for the ``host`` parameter
-    """
-    if _is_host_write(name, category):
-        return "Target host label (required when multiple hosts are configured)."
-    return f"Target host label; omit to use the default ({_hosts.default().label!r})."
-
-
-def _raise_read_only(name: str, label: str, category: ToolCategory) -> NoReturn:
-    """Refuse a write to a host carrying the per-host (ro) marker.
-
-    Distinct from the DOCKER_MCP_SERVER_READONLY switch, which drops write tools from the surface
-    entirely.
-
-    Args:
-        name: the tool's name, for the message
-        label: the host label that refused
-        category: the tool's category
-
-    Raises:
-        HostGuardError: always; the message names the host and why it refused.
-    """
-    raise HostGuardError(
-        f"{name}: host {label!r} is read-only (configured with the (ro) marker); refusing this "
-        f"{category.value} operation. For a fully read-only server use DOCKER_MCP_SERVER_READONLY."
-    )
-
-
-def _raise_non_destructive(name: str, label: str, category: ToolCategory) -> NoReturn:
-    """Refuse a DESTRUCTIVE call to a host carrying the per-host (nd) marker.
-
-    Distinct from the DOCKER_MCP_SERVER_NO_DESTRUCTIVE switch, which drops destructive tools from
-    the surface entirely.
-
-    Args:
-        name: the tool's name, for the message
-        label: the host label that refused
-        category: the tool's category
-
-    Raises:
-        HostGuardError: always; the message names the host and why it refused.
-    """
-    raise HostGuardError(
-        f"{name}: host {label!r} is non-destructive (configured with the (nd) marker); refusing this "
-        f"{category.value} operation. For a fully non-destructive server use DOCKER_MCP_SERVER_NO_DESTRUCTIVE."
-    )
-
-
-def _enforce_host_guard(name: str, category: ToolCategory, host: str | None) -> None:
-    """Central call-time guard for a daemon-targeting tool.
-
-    Wired whenever there is something to enforce: multiple hosts (host selection plus per-host
-    (ro)/(nd) refusal) or a single host flagged (ro) or (nd). Raises when a write omits `host` in
-    multi-host mode, when `host` is not a configured label, when a write targets an (ro) host, or
-    when a destructive call targets an (nd) host. A host carrying both markers is refused by the
-    (ro) check first - (ro) is strictly stronger, so (nd) never fires for it. Read-only and
-    connection-control tools may omit `host` (None -> default / all).
-
-    Args:
-        name: the tool's name, for the message
-        category: the tool's category
-        host: the host label the call targeted, or None for the default
-
-    Raises:
-        HostGuardError: the host is flagged read-only, or non-destructive and this
-            call is destructive.
-    """
-    known = _hosts.labels()
-    write = _is_host_write(name, category)
-    destructive = _is_host_destructive(name, category)
-    if host is None:
-        # Multi-host: a write must name its target. Single-host: the schema carries no host param to
-        # pass, but an (ro)/(nd) default host must still refuse writes/destructive calls.
-        if write and _hosts.is_multi():
-            raise HostGuardError(
-                f"{name}: 'host' is required when multiple hosts are configured; choose one of {known}."
-            )
-        if write and _hosts.is_read_only():
-            _raise_read_only(name, _hosts.default().label, category)
-        if destructive and _hosts.is_non_destructive():
-            _raise_non_destructive(name, _hosts.default().label, category)
-        return
-    if host not in known:
-        raise HostGuardError(f"{name}: unknown host {host!r}; configured hosts: {known}.")
-    if write and _hosts.is_read_only(host):
-        _raise_read_only(name, host, category)
-    if destructive and _hosts.is_non_destructive(host):
-        _raise_non_destructive(name, host, category)
-
-
-def _apply_host_schema(parameters: Any, name: str, category: ToolCategory, *, several: bool = False) -> None:
-    """Display-only surgery on a daemon-targeting tool's advertised `host` property.
-
-    Runs after _slim_schema; call-time validation runs off the separate fn_metadata, so this never
-    changes behaviour.
-
-    Single-host mode: drop `host` entirely so the schema is byte-for-byte today's (footprint-neutral).
-    Multi-host mode: constrain `host` to an `enum` of the configured labels with a generated description,
-    and for writes mark it required (advisory - the guard is the teeth) by adding it to `required` and
-    dropping its default.
+    With one host it goes, as there is no choice to offer.  With several it names them, and a tool that changes
+    things requires it.
 
     Args:
         parameters: the advertised schema, modified in place
-        name: the tool's name, for the message
-        category: the tool's category
-        several: whether the tool can read several hosts in one call
+        tool: the tool
     """
-    if not isinstance(parameters, dict):
-        return
-    properties = parameters.get("properties")
-    if not isinstance(properties, dict) or _HOST_PARAM not in properties:
+    if not tool.takes_host:
         return
     if not _hosts.is_multi():
-        del properties[_HOST_PARAM]
-        required = parameters.get("required")
-        if isinstance(required, list) and _HOST_PARAM in required:
-            required.remove(_HOST_PARAM)
-            if not required:
-                parameters.pop("required", None)
+        del parameters["properties"][HOST]
         return
-    host_schema = properties[_HOST_PARAM]
-    if not isinstance(host_schema, dict):
+    labels, default = _hosts.labels(), _hosts.default().label
+    if tool.several_hosts:
+        parameters["properties"][HOST] = {
+            "anyOf": [
+                {"type": "string", "enum": [*labels, ALL_HOSTS]},
+                {"type": "array", "items": {"type": "string", "enum": labels}},
+            ],
+            "default": None,
+            "description": f"`{ALL_HOSTS}` for all; omit for {default!r}.",
+        }
         return
-    if several:
-        labels = _hosts.labels()
-        host_schema["anyOf"] = [
-            {"type": "string", "enum": [*labels, ALL_HOSTS]},
-            {"type": "array", "items": {"type": "string", "enum": labels}},
-        ]
-        host_schema["description"] = f"`{ALL_HOSTS}` for all; omit for {_hosts.default().label!r}."
-        return
-    host_schema["enum"] = _hosts.labels()
-    host_schema["description"] = _host_param_description(name, category)
-    if _is_host_write(name, category):
-        host_schema.pop("default", None)
-        required = parameters.setdefault("required", [])
-        if isinstance(required, list) and _HOST_PARAM not in required:
-            required.append(_HOST_PARAM)
+    host: dict[str, Any] = {"type": "string", "enum": labels}
+    if any(changes_host(tool.operation(name)) for name in tool.actions):
+        host["description"] = "Target host label (required when multiple hosts are configured)."
+        parameters["required"] = [*parameters.get("required", []), HOST]
+    else:
+        host |= {"default": None, "description": f"Target host label; omit to use the default ({default!r})."}
+    parameters["properties"][HOST] = host
 
 
-def _host_guard_needed() -> bool:
-    """Whether daemon-targeting tools need the call-time host guard wrapped on.
-
-    Two cases: multiple hosts (host selection plus per-host (ro)/(nd) refusal), or a single host
-    flagged (ro) or (nd), which refuses writes and destructive calls even though the schema carries
-    no host param. A single unrestricted host needs no guard - the footprint-neutral path.
-
-    Returns:
-        bool: True when any host is flagged, or several are configured
-    """
-    return _hosts.is_multi() or _hosts.is_read_only() or _hosts.is_non_destructive()
-
-
-# The `[F: Callable[..., Any]]` type parameter on this and on `tool` below is what lets a decorator
-# say "returns exactly what it was given". The bare `Callable` these used to return carries no
-# parameter list, which silently disabled argument checking for every call to every decorated tool,
-# in the tests as well as at internal call sites.
-def _wrap_with_host_guard[F: Callable[..., Any]](func: F, name: str, category: ToolCategory) -> F:
-    """Wrap a daemon-targeting tool so the host guard runs before it.
-
-    Applies when `_host_guard_needed()` - multi-host, or a single host flagged (ro) or (nd).
-    Preserves the signature so MCPServer builds the same schema and fn_metadata, and matches the
-    function's sync/async-ness.
+def register(tool: Tool) -> None:
+    """Offer a tool to clients, with the actions the switches leave it, if they leave it at all.
 
     Args:
-        func: the tool function
-        name: the tool's name, for the message
-        category: the tool's category
-
-    Returns:
-        F: the function wrapped so the guard runs before it
+        tool: the tool; each of its actions must be in `docker_mcp/_operations.py`
     """
-    signature = inspect.signature(func)
-
-    def _host_of(args: tuple, kwargs: dict) -> str | None:
-        try:
-            bound = signature.bind_partial(*args, **kwargs)
-        except TypeError:
-            return kwargs.get(_HOST_PARAM)
-        return bound.arguments.get(_HOST_PARAM)
-
-    if inspect.iscoroutinefunction(func):
-
-        @functools.wraps(func)
-        async def async_wrapper(*args: Any, **kwargs: Any) -> Any:
-            _enforce_host_guard(name, category, _host_of(args, kwargs))
-            return await func(*args, **kwargs)
-
-        async_wrapper.__signature__ = signature  # pyright: ignore[reportAttributeAccessIssue]
-        # cast because functools.wraps is opaque to the type checker: it produces a _Wrapped[...],
-        # not the wrapped function's own type. The claim being made is true at run time -- the
-        # signature assigned just above is the original's, which is exactly what callers and
-        # MCPServer's schema builder see.
-        return cast(F, async_wrapper)
-
-    @functools.wraps(func)
-    def wrapper(*args: Any, **kwargs: Any) -> Any:
-        _enforce_host_guard(name, category, _host_of(args, kwargs))
-        return func(*args, **kwargs)
-
-    wrapper.__signature__ = signature  # pyright: ignore[reportAttributeAccessIssue]
-    return cast(F, wrapper)  # see the note on the async branch
+    offered = dataclasses.replace(
+        tool, actions={name: action for name, action in tool.actions.items() if _offers(tool.operation(name))}
+    )
+    domain = next(iter(tool.actions.values())).run.__module__.rsplit(".", 1)[-1]
+    # A read-only server leaves out a whole tool that changes things, with any action in it that only reads.
+    registered = bool(
+        offered.actions
+        and _domain_enabled(domain, DISABLED_DOMAINS)
+        and not (READONLY and tool.effect is not Effect.READ_ONLY)
+    )
+    metadata = _advertise(offered, domain) if registered else None
+    _tool_registry[tool.name] = ToolRecord(offered, domain, registered, metadata)
 
 
-# Set on every wrapper `_translate_failures` builds. `tests/test_server.py` walks the built server
-# and fails any registered tool or resource whose callable lacks it, so a registration that bypasses
-# the registrars is caught wherever it is written, including in a module that does not exist yet.
-TRANSLATES_FAILURES = "docker_mcp_translates_failures"
-
-
-def _explained[F: Callable[..., Any]](func: F, spec: ToolSpec) -> F:
-    """Word every failure of a grouped tool: what was being done, to what, why it failed and what to do next.
-
-    An exception nobody anticipated is a fault here, so the client gets its type and is told to tell the user.  Its
-    text stays in the log with its traceback, written here as the SDK's own handling of it is bypassed.
+def _advertise(tool: Tool, domain: str) -> Any:
+    """Give a tool to the SDK, and fit what clients are shown to this server.
 
     Args:
-        func: the tool function, for one host
-        spec: what it declares
+        tool: the tool
+        domain: the module it came from
 
     Returns:
-        F: the function wrapped so every failure is a `ToolError`
+        Any: the SDK's metadata for it, which holds the model of its arguments
     """
-    signature = inspect.signature(func)
+    route = Route(tool, command_line=domain in _CLI_DOMAINS)
 
-    @functools.wraps(func)
-    def wrapper(*args: Any, **kwargs: Any) -> Any:
-        given = signature.bind(*args, **kwargs).arguments
-        target = given.get(spec.target)
-        doing = f"`{spec.name}` {given['action']}{f' of {shown(str(target))}' if target else ''}"
-        if given.get(_HOST_PARAM):
-            doing += f" on host {given[_HOST_PARAM]!r}"
-        try:
-            return func(*args, **kwargs)
-        except (DockerMcpError, *LIBRARY_FAILURE_TYPES) as exc:
-            raise ToolError(f"{doing} failed: {explain(exc, spec.not_found)}") from exc
-        except Exception as exc:
-            logger.exception("%s failed unexpectedly", doing)
-            raise ToolError(
-                f"{doing} failed unexpectedly: {type(exc).__name__}. This may be a fault in "
-                "docker-mcp-server: tell the user, whose server log has the details."
-            ) from exc
+    def call(**arguments: Any) -> Any:
+        return route(**arguments)
 
-    wrapper.__signature__ = signature  # pyright: ignore[reportAttributeAccessIssue]
-    setattr(wrapper, TRANSLATES_FAILURES, True)
-    return cast(F, wrapper)
-
-
-def _translate_failures[F: Callable[..., Any]](func: F, error_cls: type[ToolError] | type[ResourceError]) -> F:
-    """Re-raise a `DockerMcpError` as the SDK error whose message the client is allowed to see.
-
-    The SDK classifies a failure by type: `ToolError`/`ResourceError` keep their message and log at
-    INFO, and everything else is a crash - the client gets `Error executing tool <name>` or `Error
-    reading resource <uri>`, the original text is withheld, and a traceback is logged at ERROR. So a
-    refusal raised as a bare `RuntimeError` reaches the model saying nothing it can act on.
-
-    Two families are translated and nothing else. `DockerMcpError` - what this code raises
-    deliberately. And the named library failures in `LIBRARY_FAILURES`, because a daemon rejection,
-    a registry status or a CLI timeout is equally deliberate from the caller's side and its text is
-    equally useful; leaving them out meant the majority of real failures still arrived generic.
-    Never `Exception`: a bug dressed as a deliberate refusal loses its traceback and puts internal
-    text on the wire, which is what the SDK's rule exists to prevent.
-
-    Preserves the signature (the SDK builds the input schema from it) and the sync/async-ness (the
-    SDK decides whether to await by asking `is_async_callable`), the same way `_wrap_with_host_guard`
-    does and for the same reasons.
-
-    Args:
-        func: the tool or resource function
-        error_cls: the SDK error to re-raise as
-
-    Returns:
-        F: the function wrapped so anticipated failures keep their message
-    """
-    if inspect.iscoroutinefunction(func):
-
-        @functools.wraps(func)
-        async def async_wrapper(*args: Any, **kwargs: Any) -> Any:
-            try:
-                return await func(*args, **kwargs)
-            except DockerMcpError as exc:
-                raise error_cls(str(exc)) from exc
-            except LIBRARY_FAILURE_TYPES as exc:
-                raise error_cls(str(as_project_failure(exc))) from exc
-
-        async_wrapper.__signature__ = inspect.signature(func)  # pyright: ignore[reportAttributeAccessIssue]
-        # After functools.wraps, which copies the wrapped function's __dict__ and would drop this.
-        setattr(async_wrapper, TRANSLATES_FAILURES, True)
-        # cast for the same reason as _wrap_with_host_guard: functools.wraps is opaque to the type
-        # checker, and the signature assigned above is the original's.
-        return cast(F, async_wrapper)
-
-    @functools.wraps(func)
-    def wrapper(*args: Any, **kwargs: Any) -> Any:
-        try:
-            return func(*args, **kwargs)
-        except DockerMcpError as exc:
-            raise error_cls(str(exc)) from exc
-        except LIBRARY_FAILURE_TYPES as exc:
-            raise error_cls(str(as_project_failure(exc))) from exc
-
-    wrapper.__signature__ = inspect.signature(func)  # pyright: ignore[reportAttributeAccessIssue]
-    setattr(wrapper, TRANSLATES_FAILURES, True)
-    return cast(F, wrapper)  # see the note on the async branch
-
-
-# Set on every wrapper `_compact_results` builds, holding the conversion it was given.  tests/test_json_text.py
-# walks the built server and fails any registered tool without it, or whose conversion was never filled in,
-# which is how a bypass of `@tool()` or a change in the SDK internals the conversion comes from shows up.
-COMPACTS_RESULTS = "docker_mcp_compacts_results"
-
-
-def _is_content(result: Any) -> bool:
-    """Whether a tool result is content the SDK renders as itself rather than data it renders as JSON.
-
-    A string, an `Image`/`Audio`, or any MCP type (a content block, a whole `CallToolResult`), alone or in
-    a list.  These are passed through untouched, so the SDK keeps handling them.
-
-    Args:
-        result: the value a tool returned
-
-    Returns:
-        bool: True when the SDK's own conversion should handle the value unchanged
-    """
-    items = result if isinstance(result, list | tuple) else (result,)
-    return result is None or any(isinstance(item, str | BaseModel | Image | Audio) for item in items)
-
-
-def _compact_results[F: Callable[..., Any]](func: F, conversion: dict[str, Callable[[Any], Any]]) -> F:
-    """Return a tool's data as one compact JSON text block, keeping the SDK's structured content.
-
-    The SDK renders a returned list as one text block per item, so a client reading the text gets the items
-    with nothing to say they are one list.  Here the SDK's own conversion still builds the result, structured
-    content and its output-schema validation included, and only the text is replaced: the whole value as
-    compact JSON in one block. The SDK passes a returned `CallToolResult` through, checking its structured
-    content against the output schema again.
-
-    `conversion` is filled in once the tool is registered, because the conversion belongs to the
-    registered tool; until then, or if it cannot be found, the value goes to the SDK unchanged.
-
-    Preserves the signature and the sync/async-ness for the same reasons `_translate_failures` does.
-
-    Args:
-        func: the tool function, already wrapped by the redaction wire
-        conversion: holds the registered tool's `convert_result` under "convert"
-
-    Returns:
-        F: the function wrapped so its data reaches the client as compact JSON
-    """
-
-    def finish(result: Any) -> Any:
-        convert = conversion.get("convert")
-        if convert is None or _is_content(result):
-            return result
-        converted = convert(result)
-        if not isinstance(converted, CallToolResult):
-            return converted
-        return as_result(result, structured=converted.structured_content)
-
-    if inspect.iscoroutinefunction(func):
-
-        @functools.wraps(func)
-        async def async_wrapper(*args: Any, **kwargs: Any) -> Any:
-            return finish(await func(*args, **kwargs))
-
-        async_wrapper.__signature__ = inspect.signature(func)  # pyright: ignore[reportAttributeAccessIssue]
-        setattr(async_wrapper, COMPACTS_RESULTS, conversion)
-        return cast(F, async_wrapper)  # see the note in _translate_failures
-
-    @functools.wraps(func)
-    def wrapper(*args: Any, **kwargs: Any) -> Any:
-        return finish(func(*args, **kwargs))
-
-    wrapper.__signature__ = inspect.signature(func)  # pyright: ignore[reportAttributeAccessIssue]
-    setattr(wrapper, COMPACTS_RESULTS, conversion)
-    return cast(F, wrapper)
-
-
-def _bytes_only_in_band_under_global_redaction(name: str) -> bool:
-    """Whether a tool returns only raw bytes and redaction is on for every host, so it is not registered.
-
-    A disabled capability is not registered rather than registered-and-refusing.  Per-host redaction
-    cannot do the same, since the tool is still needed for the other hosts; the wire refuses it there.
-
-    Args:
-        name: the tool's name
-
-    Returns:
-        bool: True for a byte tool while `DOCKER_MCP_SERVER_REDACT` is on
-    """
-    return redaction_settings.enabled_globally() and name in redaction_wire.BYTE_TOOLS
-
-
-def tool[F: Callable[..., Any]](*, spec: ToolSpec | None = None, **kwargs: Any) -> Callable[[F], F]:
-    """Register an @mcp.tool with central classification - the drop-in `@tool()` every tool module uses.
-
-    The tool's category comes from TOOL_CATEGORIES (defaulting to MUTATING, the safe assumption, for
-    anything unclassified) and its domain from the defining module. We skip registration when a
-    read-only env switch forbids the category or DOCKER_MCP_SERVER_DISABLE drops the domain, and otherwise
-    attach the matching ToolAnnotations.
-
-    Args:
-        spec: what a tool with actions declares about them; its results then leave through `_output.way_out`
-        **kwargs: passed to the SDK's own tool decorator
-
-    Returns:
-        Callable: a decorator registering the function it wraps as a tool
-    """
-
-    def decorator(func: F) -> F:
-        name = func.__name__
-        domain = _domain_for(func)
-        category = TOOL_CATEGORIES.get(name, ToolCategory.MUTATING)
-        registered = (
-            _should_register(category, readonly=READONLY, no_destructive=NO_DESTRUCTIVE)
-            and (domain is None or _domain_enabled(domain, DISABLED_DOMAINS))
-            and not _bytes_only_in_band_under_global_redaction(name)
-        )
-        _seen_tool_names.add(name)
-        _tool_registry[name] = ToolRecord(
-            name=name,
-            domain=domain,
-            category=category,
-            registered=registered,
-            grouped=spec is not None,
-        )
-        if not registered:
-            return func
-        # Daemon-targeting tools (those declaring a `host` param) get a call-time host guard when there's
-        # something to enforce - multiple hosts, or a single host flagged (ro); wrap before registering so
-        # MCPServer builds the schema from the wrapper, whose signature mirrors the original. A single
-        # writable host (and host-agnostic tools) register func unchanged.
-        target = func
-        if _has_host_param(func) and _host_guard_needed():
-            target = _wrap_with_host_guard(func, name, category)
-        # Register the translated wrapper, but leave `target` - the untranslated one - as what this
-        # decorator returns. The translation is a wire concern: a client must be told why a call was
-        # refused, while an internal caller (another tool, or a test) wants the project type it can
-        # branch on. `mcp.tool()` returns its argument unchanged, so registering one callable and
-        # returning the other is the whole of the difference. Translating outermost carries a
-        # host-guard refusal across as well as one raised by the tool body.
-        # Redaction outside the translation, because that is where a failure becomes the text a client
-        # sees; it judges each call by the host it reaches.
-        scope = (
-            redaction_wire.Scope.NO_DAEMON
-            if name in redaction_wire.NO_DAEMON_TOOLS
-            else redaction_wire.Scope.HOST_ARGUMENT
-        )
-        call = redaction_wire.wrap(
-            _translate_failures(target, ToolError) if spec is None else _explained(target, spec),
-            name,
-            scope,
-            ToolError,
-            # A connection-control tool must work on a host whose client is wedged, which a harvest
-            # first would fail on, and returns no daemon data a harvest could add to.
-            harvest=name not in _CONNECTION_CONTROL,
-            # Every tool that is not read-only has markers in its arguments swapped back, connection
-            # control included: logging in with a credential read from the daemon is legitimate.
-            writes=category is not ToolCategory.READ_ONLY,
-            guarded=_is_host_write(name, category),
-            # A CLI-backed tool puts its arguments on the docker CLI's command line, where a credential
-            # is refused unless it reaches the CLI through its environment.
-            command_line=domain in _CLI_DOMAINS,
-        )
-        # Outermost of all, the rendering: data becomes text only once redaction has finished with it.
-        conversion: dict[str, Callable[[Any], Any]] = {}
-        mcp.tool(annotations=_annotations_for(name, category), **kwargs)(
-            _compact_results(call, conversion) if spec is None else way_out(call, spec)
-        )
-        # Slim the advertised input schema (drop information-free titles, nullable-anyOf null branches,
-        # and redundant `additionalProperties: true`), then apply the host-param surgery (enum + required
-        # in multi-host, or strip it in single-host), and hand the compact rendering the tool's own result
-        # conversion. All of it reaches into MCPServer internals (`_tool_manager.get_tool(...)`); guard it
-        # so a future MCPServer refactor degrades to "schema not slimmed" and "lists split into blocks" (tests
-        # catch both) rather than crashing the server at import time.
-        try:
-            registered_tool = mcp._tool_manager.get_tool(kwargs.get("name") or name)
-        except AttributeError, KeyError:
-            registered_tool = None
-        convert = getattr(getattr(registered_tool, "fn_metadata", None), "convert_result", None)
-        if convert is not None:
-            conversion["convert"] = convert
-        parameters = registered_tool.parameters if registered_tool is not None else None
-        if isinstance(parameters, dict):
-            _slim_schema(parameters)
-            _apply_host_schema(parameters, name, category, several=spec is not None and spec.several_hosts)
-            # What `StrictArguments` holds every call to.
-            parameters["additionalProperties"] = False
-        if registered_tool is not None:
-            _slim_schema(registered_tool.output_schema)
-            hidden = {_HOST_PARAM} if _has_host_param(func) and not _hosts.is_multi() else set()
-            _argument_checks[name] = _ArgumentCheck(spec, registered_tool.fn_metadata, frozenset(hidden))
-        return target
-
-    return decorator
-
-
-def resource[F: Callable[..., Any]](uri: str, *, scope: redaction_wire.Scope, **kwargs: Any) -> Callable[[F], F]:
-    """Register an `@mcp.resource` whose anticipated failures keep their message.
-
-    The `@resource()` every resource registration uses, decorator or call form.
-
-    The SDK applies the same type rule to a read as to a tool call: a `ResourceError` keeps its
-    message and logs at INFO, and anything else becomes `Error reading resource <uri>` with the text
-    withheld and a traceback logged at ERROR. Without the translation an unusable path, a disabled
-    domain and a bug in this server are indistinguishable to a client, which is a poor answer for a
-    URI it attached as context.
-
-    Like `@tool()`, the translated wrapper is registered while the plain function is returned, so an
-    internal caller still gets the project type. Applies to a template as well as a static resource:
-    the SDK routes both through `read_resource`, and a template's own creation failure is classified
-    the same way.
-
-    Args:
-        uri: the resource URI or URI template, passed straight to `mcp.resource`
-        scope: which host its body belongs to, for redaction; required, so a new resource has to decide
-        **kwargs: passed to `mcp.resource` (name, title, description, mime_type, ...)
-
-    Returns:
-        Callable: a decorator registering the function as a resource
-    """
-
-    def decorator(func: F) -> F:
-        json_text = kwargs.get("mime_type") == "application/json"
-        mcp.resource(uri, **kwargs)(
-            redaction_wire.wrap(
-                _translate_failures(func, ResourceError), uri, scope, ResourceError, json_text=json_text
-            )
-        )
-        return func
-
-    return decorator
+    call.__name__ = tool.name
+    # What the SDK builds the input and output schemas from.
+    setattr(call, "__signature__", tool.signature.replace(return_annotation=published(tool)))  # noqa: B010
+    mcp.tool(name=tool.name, description=tool.description, annotations=_annotations_for(tool))(call)
+    registered = mcp._tool_manager.get_tool(tool.name)
+    assert registered is not None  # noqa: S101 - the line above registered it
+    _slim_schema(registered.parameters)
+    _slim_schema(registered.output_schema)
+    _apply_host_schema(registered.parameters, tool)
+    # What `StrictArguments` holds every call to.
+    registered.parameters["additionalProperties"] = False
+    return registered.fn_metadata
 
 
 def prompt(description: str, *, domain: str | None = None, multi_host: bool = False) -> Callable[[Callable], Callable]:
@@ -1379,7 +606,7 @@ def prompt(description: str, *, domain: str | None = None, multi_host: bool = Fa
     registered. `domain=None` is for general / cross-domain prompts (doc lookup, prune, disk usage) that
     always register. A `multi_host=True` prompt registers only when 2+ hosts are configured (via
     DOCKER_MCP_SERVER_HOSTS), so a multi-host workflow prompt stays hidden in the common single-host case
-    - the prompt-side parallel of the per-tool host param. Gating happens at import like `@tool()`.
+    - the prompt-side parallel of the per-tool host param. Gating happens at import, as for a tool.
 
     Args:
         description: the prompt's advertised description

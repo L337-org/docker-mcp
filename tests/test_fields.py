@@ -53,6 +53,14 @@ def test_the_summary_some_of_it_or_the_whole_document():
     assert select(SUMMARY, DOCUMENT, ["image"], True) == {"name": "web", "id": "abc", "raw": DOCUMENT}
 
 
+def test_an_object_docker_gives_no_id_is_told_by_its_name():
+    assert select({"name": "data", "driver": "local"}, {"Name": "data"}, ["driver"], False) == {
+        "name": "data",
+        "driver": "local",
+    }
+    assert select({"name": "data"}, {"Name": "data"}, None, True) == {"name": "data", "raw": {"Name": "data"}}
+
+
 def test_a_name_that_is_neither_a_field_nor_a_path_is_refused():
     refuse_unknown_summary_fields(["image", "State.Pid", "State"], SUMMARY)
     with pytest.raises(ToolInputError, match="did you mean `image`"):

@@ -1,6 +1,7 @@
 import gzip
 import inspect
 import io
+import re
 import secrets
 import tarfile
 from pathlib import Path
@@ -14,7 +15,7 @@ from docker_mcp._hosts import parse_registry
 from docker_mcp.redaction import disk, settings, wire
 from docker_mcp.redaction.redactor import Redactor
 from docker_mcp.redaction.settings import NameRules
-from docker_mcp.redaction.wire import Scope
+from tests.stand_in import actions_that_change_things, through_the_route
 
 # Any marker-shaped text is refused in a file, whichever process issued it: a marker means nothing there.
 _MARKER = "[REDACTED:" + "Q" * 22 + "]"
@@ -40,7 +41,7 @@ def _setup(monkeypatch):
     monkeypatch.setattr(wire, "_harvest_for", lambda label: _NoHarvest())
 
 
-def _tool(name: str, *, writes: bool = True):
+def _tool(name: str):
     calls: list[dict[str, Any]] = []
 
     def target(
@@ -62,7 +63,7 @@ def _tool(name: str, *, writes: bool = True):
         calls.append({"host": host})
         return "ok"
 
-    return wire.wrap(target, name, Scope.HOST_ARGUMENT, ToolError, writes=writes), calls
+    return through_the_route(name, target), calls
 
 
 def _refused(name: str, **arguments) -> str:
@@ -73,8 +74,8 @@ def _refused(name: str, **arguments) -> str:
     return str(caught.value)
 
 
-def _runs(name: str, host: str = "prod", writes: bool = True, **arguments) -> None:
-    wrapped, calls = _tool(name, writes=writes)
+def _runs(name: str, host: str = "prod", **arguments) -> None:
+    wrapped, calls = _tool(name)
     wrapped(host=host, **arguments)
     assert len(calls) == 1
 
@@ -219,8 +220,9 @@ def test_the_search_limits_are_the_ssh_fallbacks_staging_limits():
 def test_files_are_searched_only_for_a_write_to_a_redacted_host_that_accepts_writes(tmp_path):
     project = str(_project(tmp_path, **{"compose.yaml": _MARKER}))
     _runs("compose_up", host="dev", project_dir=project)
-    _runs("compose_ps", writes=False, project_dir=project)
-    _runs("compose_up", host="stage", project_dir=project)  # the host guard refuses it there
+    _runs("compose_ps", project_dir=project)
+    with pytest.raises(ToolError, match="is read-only"):  # before anything is searched
+        _runs("compose_up", host="stage", project_dir=project)
 
 
 def test_no_swapped_value_or_file_contents_appear_in_the_refusal(tmp_path):
@@ -297,17 +299,27 @@ _PATH_ARGUMENTS = {
 
 
 def test_every_write_tool_that_takes_a_path_is_searched_or_says_why_not():
-    from docker_mcp.server import TOOL_CATEGORIES, ToolCategory, mcp
-
     unaccounted = []
-    for name, registered in mcp._tool_manager._tools.items():
-        if TOOL_CATEGORIES.get(name, ToolCategory.MUTATING) is ToolCategory.READ_ONLY or name in wire.NO_DAEMON_TOOLS:
-            continue
-        if not _PATH_ARGUMENTS & set(inspect.signature(registered.fn).parameters):
+    for name, takes in actions_that_change_things():
+        if name in wire.NO_DAEMON_TOOLS or not _PATH_ARGUMENTS & set(takes):
             continue
         if name not in disk.FILE_INPUTS and not name.startswith("compose_") and name not in disk.NOT_SEARCHED:
             unaccounted.append(name)
     assert not unaccounted, f"Add these to FILE_INPUTS or NOT_SEARCHED in docker_mcp/redaction/disk.py: {unaccounted}"
+
+
+def _read_by(function):
+    return set(re.findall(r'arguments\.get\("(\w+)"\)', inspect.getsource(function)))
+
+
+def test_what_is_searched_is_read_from_parameters_the_action_has():
+    # A parameter renamed would leave its files unsearched, and nothing would say so.
+    for name, takes in actions_that_change_things():
+        if name in disk.FILE_INPUTS:
+            read = _read_by(disk.FILE_INPUTS[name])
+            assert read and read <= set(takes), name
+        elif name.startswith("compose_") and _PATH_ARGUMENTS & set(takes):
+            assert _PATH_ARGUMENTS & set(takes) <= _read_by(disk._compose_inputs), name
 
 
 def test_a_dockerfile_starting_with_a_tilde_is_relative_to_the_context_as_docker_py_reads_it(tmp_path, monkeypatch):

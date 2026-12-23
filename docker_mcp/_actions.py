@@ -1,9 +1,12 @@
-"""What a grouped tool declares about its actions, and the check every call's arguments pass first.
+"""What a tool is made of, and the check every call's arguments pass first.
 
-A tool's actions differ in what they return and which parameters they take, and JSON Schema can say neither
-without a form some clients show the model as empty.  So a tool declares its actions as `Action`s, and shared
-code does the rest: `check_arguments` here refuses a call that does not fit before anything runs, and
-`docker_mcp/_output.py` holds each result to its action's shape.
+A tool covers one kind of Docker object, and each of its actions is one function marked `@action`.  The function says
+everything about it once: its parameters are the ones the action accepts, those without a default are the ones it
+needs, its return type is the shape of the result, and its docstring is the line describing it.  What a client is
+shown, what a call is checked against and what is run are all read from there.
+
+JSON Schema cannot say which parameters go with which action without a form some clients show the model as empty.  So
+a tool advertises them all together, and `check_arguments` refuses a call that does not fit before anything runs.
 
 A refusal names what is accepted, so a wrong guess costs one retry.  It never repeats a value, which may be a
 credential put in the wrong place.
@@ -12,36 +15,41 @@ credential put in the wrong place.
 import difflib
 import inspect
 import re
+import textwrap
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
-from typing import Annotated, Any
+from functools import cached_property
+from types import NoneType, UnionType
+from typing import Annotated, Any, Literal, Union, get_args, get_origin, get_type_hints
 
 from pydantic import BaseModel, Field, ValidationError
 
 from docker_mcp import _hosts
+from docker_mcp._operations import OPERATIONS, Effect
 from docker_mcp.exceptions import ToolInputError
 
 ALL_HOSTS = "*"
+HOST = "host"
 
-# The parameters shared code handles for every action that returns rows, so no tool declares or reads them.
-# Explained once in the server's instructions, hence the few words here.
-ROW_PARAMETERS: dict[str, Any] = {
-    "match": Annotated[str | None, Field(description="Only rows or lines containing this, ignoring case")],
-    "regex": Annotated[bool, Field(description="Read `match` as a regular expression")],
-    "limit": Annotated[int | None, Field(ge=1, description="Most rows or lines to return")],
-    "cursor": Annotated[str | None, Field(description="`next_cursor` of the previous page")],
-}
-# With them for an action whose rows have neighbours worth seeing, such as log lines.
+# The parameters shared code handles for every action that returns rows, so none declares them.  Explained once in
+# the server's instructions, hence the few words here.  An action whose reading depends on one also takes it.
+Match = Annotated[str | None, Field(description="Only rows or lines containing this, ignoring case")]
 CONTEXT = "context"
-_SHARED: dict[str, Any] = ROW_PARAMETERS | {
-    CONTEXT: Annotated[int, Field(ge=0, description="Lines to show either side of each match")]
+ROW_PARAMETERS: dict[str, inspect.Parameter] = {
+    name: inspect.Parameter(name, inspect.Parameter.KEYWORD_ONLY, default=default, annotation=annotation)
+    for name, default, annotation in (
+        ("match", None, Match),
+        ("regex", False, Annotated[bool, Field(description="Read `match` as a regular expression")]),
+        ("limit", None, Annotated[int | None, Field(ge=1, description="Most rows or lines to return")]),
+        ("cursor", None, Annotated[str | None, Field(description="`next_cursor` of the previous page")]),
+        (CONTEXT, 0, Annotated[int, Field(ge=0, description="Lines to show either side of each match")]),
+    )
 }
-_SHARED_DEFAULTS: dict[str, Any] = {"match": None, "regex": False, "limit": None, "cursor": None, CONTEXT: 0}
-# A tool that must read more when its rows will be searched takes this; it is never advertised.
-SEARCHING = "searching"
 
-# What chooses or shapes rows, whoever handles it.
-_OF_ROWS = frozenset({*_SHARED, "fields", "full"})
+# Means the same on every list: how many in each state instead of rows, so nothing that chooses or shapes rows goes
+# with it.
+COUNT = "count"
+_OF_ROWS = frozenset({*ROW_PARAMETERS, "fields", "full"})
 
 # A name is the caller's text too, so what an error repeats of it is bounded.
 _NAME_CHARS = 64  # a full Docker ID
@@ -49,78 +57,188 @@ _NAME_CHARS = 64  # a full Docker ID
 
 @dataclass(frozen=True)
 class Action:
-    """One action of a grouped tool.
+    """One action of a tool.  Made with `@action`.
 
     Attributes:
-        result: the `TypedDict` its result is checked against and published as.
-        takes: the parameters it accepts, besides `action`, `host` and those `rows` brings.
-        needs: those of them it cannot do without.
+        run: the function that does it, for one host.
         rows: the result's key holding its rows, which `match`, `regex`, `limit` and `cursor` then act on.
-        newest_last: the rows run oldest to newest, so the first page is the last rows and a cursor gives earlier ones.
-        joins: rows from several hosts make one list; otherwise each host's result is given apart.  Everything else
-            in the result is joined too, so it must be a number, a list or a dict.
-        context: `context` applies, as the rows have neighbours worth seeing.
-        instead: a parameter that asks for something other than rows, so none that choose or shape rows go with it.
+        in_time_order: the rows run oldest to newest, so the first page is the last of them, a cursor gives earlier
+            ones, and `context` applies.
     """
 
-    result: type
-    takes: frozenset[str] = frozenset()
-    needs: frozenset[str] = frozenset()
+    run: Callable[..., Any]
     rows: str | None = None
-    newest_last: bool = False
-    joins: bool = False
-    context: bool = False
-    instead: str | None = None
+    in_time_order: bool = False
 
-    @property
-    def accepts(self) -> frozenset[str]:
-        """Every parameter the action accepts, besides `action` and `host`."""
-        shared = {*(ROW_PARAMETERS if self.rows else ()), *([CONTEXT] if self.context else ())}
-        return self.takes | self.needs | shared
+    @cached_property
+    def takes(self) -> dict[str, inspect.Parameter]:  # noqa: DOC201 - an attribute
+        """What the function takes, by name."""
+        return dict(inspect.signature(self.run).parameters)
+
+    @cached_property
+    def needs(self) -> frozenset[str]:  # noqa: DOC201 - an attribute
+        """The parameters it cannot do without."""
+        return frozenset(name for name, parameter in self.takes.items() if parameter.default is parameter.empty)
+
+    @cached_property
+    def accepts(self) -> frozenset[str]:  # noqa: DOC201 - an attribute
+        """Every parameter a call to it can give, besides `action` and `host`."""
+        shared = {name for name in ROW_PARAMETERS if self.rows and (name != CONTEXT or self.in_time_order)}
+        return frozenset(self.takes) - {HOST} | shared
+
+    @cached_property
+    def result(self) -> Any:  # noqa: DOC201 - an attribute
+        """The shape of its result, which it is checked against and published as."""
+        return get_type_hints(self.run, include_extras=True)["return"]
+
+
+def action(*, rows: str | None = None, in_time_order: bool = False) -> Callable[[Callable[..., Any]], Action]:
+    """Make a function an action of a tool.
+
+    Args:
+        rows: the result's key holding its rows, for one that returns a list of things
+        in_time_order: its rows run oldest to newest, as a log's lines do
+
+    Returns:
+        Callable: a decorator turning the function into an `Action`
+    """
+    return lambda run: Action(run, rows, in_time_order)
+
+
+def _optional(parameter: inspect.Parameter) -> inspect.Parameter:
+    # Needed by some actions and not others, so the tool itself cannot require it.
+    annotation = parameter.annotation
+    if get_origin(annotation) is Annotated:
+        kind, *notes = get_args(annotation)
+        annotation = Annotated[kind | None, *notes]
+    else:
+        annotation = annotation | None
+    return parameter.replace(annotation=annotation, default=None)
+
+
+def _kind(annotation: Any) -> Any:
+    """What a parameter holds, whether or not it can be left out.
+
+    Args:
+        annotation: its annotation
+
+    Returns:
+        Any: the annotation without `None`
+    """
+    if get_origin(annotation) not in (Union, UnionType):
+        return annotation
+    kept = tuple(part for part in get_args(annotation) if part is not NoneType)
+    return Union[kept]  # noqa: UP007  # pyright: ignore - known only at run time
+
+
+def _same_meaning(one: inspect.Parameter, other: inspect.Parameter) -> bool:
+    if _kind(one.annotation) != _kind(other.annotation):
+        return False
+    # One action may need what another can do without, whose default is then None: the one the tool advertises.
+    either = (one.default, other.default)
+    return one.default == other.default or either in ((one.empty, None), (None, one.empty))
+
+
+def _one_of(names: Iterable[str]) -> Any:
+    return Literal[tuple(names)]  # pyright: ignore - known only at run time
 
 
 @dataclass(frozen=True)
-class ToolSpec:
-    """What a grouped tool declares.
+class Tool:
+    """A tool: the actions on one kind of object that a client allows or refuses together.
 
     Attributes:
-        name: the tool's name.
+        name: its name: the object's, with `_write` after it for a tool that changes things.
+        about: what it is for, before the line on each action.
         actions: its actions, by name.
         target: the parameter naming the object acted on, for errors.
         not_found: what to do when Docker has no such object, added to that error.
-        several_hosts: `host` can name several, which only a tool that changes nothing should allow.
     """
 
     name: str
+    about: str
     actions: Mapping[str, Action]
     target: str = ""
     not_found: str = ""
-    several_hosts: bool = False
 
+    def operation(self, name: str) -> str:
+        """The name `docker_mcp/_operations.py` has an action's rules under.
 
-def with_shared_parameters(func: Callable[..., Any], spec: ToolSpec) -> inspect.Signature:
-    """The signature a grouped tool is advertised with: its own parameters plus the shared ones its actions use.
+        Args:
+            name: the action
 
-    Args:
-        func: the tool function
-        spec: what it declares
+        Returns:
+            str: the operation
+        """
+        return f"{self.name.removesuffix('_write')}_{name}"
 
-    Returns:
-        inspect.Signature: the signature, `host` last
-    """
-    signature = inspect.signature(func)
-    parameters = dict(signature.parameters)
-    parameters.pop(SEARCHING, None)
-    host = parameters.pop("host", None)
-    used = frozenset().union(*(action.accepts for action in spec.actions.values()))
-    keyword = inspect.Parameter.KEYWORD_ONLY
-    for name, annotation in _SHARED.items():
-        if name in used:
-            parameters[name] = inspect.Parameter(name, keyword, default=_SHARED_DEFAULTS[name], annotation=annotation)
-    if host is not None:
-        annotation = str | list[str] | None if spec.several_hosts else str | None
-        parameters["host"] = inspect.Parameter("host", keyword, default=None, annotation=annotation)
-    return signature.replace(parameters=[parameter.replace(kind=keyword) for parameter in parameters.values()])
+    @cached_property
+    def effect(self) -> Effect:  # noqa: DOC201 - an attribute
+        """The most that any of its actions does to state."""
+        effects = {OPERATIONS[self.operation(name)] for name in self.actions}
+        return next(effect for effect in (Effect.DESTRUCTIVE, Effect.MUTATING, Effect.READ_ONLY) if effect in effects)
+
+    @cached_property
+    def takes_host(self) -> bool:  # noqa: DOC201 - an attribute
+        """Whether its actions reach a Docker host, and so can be told which."""
+        return any(HOST in action.takes for action in self.actions.values())
+
+    @cached_property
+    def several_hosts(self) -> bool:  # noqa: DOC201 - an attribute
+        """Whether one call can cover several hosts, which only one that changes nothing may."""
+        return self.takes_host and self.effect is Effect.READ_ONLY
+
+    def joins(self, name: str) -> bool:
+        """Whether an action's rows from several hosts make one list, as those about no one object do.
+
+        Not rows in time order, which one host after another would put out of order.  Everything else in its result is
+        joined too, so must be a number, a list or a dict.
+
+        Args:
+            name: the action
+
+        Returns:
+            bool: False when each host's result is given apart
+        """
+        action = self.actions[name]
+        return action.rows is not None and not action.in_time_order and self.target not in action.needs
+
+    @cached_property
+    def description(self) -> str:  # noqa: DOC201 - an attribute
+        """What a client is told about it."""
+        lines = [
+            f"- {name}: {textwrap.indent(inspect.getdoc(action.run) or '', '  ').strip()}"
+            for name, action in self.actions.items()
+        ]
+        return "\n".join([self.about, "", *lines])
+
+    @cached_property
+    def signature(self) -> inspect.Signature:  # noqa: DOC201 - an attribute
+        """The parameters a client is shown: those of every action, `action` first and `host` last.
+
+        Raises:
+            TypeError: two actions give one parameter different meanings
+        """
+        keyword = inspect.Parameter.KEYWORD_ONLY
+        merged: dict[str, inspect.Parameter] = {}
+        for name, act in sorted(self.actions.items(), key=lambda item: self.target not in item[1].needs):
+            for key, parameter in act.takes.items():
+                own = parameter.replace(kind=keyword)
+                if key != HOST and not _same_meaning(merged.setdefault(key, own), own):
+                    raise TypeError(f"{self.name}: `{key}` does not mean the same to `{name}` as to an earlier action")
+        for key, parameter in merged.items():
+            if any(key in act.needs for act in self.actions.values()) and not all(
+                key in act.needs for act in self.actions.values()
+            ):
+                merged[key] = _optional(parameter)
+        for key, shared in ROW_PARAMETERS.items():
+            if any(act.rows and key in act.accepts for act in self.actions.values()):
+                if merged.setdefault(key, shared) != shared:
+                    raise TypeError(f"{self.name}: `{key}` does not mean what it does on every other tool")
+        first = inspect.Parameter("action", keyword, annotation=_one_of(self.actions))
+        host = str | list[str] | None if self.several_hosts else str | None
+        last = [inspect.Parameter(HOST, keyword, default=None, annotation=host)] if self.takes_host else []
+        return inspect.Signature([first, *merged.values(), *last])
 
 
 def closest(word: str, accepted: Iterable[str], cutoff: float = 0.6) -> str | None:
@@ -163,7 +281,7 @@ def shown(name: str) -> str:
     return repr(name if len(name) <= _NAME_CHARS else name[:_NAME_CHARS] + "...")
 
 
-def _refuse_unknown(tool: str, arguments: Mapping[str, Any], accepted: list[str]) -> None:
+def _refuse_unknown(tool: str, arguments: Iterable[str], accepted: list[str]) -> None:
     for name in arguments:
         if name in accepted:
             continue
@@ -174,7 +292,8 @@ def _refuse_unknown(tool: str, arguments: Mapping[str, Any], accepted: list[str]
 
 def _describe(error: Any) -> str:
     # `msg` states the rule and never the value; a list position is part of the place, not a value.
-    where = ".".join(str(part) for part in error["loc"] if isinstance(part, int) or re.fullmatch(r"[a-z_]+", part))
+    places = [part for part in error["loc"] if isinstance(part, int) or re.fullmatch(r"[a-z][a-z0-9_]*", part)]
+    where = ".".join(map(str, places))
     if error["type"] == "missing":
         return f"`{where}` is required"
     if error["type"] == "literal_error":
@@ -197,42 +316,39 @@ def _refuse_invalid(tool: str, model: type[BaseModel], arguments: dict[str, Any]
     raise ToolInputError(f"`{tool}` was not run: {'; '.join(problems)}.")
 
 
-def _refuse_for_action(spec: ToolSpec, model: type[BaseModel], arguments: Mapping[str, Any]) -> None:
+def _refuse_for_action(tool: Tool, model: type[BaseModel], arguments: Mapping[str, Any]) -> None:
     name = arguments["action"]
-    action = spec.actions[name]
+    action = tool.actions[name]
     # A client may fill in every default, so only a value that differs from it counts as given.
     given = {
         key
         for key, value in arguments.items()
         if value not in (None, "") and value != model.model_fields[key].get_default()
     }
-    for key in sorted(given - action.accepts - {"action", "host"}):
-        users = [other for other, candidate in spec.actions.items() if key in candidate.accepts]
+    for key in sorted(given - action.accepts - {"action", HOST}):
+        users = [other for other, candidate in tool.actions.items() if key in candidate.accepts]
         accepted = names(sorted(action.accepts)) or "no other argument"
         raise ToolInputError(
             f'`{key}` does not apply to action "{name}", only to {", ".join(users)}; "{name}" accepts '
             f"{accepted}. Nothing was run."
         )
-    if action.instead in given and (unused := given & _OF_ROWS):
-        raise ToolInputError(
-            f"`{action.instead}` gives no rows, so leave out {names(sorted(unused))}. Nothing was run."
-        )
-    for key in sorted(action.needs - given):
+    if COUNT in given and (unused := given & _OF_ROWS):
+        raise ToolInputError(f"`{COUNT}` gives no rows, so leave out {names(sorted(unused))}. Nothing was run.")
+    for key in sorted(action.needs - given - {HOST}):
         raise ToolInputError(f'action "{name}" needs `{key}`. Nothing was run.')
 
 
-def _refuse_hosts(spec: ToolSpec, arguments: Mapping[str, Any]) -> None:
-    host = arguments.get("host")
+def _refuse_hosts(tool: Tool, host: str | list[str] | None) -> None:
     if host is None:
         return
-    asked = host if isinstance(host, list) else [host]
-    known = _hosts.labels() if _hosts.is_multi() else []
-    if not known:
+    if not _hosts.is_multi():
         raise ToolInputError("Only one host is configured, so omit `host`. Nothing was run.")
+    asked = host if isinstance(host, list) else [host]
+    known = _hosts.labels()
     if not asked or any(label != ALL_HOSTS and label not in known for label in asked):
         raise ToolInputError(f"`host` must be one of the configured hosts: {names(known)}. Nothing was run.")
-    if not spec.several_hosts and (ALL_HOSTS in asked or len(set(asked)) > 1):
-        raise ToolInputError(f"`{spec.name}` acts on one host at a time: name one of {names(known)}. Nothing was run.")
+    if not tool.several_hosts and (ALL_HOSTS in asked or len(set(asked)) > 1):
+        raise ToolInputError(f"`{tool.name}` acts on one host at a time: name one of {names(known)}. Nothing was run.")
 
 
 def targets(host: str | list[str] | None) -> list[str]:
@@ -251,23 +367,22 @@ def targets(host: str | list[str] | None) -> list[str]:
 
 
 def check_arguments(  # noqa: DOC502 - raised by the helpers
-    tool: str, spec: ToolSpec | None, model: type[BaseModel], arguments: dict[str, Any], hidden: frozenset[str]
+    tool: Tool, model: type[BaseModel], arguments: dict[str, Any]
 ) -> None:
     """Refuse a call whose arguments do not fit, naming what does.
 
     Args:
-        tool: the tool's name
-        spec: what a grouped tool declares, or None for a tool without actions
-        model: the SDK's model of the tool's arguments
+        tool: the tool called
+        model: the SDK's model of its arguments
         arguments: the call's arguments, by name
-        hidden: parameters not advertised, which are left out of what is suggested
 
     Raises:
         ToolInputError: an argument is unknown, invalid, missing or does not apply to the action
     """
-    accepted = [name for name in model.model_fields if name not in hidden]
-    _refuse_unknown(tool, {k: v for k, v in arguments.items() if k not in hidden}, accepted)
-    _refuse_invalid(tool, model, arguments)
-    if spec is not None:
-        _refuse_for_action(spec, model, arguments)
-        _refuse_hosts(spec, arguments)
+    # With one host there is no choice to offer, so `host` is not suggested.
+    accepted = [name for name in model.model_fields if name != HOST or _hosts.is_multi()]
+    given = [name for name in arguments if name != HOST or not tool.takes_host]
+    _refuse_unknown(tool.name, given, accepted)
+    _refuse_invalid(tool.name, model, arguments)
+    _refuse_for_action(tool, model, arguments)
+    _refuse_hosts(tool, arguments.get(HOST))

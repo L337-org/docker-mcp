@@ -291,7 +291,7 @@ def test_service_scale_reports_success_whatever_docker_py_returns(on_the_wire):
         mock_client.return_value.services.get.return_value = service
         result = on_the_wire("service_scale", {"id_or_name": "svc1", "replicas": 5})
     assert not result.is_error
-    assert result.structured_content == {"result": True}
+    assert result.structured_content == {"raw": True}
     service.scale.assert_called_once_with(5)
 
 

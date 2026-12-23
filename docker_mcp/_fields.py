@@ -7,7 +7,7 @@ from docker_mcp._actions import closest, names
 from docker_mcp._output import RAW
 from docker_mcp.exceptions import ToolInputError
 
-# Always given, so a row can be told from its neighbours.
+# Given where the object has them, so a row can be told from its neighbours.
 IDENTITY = ("name", "id")
 _MISSING = object()
 
@@ -94,7 +94,7 @@ def _raw_value(document: dict[str, Any], path: str) -> Any:
     return None
 
 
-def select(summary: Any, document: dict[str, Any], fields: list[str] | None, full: bool) -> dict[str, Any]:
+def select(summary: Any, document: dict[str, Any], fields: list[str] | None, full: bool) -> Any:
     """An object as asked for: its summary, only some fields, or Docker's own document.
 
     Args:
@@ -104,11 +104,12 @@ def select(summary: Any, document: dict[str, Any], fields: list[str] | None, ful
         full: give the document instead of the summary
 
     Returns:
-        dict: what was asked for, always with the object's name and ID; what came from the document is under `raw`
+        Any: a dict of what was asked for, always with the name and ID of an object that has them; what is the
+            document's is under `raw`
     """
     if fields is None and not full:
         return summary
-    chosen: dict[str, Any] = {key: summary[key] for key in IDENTITY}
+    chosen: dict[str, Any] = {key: summary[key] for key in IDENTITY if key in summary}
     if full:
         return chosen | {RAW: document}
     asked = fields or []

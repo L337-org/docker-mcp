@@ -5,7 +5,7 @@ from unittest.mock import MagicMock, patch
 import docker.errors
 import pytest
 
-from docker_mcp import _output
+from docker_mcp import _rows
 from docker_mcp.exceptions import RedactionResetError
 from docker_mcp.tools import containers as tool
 from tests.conftest import docker_clients
@@ -149,7 +149,7 @@ def test_two_containers_to_list_from_are_refused_and_one_given_twice_is_not(daem
 
 def test_a_regular_expression_that_never_ends_is_stopped(daemon, read, refused, monkeypatch):
     daemon.found["web"].logs.side_effect = lambda **_: iter([b"a" * 40 + b"!\n"])
-    monkeypatch.setattr(_output, "_MATCH_SECONDS", 1.0)
+    monkeypatch.setattr(_rows, "_MATCH_SECONDS", 1.0)
     assert "was stopped after 1 seconds" in refused("logs", container="web", match="(a+)+$", regex=True)
     assert read("logs", container="web", match="^A+!$", regex=True)["matched"] == 1
 

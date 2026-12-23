@@ -21,7 +21,6 @@ import urllib3.exceptions
 from pydantic import Field
 
 from docker_mcp.backend._labels import with_provenance
-from docker_mcp.backend._results import redact_for_host, redact_lines_for_host
 from docker_mcp.backend._utils import (
     MAX_PAYLOAD_BYTES,
     as_byte_chunks,
@@ -34,6 +33,7 @@ from docker_mcp.backend._utils import (
 )
 from docker_mcp.backend.system import _MAX_WAIT_SECONDS, _event_time, _get_client, guard_not_self, system_events
 from docker_mcp.exceptions import RemoteFailureError, ToolInputError
+from docker_mcp.redaction.wire import redact_arrival, redact_arriving_lines
 
 
 class RestartPolicy(TypedDict, total=False):  # noqa: DOC601,DOC603
@@ -403,6 +403,7 @@ def container_create(  # noqa: DOC101,DOC103
 # --- reading containers -------------------------------------------------------------------------------
 #
 # Each read returns what a client is told, already in words, readable sizes and RFC 3339 times, so no tool formats.
+# Each redacts what Docker sent before anything else: joining, quoting or cutting a credential would hide it.
 
 
 class Limits(TypedDict, total=False):  # noqa: DOC601,DOC603
@@ -455,9 +456,9 @@ ROW_FIELDS += ("service",)
 class HealthCheck(TypedDict):  # noqa: DOC601,DOC603
     """One run of a container's health check."""
 
-    at: str
+    at: NotRequired[str]
     exit_code: int
-    output: str
+    output: NotRequired[str]
 
 
 class ContainerReading(TypedDict):  # noqa: DOC601,DOC603
@@ -645,7 +646,7 @@ def _row(entry: dict[str, Any]) -> Container:
         else f"{port['PrivatePort']}/{port['Type']}"
         for port in entry.get("Ports") or []
     ]
-    names = entry.get("Names") or []
+    names = [name for name in entry.get("Names") or [] if name]
     # A linked container also has a name under each container it is linked from; its own has one slash.
     own = next((name for name in names if name.count("/") == 1), names[0] if names else entry["Id"][:_SHORT_ID])
     return cast(
@@ -721,7 +722,7 @@ def _summary(attrs: dict[str, Any]) -> Container:
         for binding in bindings or [None]
     ]
     summary = {
-        "name": (attrs.get("Name") or "").lstrip("/"),
+        "name": (attrs.get("Name") or short_id(attrs["Id"])).lstrip("/"),
         "id": short_id(attrs["Id"]),
         "image": _image_name(config.get("Image") or ""),
         "state": status,
@@ -763,8 +764,7 @@ def container_inspect(id_or_name: str, host: str | None = None) -> ContainerRead
     Returns:
         ContainerReading: its summary, its last health checks (Docker keeps five) and Docker's own document
     """
-    # Redacted before it is summarised: joining, quoting or cutting a credential would hide it from redaction.
-    attrs = redact_for_host(_get_client(host).containers.get(id_or_name).attrs, host)
+    attrs = redact_arrival(_get_client(host).containers.get(id_or_name).attrs, host)
     checks = ((attrs.get("State") or {}).get("Health") or {}).get("Log") or []
     return {
         "summary": _summary(attrs),
@@ -793,7 +793,7 @@ def container_list(filters: dict[str, Any] | None = None, host: str | None = Non
     # `since` and `before` belong in `filters` with the rest: docker-py also takes them as arguments and sends
     # them as query parameters, which the Engine no longer reads, so the whole list would come back.
     found = _get_client(host).containers.list(all=True, sparse=True, **drop_none(filters=filters))
-    return [_row(redact_for_host(container.attrs, host)) for container in found]
+    return [_row(entry) for entry in redact_arrival([container.attrs for container in found], host)]
 
 
 def is_running(container: Container) -> bool:
@@ -899,7 +899,7 @@ def container_logs(
     # Redacted together, without the times between them, so a credential written over several lines is found.  The
     # extra line is left in for that, and taken off after.
     lines: list[LogLine] = []
-    for position, line in redact_lines_for_host([line for _, line in read], host):
+    for position, line in redact_arriving_lines([line for _, line in read], host):
         if earlier and tail is not None and position < len(read) - tail:
             continue
         at = read[position][0]
@@ -978,7 +978,7 @@ def container_stats(id_or_name: str, host: str | None = None) -> UsageReading | 
     container = _get_client(host).containers.get(id_or_name)
     if ((container.attrs.get("State") or {}).get("Status")) not in ("running", "paused"):
         return None
-    sample = cast(dict, container.stats(stream=False))
+    sample = redact_arrival(cast(dict, container.stats(stream=False)), host)
     return {"usage": _usage(sample), "raw": sample}
 
 
@@ -1002,7 +1002,7 @@ def container_top(id_or_name: str, ps_args: str | None = None, host: str | None 
         raise ToolInputError(
             f"container {id_or_name!r} is not running ({status}), so it has no processes.  Start it first."
         )
-    table = cast(dict, container.top(ps_args=ps_args))
+    table = redact_arrival(cast(dict, container.top(ps_args=ps_args)), host)
     titles = table.get("Titles") or []
     return [dict(zip(titles, row, strict=False)) for row in table.get("Processes") or []]
 
@@ -1022,7 +1022,7 @@ def container_diff(id_or_name: str, host: str | None = None) -> list[tuple[str, 
     """
     # docker-py's stubs type `Kind` as text or a number; the Engine sends the number.
     changes = cast(list[dict[str, Any]], _get_client(host).containers.get(id_or_name).diff() or [])
-    return [(_CHANGES[change["Kind"]], change["Path"]) for change in changes]
+    return [(_CHANGES[change["Kind"]], change["Path"]) for change in redact_arrival(changes, host)]
 
 
 # What says how a container got to where it is.  The rest, chiefly the exec events of each health check, would
@@ -1055,7 +1055,7 @@ def container_events(id_or_name: str, since: str, host: str | None = None) -> li
         host=host,
     )
     found: list[ContainerEvent] = []
-    for event in events:
+    for event in redact_arrival(events, host):
         at = _written(datetime.fromtimestamp(event["time"], UTC)) or ""
         entry: ContainerEvent = {"at": at, "event": event.get("Action") or event.get("status") or "unknown"}
         code = ((event.get("Actor") or {}).get("Attributes") or {}).get("exitCode")

@@ -502,8 +502,7 @@ def _notify_docker_host_ignored() -> None:
 def load() -> None:
     """Parse DOCKER_MCP_SERVER_HOSTS and pin the registry.
 
-    Call once at startup, before the tool modules import - the @tool() decorator and resources read
-    the registry at registration time.
+    Call once at startup, before the tool modules import: registering a tool reads the registry.
 
     Scrubs unresolved `${...}` placeholders first so an mcpb blank field resolves to the default host
     rather than fail-fast. A malformed value prints one stderr line and exits non-zero - a misparsed
@@ -529,9 +528,7 @@ def load() -> None:
 def resolve(host: str | None) -> Host:
     """The Host for a label, or the default (first entry) when host is None.
 
-    Raises HostGuardError naming the configured labels for an unknown label - a refusal the caller
-    is meant to read, since a resource read reaches no host guard and this is the only place a typo
-    can be named.
+    Raises HostGuardError naming the configured labels for an unknown label: a refusal the caller is meant to read.
 
     Args:
         host: the host label, or None for the default
@@ -547,10 +544,7 @@ def resolve(host: str | None) -> Host:
     try:
         return _registry[host]
     except KeyError:
-        # HostGuardError, not KeyError: a resource read never passes through `_enforce_host_guard`,
-        # so on a host-qualified URI this is the only place a typo can be named. As a bare KeyError
-        # its careful wording was withheld and the client got "Error creating resource from
-        # template" instead.
+        # HostGuardError, not KeyError, whose text would be withheld from the client as a fault here.
         raise HostGuardError(f"unknown host {host!r}; configured hosts: {labels()}") from None
 
 

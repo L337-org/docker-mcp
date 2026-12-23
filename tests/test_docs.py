@@ -207,8 +207,8 @@ def test_advertised_tool_descriptions_are_plain_ascii():
 
 def test_the_ascii_check_reads_distinct_real_descriptions():
     # Guards the check above rather than the code it checks. A first attempt at this measurement
-    # walked `_tool_registry`, which maps to the `@tool()` wrapper, so every tool reported the
-    # decorator's own 95-character docstring: 164 tools, one string, and the check would have passed
+    # walked `_tool_registry`, which held each tool's wrapper, so every tool reported the
+    # wrapper's own 95-character docstring: 164 tools, one string, and the check would have passed
     # no matter what the tools actually said. Distinctness is what makes that failure visible.
     descriptions = [t.description or "" for t in asyncio.run(mcp.list_tools())]
     assert len(descriptions) > 100
