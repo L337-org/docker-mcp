@@ -42,7 +42,8 @@ Set these in the plugin's settings in Claude Code (`/plugin`).  All are optional
 - **Disable destructive tools**: register everything except removals, prunes and kills.
 - **Disabled domains**: a comma-separated list of tool domains to drop, such as `swarm,scout`.
 - **Redact credentials**: replace credentials in everything the server returns with
-  `[REDACTED:...]` markers, on every host; `(redact)` after an endpoint does it for that host alone.
+  `[REDACTED:...]` markers, on every host.  On by default; turn it off to redact only the hosts with
+  `(redact)` after their endpoint, or none.
   **This reduces accidental exposure only.  It is not access control**, and an agent that can run
   commands in a container can still read a credential.  Use it with read-only mode, and read
   [REDACTION.md](https://github.com/L337-org/docker-mcp/blob/main/REDACTION.md) first.

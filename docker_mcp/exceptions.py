@@ -5,10 +5,10 @@ guard without importing `docker_mcp.tools` - a circular import at tool-registrat
 `_env.py` and `_hosts.py`.
 
 The split that matters is anticipated versus not. The MCP SDK decides what a failure tells the
-client purely by exception type: a `ToolError`/`ResourceError` keeps its message, and anything else
+client purely by exception type: a `ToolError` keeps its message, and anything else
 is reported as `Error executing tool <name>` with the original text withheld and a traceback logged
-at ERROR. `server.py`'s registrars translate the types here into the SDK's, so a failure the caller
-can act on arrives with its wording intact, and a bug in this server stays a crash.
+at ERROR. `docker_mcp/_call.py` words the types here for the client and raises the SDK's, so a failure the
+caller can act on arrives with its text, and a bug in this server is reported as one, by its type alone.
 
 Raise one of these for a refusal, an invalid argument, or a diagnostic naming what to do about it.
 Leave a bare `RuntimeError`/`ValueError` where the failure means this server is broken or in a state
@@ -22,7 +22,7 @@ class DockerMcpError(Exception):
     """Base for every failure this server raises deliberately.
 
     Catching this catches an anticipated failure and nothing else, which is what makes the
-    translation in `server.py` safe to apply at one chokepoint.
+    wording in `_call.py` safe to apply at one chokepoint.
     """
 
 
@@ -31,7 +31,7 @@ class ToolInputError(DockerMcpError):
 
     Unknown, malformed, out of range, or a required combination not supplied.
 
-    Includes a daemon `NotFound`, which `_LIBRARY_FAILURES` maps here: the caller named a Docker
+    Includes a daemon `NotFound`, which `LIBRARY_FAILURES` maps here: the caller named a Docker
     object the daemon does not have - a container, image, network, volume, plugin, service or any
     other type docker-py reports this way - and the remedy is a different argument. A daemon
     rejection belongs here rather than being left to carry its own error, because the SDK withholds
@@ -52,8 +52,8 @@ class ToolRefusalError(DockerMcpError):
 class HostGuardError(ToolRefusalError):
     """A call refused by the host guard.
 
-    An unknown host label, a write to a host marked `(ro)`, a destructive call to one marked
-    `(nd)`, or a write that named no host in multi-host mode.
+    An unknown host label, a write to a host marked `(ro)`, or a destructive call to one marked `(nd)`.  A
+    write that names no host is a `ToolInputError`, which naming one corrects.
     """
 
 

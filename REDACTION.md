@@ -7,13 +7,14 @@ container (`container_exec`, `compose_exec`) can print a credential in a form no
 Run it with `DOCKER_MCP_SERVER_READONLY`, or mark a redacted host `(ro,redact)`, which removes those
 routes.
 
-## Turning it on
+## Turning it on or off
 
-Redaction is off by default.  There are two ways to turn it on, and they combine.
+Redaction is on by default, for every host.  There are two ways to change that.
 
-- **Every host:** `DOCKER_MCP_SERVER_REDACT=1` (also `true`, `yes` or `on`).
+- **Not every host:** `DOCKER_MCP_SERVER_REDACT=0` (also `false`, `no` or `off`).  Every credential in what a
+  host returns then reaches the agent, and whoever runs its model, as it is, unless the host is marked `redact`.
 - **Chosen hosts:** the `redact` option on a host in `DOCKER_MCP_SERVER_HOSTS`, so that a production
-  daemon is redacted while a local one stays unfiltered:
+  daemon is redacted while a local one stays unfiltered.  Marking any host leaves the others unredacted:
 
   ```text
   DOCKER_MCP_SERVER_HOSTS=dev=local, prod=ssh://ops@prod.example.com(ro,redact)
@@ -26,7 +27,15 @@ Redaction is off by default.  There are two ways to turn it on, and they combine
   `(ro,redact,tls=/etc/docker/prod)`.  A malformed bracket, such as `(ro,)` or one that is never
   closed, stops the server at startup with an error naming the host.
 
-With the global switch on, every host is redacted whatever its own options say.
+With `DOCKER_MCP_SERVER_REDACT=1` (also `true`, `yes` or `on`), every host is redacted whatever its own
+options say.  With `0`, only the hosts marked `redact` are.  Any other value stops the server at startup
+rather than leave it to guess.  The startup log names each host that is not redacted.
+
+The server's own log is redacted too while any host is, whatever the message is about: an error can quote
+what Docker sent.
+
+The Claude Desktop extension and the Claude plugin have their own setting for this, on by default, and it
+covers every host: turn it off to redact only the hosts marked `redact`.
 
 ## Which names are treated as credentials
 
@@ -37,9 +46,11 @@ service environments and in Compose `.env` files.  The built-in patterns are cas
 `*KEY*`, `*CERT*` and `*CREDENTIAL*`.
 
 Some names those patterns match are left alone by default, because what they hold is public: public
-keys, and the signing-key fingerprints official images publish under `GPG_KEY`:
+keys, the name of a Traefik certificate resolver, and the signing-key fingerprints official images
+publish under `GPG_KEY`:
 
-`*PUBLIC_KEY`, `*PUBKEY`, `*_PUB_KEY`, `GPG_KEY` and `GPG_KEYS`.
+`*PUBLIC_KEY`, `*PUBKEY`, `*_PUB_KEY`, `GPG_KEY`, `GPG_KEYS` and
+`*CERTRESOLVER`.
 
 A value that is an absolute path, such as `SSL_CERT_FILE=/etc/ssl/cert.pem` or
 `POSTGRES_PASSWORD_FILE=/run/secrets/db`, is not treated as a credential either: it says where one is.
@@ -66,9 +77,8 @@ at startup and changes nothing.
 
 ## Where redaction applies
 
-Every tool result, every resource body and every error message from a redacted host is redacted.  Each
-call is judged by the host it reaches: a tool by its `host` argument, or the default host when it names
-none; a resource by the host in its URI, or the default host for the forms without one.
+Every tool result and every error message from a redacted host is redacted.  Each call is judged by the
+host it reaches: the one in its `host` argument, or the default host when it names none.
 
 - **Output from a host that is not redacted is never redacted**, even where it contains a value read
   from a redacted host.  Redacting it would tell an agent that a credential it can read in full on one
@@ -121,7 +131,9 @@ Two things are replaced, wherever they appear in a redacted host's output, dict 
   access key IDs and JWTs; `Authorization`, `Proxy-Authorization`, cookie and API-key header values;
   passwords in a URL's user info or a connection string; the value assigned to a credential name, when
   it is 8 or more characters and looks random; the value after a credential-named command-line flag,
-  such as `--password`, whatever it looks like, including where Docker reports a command as a list; and
+  such as `--password`, whatever it looks like, including where Docker reports a command as a list; the
+  value of a label, an annotation or a volume, network or log driver option with a credential name,
+  whatever it looks like, unless it is `true`, `false` or an absolute path; and
   any other run of 32 or more base64 characters that looks random, except the body of an OpenSSH
   public key and the inside of a PEM public key or certificate block, which are public.  Where two of
   these overlap, the whole of both is replaced as one.  Hex alone is never treated as a credential by
@@ -165,6 +177,8 @@ and `system_events`), and a Swarm service's environment.
   chance, more often the shorter it is;
 - anything transformed before it is printed: split, reversed, encrypted, hashed, or encoded some way
   not listed above.  Hashes are not matched at all;
+- a word-like password in labels Docker gives as one line of text, `name=value,name=value`, as `docker
+  compose ps` does, until it has been seen in the label itself;
 - a value under a name the patterns do not reach.  `PASS` is matched only as a whole word, on its own or
   after an underscore, so `DBPASS` or `SMTPPASS` is not a credential name; add such a name to
   `DOCKER_MCP_SERVER_REDACT_NAMES`.
@@ -173,6 +187,9 @@ and `system_events`), and a Swarm service's environment.
 
 - a value under a name the patterns match that is not a credential, such as a sort key in `SORT_KEY`.
   `!SORT_KEY` in `DOCKER_MCP_SERVER_REDACT_NAMES` excludes a name like that;
+- a label or driver option that is not a credential but whose name says it is, such as
+  `com.example.sort-key=name`.  It is remembered too, so `name` is replaced wherever it stands alone;
+  `!COM_EXAMPLE_SORT_KEY` excludes it, with an underscore for each dot and hyphen;
 - a long random-looking value that is not a credential, such as a subresource-integrity hash, by its
   shape;
 - the value after a flag whose name matches a credential pattern but which carries no credential, such
@@ -341,8 +358,8 @@ every call to a redacted host is refused with an error suggesting a restart; it 
 
 The server warns:
 
-- for each redacted host that is neither marked `ro` nor covered by `DOCKER_MCP_SERVER_READONLY`,
-  whether it is redacted by its own option or by `DOCKER_MCP_SERVER_REDACT`.  On such a host exec and
+- for each host marked `redact` that is neither marked `ro` nor covered by `DOCKER_MCP_SERVER_READONLY`.
+  Redaction that covers every host is the default, so it does not warn.  On a host that accepts writes exec and
   the tools that write daemon data to files stay available, and either can show an agent a credential
   that redaction cannot catch;
 - when `DOCKER_MCP_SERVER_REDACT_NAMES` is set but redaction is on for no host.

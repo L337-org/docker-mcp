@@ -35,7 +35,7 @@ dependencies = [
     # mcp.server.fastmcp.FastMCP surface this used to import). Floor 2.4.1, the release this is built
     # on: from 2.4 the SDK renders a result as compact JSON, as compact_json does, so one that falls
     # back to the SDK's rendering looks like the rest (tests/test_json_text.py compares the two). The
-    # registrars need 2.1.0 on their own account: from there a deliberate ToolError/ResourceError keeps
+    # failure wording needs 2.1.0 on its own account: from there a deliberate ToolError keeps
     # its wording, where 2.0.0 flattened it. No upper cap: there's no known 3.x incompatibility to guard
     # against, and two guards in tests/test_pyproject_pins.py fail CI the day an installed mcp stops
     # providing the import path or the error classification the code relies on.
@@ -112,18 +112,15 @@ convention = "google"
 # then be paid for on every session that loads the surface. So a tool documents what its
 # arguments mean and leaves their types to the schema.
 #
-# Prompts and resources are deliberately absent, for two different reasons. A prompt takes its
-# description from `@prompt(description=...)`, so its docstring reaches no client. A resource's
-# docstring *is* advertised, as its description, but a resource advertises no parameter schema, so
-# there is no duplication to avoid. That is the whole basis of the exemption, so it does not
-# apply. Their docstrings still cost wire bytes: see tests/test_surface_budget.py.
+# Prompts are deliberately absent. A prompt takes its description from `@prompt(description=...)`, so its
+# docstring reaches no client.
 #
 # Fully-qualified paths through the module the decorator is imported FROM, which is what ruff
 # matches - not the bare name the call site uses. tests/test_server.py checks that each
 # path here resolves, so a rename cannot silently pull the advertised descriptions
 # into rules that are wrong for them, and neither dead entry can come back.
 ignore-decorators = [
-    "docker_mcp.server.tool",
+    "docker_mcp._actions.action",
 ]
 
 [tool.ruff.lint.per-file-ignores]

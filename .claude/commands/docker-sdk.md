@@ -44,7 +44,7 @@ The project structure maps SDK domains to tool files one-to-one:
 | `docker_mcp/backend/services.py` | `tests/test_services.py` | Swarm Services |
 | `docker_mcp/backend/swarm.py` | `tests/test_swarm.py` | Swarm |
 
-Read each `docker_mcp/backend/*.py` file and list every public function that `TOOL_CATEGORIES` in `docker_mcp/server.py` names, and the `docker` module methods it calls.
+Read each `docker_mcp/backend/*.py` file and list every public function that `OPERATIONS` in `docker_mcp/_operations.py` names, and the `docker` module methods it calls.
 
 The CLI-backed modules shell out to `docker` through `docker_mcp/backend/_cli.py:run_docker`; find them by grepping `docker_mcp/backend/*.py` for `run_docker` rather than from a list (skipping `_cli.py` and `_ssh_proxy.py`, which are the machinery itself), and record the CLI command each tool runs. For each one, check whether a first-party Python API now covers the operation: docker-py, or any other Python package Docker publishes (look in the `docker` GitHub organisation and on PyPI for one covering the features those tools shell out for). Enumerate docker-py's public modules from the source at the release being checked, not from the rendered docs fetched in Step 1, and where the rendered docs have no page for a module, read its source. Read [architecture/cli-shell-out.md](../../architecture/cli-shell-out.md) before judging a candidate: moving a tool off the CLI also moves it off the SSH remote-exec fallback and file staging.
 
@@ -81,7 +81,7 @@ Before any code you write in this session uses a `docker` module method:
 
 ## Structural rules (enforce these when writing code)
 
-- Nothing in `docker_mcp/backend/` imports `docker_mcp.server`, `docker_mcp.tools` or `mcp`; tools are registered in `docker_mcp/tools/` with `@tool()` from `docker_mcp.server`
+- Nothing in `docker_mcp/backend/` imports `docker_mcp.server`, `docker_mcp.tools` or `mcp`; tools are registered in `docker_mcp/tools/` with `register` from `docker_mcp.server`
 - New functionality goes in the existing `docker_mcp/backend/<domain>.py` file that matches the SDK domain
 - If a new `docker_mcp/backend/<file>.py` is ever created, it must have a matching `tests/test_<file>.py`
 

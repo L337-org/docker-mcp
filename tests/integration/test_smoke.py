@@ -50,7 +50,8 @@ def test_df_returns_totals_per_category_and_items_only_with_verbose():
     for totals in payload.values():
         assert set(totals) == {"ActiveCount", "TotalCount", "TotalSize", "Reclaimable"}
     verbose = system_df(verbose=True)
-    assert all(len(verbose[category]["Items"]) == payload[category]["TotalCount"] for category in payload)
+    # Within the one reply, as anything else using the daemon may change the counts between two.
+    assert all(len(found["Items"]) == found["TotalCount"] for found in verbose.values())
 
 
 def test_df_totals_derived_from_a_pre_v152_reply_agree_with_the_daemons_own():
@@ -66,8 +67,14 @@ def test_df_totals_derived_from_a_pre_v152_reply_agree_with_the_daemons_own():
     with closing(_from_env_no_context()) as client, closing(_from_env_no_context(version="1.51")) as legacy:
         if version.parse(client.version()["ApiVersion"]) < version.parse("1.52"):
             pytest.skip("the daemon predates API v1.52, so it reports no totals of its own to compare with")
-        own = _summarise_df(client.df(), verbose=False)
-        derived = _summarise_df(legacy.df(), verbose=False)
+        # Two replies compare only if nothing else using the daemon changed it between them.
+        for _ in range(20):
+            own = _summarise_df(client.df(), verbose=False)
+            derived = _summarise_df(legacy.df(), verbose=False)
+            if own == _summarise_df(client.df(), verbose=False):
+                break
+        else:
+            pytest.fail("the daemon was never still for long enough to compare two replies")
     for category in ("Images", "Containers", "Volumes"):
         assert derived[category] == own[category], category
     assert derived["BuildCache"]["Reclaimable"] == own["BuildCache"]["Reclaimable"]
@@ -75,7 +82,7 @@ def test_df_totals_derived_from_a_pre_v152_reply_agree_with_the_daemons_own():
 
 
 def test_list_containers_returns_list():
-    assert isinstance(container_list(all=True), list)
+    assert isinstance(container_list(), list)
 
 
 def test_list_images_returns_list():

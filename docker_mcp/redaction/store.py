@@ -19,7 +19,8 @@ from dataclasses import dataclass
 from docker_mcp.exceptions import RedactionBudgetError
 from docker_mcp.redaction import forms
 
-logger = logging.getLogger("docker_mcp.redaction")
+# Its own, as `redaction/logs.py` leaves this module's messages as they are: they must hold no value.
+logger = logging.getLogger("docker_mcp.redaction.store")
 
 # --- limits ----------------------------------------------------------------------------------------
 

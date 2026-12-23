@@ -8,10 +8,6 @@ tool needs to return a result like that anyway, none of them specific to Scout:
 - `run_docker_to_file` runs a command that writes its output to a file, locally or over the remote-exec
   fallback, and returns the file's bytes.  The file lives in a private temporary directory that is removed
   before the call returns, so nothing persists on disk.
-- `redact_for_host` redacts a copy of a value the way the redaction wire will, so a tool can filter and
-  page by what the client will actually see.  Only the copy is redacted: the tool returns the original and
-  the wire redacts it on the way out, as it does every result, so the wire stays the one place that
-  decides what the client receives.
 - `matches` and `keep_matching` are the search filters: case-insensitive substring matches against one or
   more fields of each item, judged on its redacted copy.
 - `first_page` and `next_page` page a list of items to `PAGE_BUDGET_CHARS` of serialised result.  When the
@@ -32,7 +28,6 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from docker_mcp import _hosts
 from docker_mcp._json_text import compact_json
 from docker_mcp.backend._cli import (
     CliResult,
@@ -42,7 +37,8 @@ from docker_mcp.backend._cli import (
     run_in_session,
     should_remote_exec,
 )
-from docker_mcp.exceptions import ToolInputError, ToolRefusalError
+from docker_mcp.exceptions import ToolInputError
+from docker_mcp.redaction.wire import redact_arrival
 
 # Well under the largest text result a client shows inline rather than setting aside (Claude Code's limit
 # is a character count, which is why this is one), leaving room for redaction markers the wire may add.
@@ -106,12 +102,12 @@ def _check_size(size: int | None, args: Sequence[str]) -> bool:
         bool: True when there is a file to read
 
     Raises:
-        ToolRefusalError: the file is larger than `MAX_OUTPUT_FILE_BYTES`
+        ToolInputError: the file is larger than `MAX_OUTPUT_FILE_BYTES`
     """
     if size is None:
         return False
     if size > MAX_OUTPUT_FILE_BYTES:
-        raise ToolRefusalError(
+        raise ToolInputError(
             f"`docker {' '.join(a for a in args if a != OUTPUT_PATH)}` wrote {size // (1024 * 1024)} MiB of output, "
             f"past this server's limit of {MAX_OUTPUT_FILE_BYTES // (1024 * 1024)} MiB for parsing it; narrow "
             "the request (a platform, for example) or run the command with the docker CLI directly."
@@ -149,7 +145,7 @@ def run_docker_to_file(  # noqa: DOC502
         FileCapture: the command's result and the file's bytes, which are None when it wrote no file
 
     Raises:
-        ToolRefusalError: the file is larger than `MAX_OUTPUT_FILE_BYTES`
+        ToolInputError: the file is larger than `MAX_OUTPUT_FILE_BYTES`
         CapabilityError: the CLI or plugin is missing and there is no remote host to run it on
     """
     if should_remote_exec(host, plugin=plugin):
@@ -168,34 +164,6 @@ def run_docker_to_file(  # noqa: DOC502
         wrote = result.returncode == 0 and _check_size(_local_size(local_file), args)
         content = local_file.read_bytes() if wrote else None
     return FileCapture(result=result, content=content)
-
-
-# --- redaction --------------------------------------------------------------------------------------
-
-
-def redact_for_host(value: Any, host: str | None) -> Any:
-    """A redacted copy of a value, as the redaction wire will redact it for a result from this host.
-
-    For a tool that filters or pages its output: doing either by the unredacted value would let a filter
-    match text the client never sees, and size pages by text the wire then changes.  The wire has already
-    refreshed the host's harvest before the tool runs, so this uses the same values it will.  Return the
-    original, not this copy: the wire redacts the result on its way out, as it does every result.
-
-    Args:
-        value: the data to redact: a string, dict or list, nested to any depth
-        host: the host label the call targets, or None for the default host
-
-    Returns:
-        Any: a copy with credentials replaced by markers on a redacted host, else the value itself
-    """
-    # Imported here: docker_mcp.redaction imports the back end, so at the top this could be circular.
-    from docker_mcp.redaction import settings
-    from docker_mcp.redaction.wire import REDACTOR
-
-    label = _hosts.resolve(host).label
-    if not settings.host_redacted(label):
-        return value
-    return REDACTOR.redact(value, label)
 
 
 # --- search filters ---------------------------------------------------------------------------------
@@ -235,7 +203,7 @@ def keep_matching[T](items: Sequence[T], filters: Sequence[Filter[T]], *, host: 
     active = [(needle, values) for needle, values in filters if needle is not None]
     if not active:
         return list(items)
-    seen = redact_for_host(list(items), host)
+    seen = redact_arrival(list(items), host)
     return [
         item for item, copy in zip(items, seen, strict=True) if all(matches(n, values(copy)) for n, values in active)
     ]
@@ -253,6 +221,9 @@ class _Stored:
     lengths: list[int]
     size: int
     last_read: float = field(default=0.0)
+    limit: int | None = None
+    from_end: bool = False
+    budget: int = PAGE_BUDGET_CHARS
 
 
 class ResultStore:
@@ -296,10 +267,10 @@ class ResultStore:
             str: the result's identifier, for a cursor
 
         Raises:
-            ToolRefusalError: the result alone is larger than the cap
+            ToolInputError: the result alone is larger than the cap
         """
         if stored.size > self._cap:
-            raise ToolRefusalError(
+            raise ToolInputError(
                 f"This result is too large to page: {stored.size} characters, past the limit of {self._cap} for "
                 "results held between calls. Narrow it with the tool's filters."
             )
@@ -336,7 +307,7 @@ class ResultStore:
             stored = self._results.get(key)
             if stored is None:
                 raise ToolInputError(
-                    f"The cursor {key!r} has expired or is unknown: results are kept for "
+                    f"The cursor has expired or is unknown: results are kept for "
                     f"{self._idle // 60:.0f} minutes after their last page was read, and less when many are "
                     "held. Repeat the call without `cursor` to start again."
                 )
@@ -426,9 +397,9 @@ def first_page(  # noqa: DOC502 - the refusal is raised by ResultStore.put
         dict: the first page
 
     Raises:
-        ToolRefusalError: the result does not fit one page and is too large to keep
+        ToolInputError: the result does not fit one page and is too large to keep
     """
-    shown_header, shown_items = redact_for_host([header, items], host)
+    shown_header, shown_items = redact_arrival(header, host), redact_arrival(items, host)
     lengths = [len(compact_json(item)) for item in shown_items]
     stored = _Stored(
         call=call,
@@ -480,3 +451,109 @@ def next_page(call: str, cursor: str, *, store: ResultStore | None = None) -> di
         raise ToolInputError(f"{cursor!r} is not a cursor this server issued: pass a `next_cursor` value unchanged.")
     offset = int(offset_text)
     return _page(stored, offset, key)
+
+
+# --- rows of a grouped tool's result --------------------------------------------------------------------
+
+
+def _rows(stored: _Stored, name: str, at: int, key: str | None) -> dict[str, Any]:
+    """One page of rows, saying how many there are only when it is not all of them.
+
+    Args:
+        stored: the result
+        name: the key its rows go under
+        at: the row the page starts from, or ends before when paged from the end
+        key: the stored result's identifier, or None before it is stored
+
+    Returns:
+        dict: the page
+    """
+    total = len(stored.items)
+    start = end = at
+    used, most = stored.reserve, stored.limit or total
+    while end - start < most and (start > 0 if stored.from_end else end < total):
+        used += stored.lengths[start - 1 if stored.from_end else end] + 1
+        # A row larger than a page is still returned, alone, so paging always ends.
+        if end > start and used > stored.budget:
+            break
+        if stored.from_end:
+            start -= 1
+        else:
+            end += 1
+    page = {**stored.header, name: stored.items[start:end]}
+    if end - start < total:
+        page["total"] = total
+    onward, more = (start, start > 0) if stored.from_end else (end, end < total)
+    if more:
+        page["next_cursor"] = f"{key or ''}{_CURSOR_SEPARATOR}{onward}"
+    return page
+
+
+def first_rows(  # noqa: DOC502 - the refusal is raised by ResultStore.put
+    call: str,
+    header: dict[str, Any],
+    rows: list[Any],
+    *,
+    name: str,
+    limit: int | None = None,
+    from_end: bool = False,
+    budget: int = PAGE_BUDGET_CHARS,
+    store: ResultStore | None = None,
+) -> dict[str, Any]:
+    """The first page of a grouped tool's rows, keeping them for later pages when they do not fit.
+
+    Args:
+        call: the call's identity, from `call_identity`
+        header: the rest of the result, repeated on every page
+        rows: every row, as the client will see it: searched and redacted
+        name: the key the rows go under
+        limit: the most rows on a page, or None for as many as fit
+        from_end: start with the last rows and page towards the first
+        budget: the most characters of JSON on a page
+        store: where to keep the rows; `RESULTS` when None
+
+    Returns:
+        dict: the page, with `total` when it is not every row and `next_cursor` when more follow
+
+    Raises:
+        ToolInputError: the rows do not fit one page and are too large to keep
+    """
+    lengths = [len(compact_json(row)) for row in rows]
+    stored = _Stored(
+        call=call,
+        header=header,
+        reserve=_reserve(header, len(rows)),
+        items=rows,
+        lengths=lengths,
+        size=sum(lengths),
+        limit=limit,
+        from_end=from_end,
+        budget=budget,
+    )
+    at = len(rows) if from_end else 0
+    page = _rows(stored, name, at, None)
+    if "next_cursor" not in page:
+        return page
+    return _rows(stored, name, at, (store or RESULTS).put(stored))
+
+
+def next_rows(call: str, cursor: str, *, name: str, store: ResultStore | None = None) -> dict[str, Any]:
+    """The page of rows a cursor from `first_rows` or an earlier `next_rows` names.
+
+    Args:
+        call: the call's identity, which must match the call that started the result
+        cursor: the `next_cursor` of the previous page
+        name: the key the rows go under
+        store: where the rows are kept; `RESULTS` when None
+
+    Returns:
+        dict: the page
+
+    Raises:
+        ToolInputError: the cursor is malformed, expired or unknown, or was issued for different arguments
+    """
+    key, _, at = cursor.rpartition(_CURSOR_SEPARATOR)
+    stored = (store or RESULTS).get(key, call) if key and at.isascii() and at.isdigit() else None
+    if stored is None or not 0 <= int(at) <= len(stored.items):
+        raise ToolInputError("`cursor` is not one this server issued: pass a `next_cursor` value unchanged.")
+    return _rows(stored, name, int(at), key)

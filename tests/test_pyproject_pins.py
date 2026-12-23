@@ -79,7 +79,7 @@ def test_the_declared_mcp_floor_excludes_the_releases_that_withhold_a_refusal_re
 
     assert hasattr(mcp_exceptions, "UnexpectedToolError"), (
         "the installed mcp no longer defines UnexpectedToolError, so it may no longer classify a "
-        "failure by type - revisit _translate_failures in server.py and the declared floor"
+        "failure by type - revisit docker_mcp/_call.py and the declared floor"
     )
     assert issubclass(mcp_exceptions.UnexpectedToolError, mcp_exceptions.ToolError), (
         "UnexpectedToolError no longer subclasses ToolError, so `except ToolError` around a call no "

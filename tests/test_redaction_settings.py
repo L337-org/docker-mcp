@@ -89,9 +89,10 @@ def test_the_built_in_patterns_leave_ordinary_names_alone(name):
 
 
 @pytest.mark.parametrize(
-    "name", ["SSH_PUBLIC_KEY", "JWT_PUBLIC_KEY", "DEPLOY_PUBKEY", "SIGNING_PUB_KEY", "GPG_KEY", "gpg_keys"]
+    "name",
+    ["SSH_PUBLIC_KEY", "JWT_PUBLIC_KEY", "DEPLOY_PUBKEY", "SIGNING_PUB_KEY", "GPG_KEY", "gpg_keys", "TLS_CERTRESOLVER"],
 )
-def test_public_keys_are_left_alone_by_default(name):
+def test_names_whose_values_are_public_are_left_alone_by_default(name):
     assert not NameRules().matches(name)
 
 
@@ -153,11 +154,41 @@ def test_load_pins_the_switch_and_the_names(monkeypatch):
     assert settings.names().added == ("UPSTREAM_*",)
 
 
-@pytest.mark.parametrize("value", ["0", "", "no", "off"])
-def test_the_switch_is_off_unless_set_truthy(monkeypatch, value):
+@pytest.mark.parametrize("default", [True, False])
+@pytest.mark.parametrize(("value", "expected"), [("0", False), ("No", False), (" off ", False), ("ON", True)])
+def test_a_switch_that_is_set_wins_over_the_default(monkeypatch, default, value, expected):
+    monkeypatch.setattr(settings, "REDACT_BY_DEFAULT", default)
     monkeypatch.setenv(settings.REDACT_VAR, value)
     settings.load()
-    assert settings.enabled_globally() is False
+    assert settings.enabled_globally() is expected
+
+
+@pytest.mark.parametrize("default", [True, False])
+@pytest.mark.parametrize("value", [None, "", " "])
+def test_an_unset_switch_follows_the_one_default(monkeypatch, default, value):
+    monkeypatch.setattr(settings, "REDACT_BY_DEFAULT", default)
+    if value is not None:
+        monkeypatch.setenv(settings.REDACT_VAR, value)
+    settings.load()
+    assert settings.enabled_globally() is default
+
+
+@pytest.mark.parametrize("default", [True, False])
+def test_marking_one_host_leaves_the_others_as_they_were(monkeypatch, default):
+    monkeypatch.setattr(settings, "REDACT_BY_DEFAULT", default)
+    _hosts(monkeypatch, "dev=ssh://dev, prod=ssh://prod(redact)")
+    settings.load()
+    assert settings.redacted_hosts() == ["prod"]
+
+
+def test_load_exits_on_a_switch_it_cannot_read_rather_than_guessing(monkeypatch, capsys):
+    monkeypatch.setenv(settings.REDACT_VAR, "ture")
+    with pytest.raises(SystemExit) as caught:
+        settings.load()
+    assert caught.value.code == 1
+    err = capsys.readouterr().err
+    assert err.startswith(f"docker-mcp-server: invalid {settings.REDACT_VAR} - it must be one of")
+    assert "ture" not in err
 
 
 def test_load_exits_on_a_malformed_names_setting_without_printing_the_value(monkeypatch, capsys):
@@ -173,7 +204,7 @@ def test_load_exits_on_a_malformed_names_setting_without_printing_the_value(monk
 # --- which hosts are redacted --------------------------------------------------------------------
 
 
-def test_nothing_is_redacted_by_default():
+def test_nothing_is_redacted_with_the_switch_off_and_no_host_marked():
     assert settings.redacted_hosts() == []
     assert settings.any_redacted() is False
     assert settings.host_redacted("prod") is False
@@ -212,6 +243,7 @@ def test_no_warning_when_nothing_is_configured():
 def test_the_global_switch_without_readonly_warns_for_each_host_that_is_not_ro(monkeypatch):
     _hosts(monkeypatch, "dev=ssh://dev, prod=ssh://prod(ro), stage=ssh://stage")
     monkeypatch.setattr(settings, "_global", True)
+    monkeypatch.setattr(settings, "REDACT_BY_DEFAULT", False)
     warnings = settings.startup_warnings(readonly=False)
     assert [w.split(" is redacted")[0] for w in warnings] == ["host 'dev'", "host 'stage'"]
     assert all("Mark it (ro,redact) or set DOCKER_MCP_SERVER_READONLY=1" in w for w in warnings)
@@ -222,10 +254,30 @@ def test_the_global_switch_does_not_warn_when_every_host_is_ro(monkeypatch):
     # Exec and the file-writing tools are writes, so per-host ro removes them as READONLY does.
     _hosts(monkeypatch, "dev=ssh://dev(ro), prod=ssh://prod(ro)")
     monkeypatch.setattr(settings, "_global", True)
+    monkeypatch.setattr(settings, "REDACT_BY_DEFAULT", False)
     assert settings.startup_warnings(readonly=False) == []
 
 
+def test_redaction_on_every_host_does_not_warn_when_that_is_the_default(monkeypatch):
+    monkeypatch.setattr(settings, "REDACT_BY_DEFAULT", True)
+    monkeypatch.setattr(settings, "_global", True)
+    assert settings.startup_warnings(readonly=False) == []
+
+
+def test_the_startup_log_names_the_hosts_left_unredacted(monkeypatch):
+    monkeypatch.setattr(settings, "REDACT_BY_DEFAULT", True)
+    _hosts(monkeypatch, "dev=ssh://dev, prod=ssh://prod(redact)")
+    [notice] = settings.unredacted_notice()
+    assert "off for 'dev':" in notice and "prod" not in notice
+    monkeypatch.setattr(settings, "_global", True)
+    assert settings.unredacted_notice() == []
+    monkeypatch.setattr(settings, "_global", False)
+    monkeypatch.setattr(settings, "REDACT_BY_DEFAULT", False)
+    assert settings.unredacted_notice() == []
+
+
 def test_the_global_switch_with_readonly_does_not_warn(monkeypatch):
+    monkeypatch.setattr(settings, "REDACT_BY_DEFAULT", False)
     monkeypatch.setattr(settings, "_global", True)
     assert settings.startup_warnings(readonly=True) == []
 

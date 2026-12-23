@@ -11,11 +11,18 @@ from dataclasses import dataclass
 from typing import Any, NoReturn
 
 from docker_mcp import _hosts
-from docker_mcp._env import env_flag, read_env
+from docker_mcp._env import read_env
 from docker_mcp.exceptions import RedactionConfigError
 
 REDACT_VAR = "DOCKER_MCP_SERVER_REDACT"
 NAMES_VAR = "DOCKER_MCP_SERVER_REDACT_NAMES"
+
+# Whether every host is redacted when the operator has not said.  The one place the default is decided: the
+# extension and the plugin always send their own setting, whose default a test holds to this.
+REDACT_BY_DEFAULT = True
+
+_ON = frozenset({"1", "true", "yes", "on"})
+_OFF = frozenset({"0", "false", "no", "off"})
 
 # Variable names whose values are harvested as credentials, as case-insensitive globs.  Kept to the
 # words a credential is usually named with: every pattern here costs false replacements wherever a
@@ -39,16 +46,18 @@ BUILTIN_NAME_PATTERNS: tuple[str, ...] = (
 )
 
 # Variable names never harvested, though a pattern above matches them, because what they hold is public:
-# a public key, and the signing-key fingerprints official images publish in `GPG_KEY` (`*KEY*` matched
-# them).  Anchored at the end, and exact names for GPG, so a credential word after the public-key one
-# (`GPG_KEY_PASSPHRASE`, `SIGNING_PUB_KEY_PASSWORD`) is still harvested.  A name the names setting adds
-# outright still overrides these, and its `!` entries add to them.
+# a public key, the signing-key fingerprints official images publish in `GPG_KEY` (`*KEY*` matched them),
+# and the name of a Traefik certificate resolver, a label many containers have.  Anchored at the end, and
+# exact names for GPG, so a credential word after the public-key one (`GPG_KEY_PASSPHRASE`,
+# `SIGNING_PUB_KEY_PASSWORD`) is still harvested.  A name the names setting adds outright still overrides
+# these, and its `!` entries add to them.
 BUILTIN_EXCLUDED_PATTERNS: tuple[str, ...] = (
     "*PUBLIC_KEY",
     "*PUBKEY",
     "*_PUB_KEY",
     "GPG_KEY",
     "GPG_KEYS",
+    "*CERTRESOLVER",
 )
 
 # A names entry: a variable name, optionally a glob, optionally preceded by `!`.  Deliberately narrow,
@@ -150,6 +159,26 @@ def parse_names(raw: str | None) -> NameRules:
     return NameRules(added=tuple(added), excluded=tuple(excluded))
 
 
+def parse_switch(raw: str | None) -> bool | None:
+    """Read the global switch's value.
+
+    Args:
+        raw: the DOCKER_MCP_SERVER_REDACT value, or None when unset
+
+    Returns:
+        bool or None: on or off, or None when the operator has not said
+
+    Raises:
+        RedactionConfigError: the value is neither, so what was wanted is not known
+    """
+    value = (raw or "").strip().lower()
+    if not value:
+        return None
+    if value not in _ON | _OFF:
+        raise RedactionConfigError(f"it must be one of {', '.join(sorted(_ON))} or {', '.join(sorted(_OFF))}")
+    return value in _ON
+
+
 # --- pinned module state + accessors -------------------------------------------------------------
 
 _global = False
@@ -161,14 +190,23 @@ def load() -> None:
     """Read the redaction settings and pin them.
 
     Call once at startup, after `_hosts.load()` and before the tool modules import.  A malformed value
-    prints one stderr line and exits non-zero: a misread names setting must never silently leave a
-    credential unharvested.
+    prints one stderr line and exits non-zero: a misread setting must never silently leave a credential
+    unredacted.
+
+    With the switch unset, a host marked `redact` means the operator chose which hosts are redacted, so the
+    others are left alone; otherwise `REDACT_BY_DEFAULT` applies.
 
     Raises:
         SystemExit: a setting is malformed, so the server must not start.
     """
     global _global, _names, _names_set
-    _global = env_flag(REDACT_VAR)
+    try:
+        switch = parse_switch(read_env(REDACT_VAR))
+    except RedactionConfigError as exc:
+        print(f"docker-mcp-server: invalid {REDACT_VAR} - {exc}", file=sys.stderr, flush=True)
+        raise SystemExit(1) from exc
+    chosen_by_host = any(host.redact for host in _hosts.registry().values())
+    _global = switch if switch is not None else REDACT_BY_DEFAULT and not chosen_by_host
     raw = read_env(NAMES_VAR)
     try:
         _names = parse_names(raw)
@@ -179,10 +217,10 @@ def load() -> None:
 
 
 def enabled_globally() -> bool:
-    """Whether DOCKER_MCP_SERVER_REDACT redacts every host.
+    """Whether every host is redacted, by DOCKER_MCP_SERVER_REDACT or by default.
 
     Returns:
-        bool: True when the global switch is on
+        bool: True when redaction is on for every host
     """
     return _global
 
@@ -252,9 +290,10 @@ def report() -> dict[str, Any]:
 def startup_warnings(*, readonly: bool) -> list[str]:
     """What the redaction settings leave weaker than they look, worded for the operator who set them.
 
-    Judged per redacted host: exec and the tools that write daemon data to files are writes, so a
-    host is covered if it is `ro` or READONLY is on, whether it is redacted by its own option or by
-    the global switch.
+    Judged per host marked `redact`.  Redaction of every host warns only while that is not the default: warning
+    every user of the default, or of the extension, which always sends the switch, would teach them to ignore
+    warnings.  Exec and the tools that write daemon data to files are writes, so a host is covered if it is `ro`
+    or READONLY is on.
 
     Args:
         readonly: whether DOCKER_MCP_SERVER_READONLY is on, which the recommended setup pairs with redaction
@@ -265,7 +304,8 @@ def startup_warnings(*, readonly: bool) -> list[str]:
     warnings: list[str] = []
     if not readonly:
         for label, host in _hosts.registry().items():
-            if redacts(host) and not host.read_only:
+            asked_for = host.redact or (_global and not REDACT_BY_DEFAULT)
+            if asked_for and not host.read_only:
                 warnings.append(
                     f"host {label!r} is redacted without ro or DOCKER_MCP_SERVER_READONLY: exec and the tools "
                     "that write daemon data to files stay available on it, and either can show an agent a "
@@ -278,3 +318,19 @@ def startup_warnings(*, readonly: bool) -> list[str]:
             "or mark a host redact in DOCKER_MCP_SERVER_HOSTS."
         )
     return warnings
+
+
+def unredacted_notice() -> list[str]:
+    """Which hosts are not redacted although redaction is on by default, for the startup log.
+
+    Kept apart from `startup_warnings`, which the agent is told about: leaving a host unredacted is the
+    operator's choice, not a mistake to raise with them each session.
+
+    Returns:
+        list: one sentence, or empty when every host is redacted or the default is off
+    """
+    open_hosts = [label for label, host in _hosts.registry().items() if not redacts(host)]
+    if not REDACT_BY_DEFAULT or not open_hosts:
+        return []
+    which = ", ".join(map(repr, open_hosts))
+    return [f"redaction is off for {which}: credentials in its output reach the agent and its model as they are."]

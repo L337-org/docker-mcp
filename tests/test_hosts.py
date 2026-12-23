@@ -469,3 +469,12 @@ def test_resolve_local_none_on_windows(monkeypatch):
 def test_resolve_local_none_when_nothing_exists(monkeypatch):
     monkeypatch.setattr(hosts.Path, "is_socket", lambda _self: False)
     assert hosts.resolve_local() is None
+
+
+@pytest.mark.parametrize(
+    "value", ["a=ftp://me:hunter2xyz@h", "a=ftp://me:hunter/2xyz@h, b=local", "ftp://me:hunter2xyz@h"]
+)
+def test_a_malformed_setting_is_quoted_without_the_password_in_it(value):
+    with pytest.raises(HostConfigError) as caught:
+        parse_registry(value)
+    assert "xyz" not in str(caught.value) and "://...@h" in str(caught.value)

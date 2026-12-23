@@ -1,21 +1,18 @@
 # integration tests for container tools that need a real daemon (and to actually run a container).
 # run with: uv run pytest -m integration
 
-import json
 import time
 import uuid
 
 import pytest
 
 from docker_mcp.backend.containers import (
-    _read_log_tail,
-    _read_stats_summary,
     container_exec,
+    container_inspect,
     container_list,
     container_logs,
     container_remove,
     container_run,
-    container_stats,
 )
 from docker_mcp.backend.system import _get_client, system_wait
 from tests.integration.conftest import fail_unless_environmental_error
@@ -83,63 +80,12 @@ def test_system_wait_container_log_match_real(log_emitting_container):
     assert result["detail"]["matched_line"] == "READY_MARKER"
 
 
-def test_run_container_stamps_provenance_and_managed_only_filters(healthy_container):
-    # The container started by the fixture should carry the managed label by default,
-    # and `managed_only=True` should be able to find it.
-    matched = container_list(all=True, managed_only=True)
-    target = next(c for c in matched if f"/{healthy_container}" in c["Names"])
-    assert target["Labels"]["docker-mcp-server.managed"] == "true"
-    assert target["Labels"]["docker-mcp-server.tool"] == "container_run"
-
-
-@pytest.fixture
-def container_with_env():
-    """Run a container carrying an environment entry, to tell the list entry from the inspect payload."""
-    name = f"dmcp-it-{uuid.uuid4().hex[:8]}"
-    value = uuid.uuid4().hex
-    try:
-        container_run("alpine:3", command=["sleep", "120"], name=name, environment={"DMCP_IT_MARKER": value})
-    except Exception as exc:  # noqa: BLE001 - narrowed below: only a named environmental cause skips
-        fail_unless_environmental_error(exc, what="starting the environment container")
-    yield name, value
-    container_remove(name, force=True)
-
-
-def test_container_list_returns_list_entries_by_default_and_inspect_payloads_with_verbose(container_with_env):
-    name, value = container_with_env
-    (entry,) = container_list(filters={"name": name})
-    # The daemon's list entry: `State` is a plain string and nothing from the container's config.
-    assert entry["State"] == "running"
-    assert f"/{name}" in entry["Names"]
-    assert "Config" not in entry
-    assert value not in json.dumps(entry)
-
-    (full,) = container_list(filters={"name": name}, verbose=True)
-    assert full["State"]["Status"] == "running"
-    assert f"DMCP_IT_MARKER={value}" in full["Config"]["Env"]
-    assert len(json.dumps(entry)) < len(json.dumps(full))
-
-
-def test_container_log_tail_and_stats_summary_against_real_container(healthy_container):
-    # The log tail is a string (the container may be quiet; just assert the type and no error).
-    assert isinstance(_read_log_tail(healthy_container), str)
-
-    # The computed summary comes back with the expected numeric keys.
-    stats = _read_stats_summary(healthy_container)
-    assert stats["container"] == healthy_container
-    for key in ("cpu_percent", "mem_used_mb", "mem_limit_mb", "mem_percent"):
-        assert isinstance(stats[key], (int, float))
-
-
-def test_container_stats_tool_against_real_container(healthy_container):
-    # Regression guard for the decode/stream bug: container_stats must not raise against a real
-    # daemon and must return the raw stats snapshot (the earlier decode=True+stream=False combo
-    # was rejected by the engine).
-    snapshot = container_stats(healthy_container)
-    assert isinstance(snapshot, dict)
-    # The raw snapshot carries the cgroup sections the summary is derived from.
-    assert "memory_stats" in snapshot
-    assert "cpu_stats" in snapshot
+def test_run_container_stamps_provenance_and_the_label_finds_it(healthy_container):
+    matched = container_list({"label": ["docker-mcp-server.managed=true"]})
+    assert f"/{healthy_container}" in [name for container in matched for name in container["Names"]]
+    labels = container_inspect(healthy_container)["Config"]["Labels"]
+    assert labels["docker-mcp-server.managed"] == "true"
+    assert labels["docker-mcp-server.tool"] == "container_run"
 
 
 def test_a_one_shot_container_run_gives_its_exit_code_and_output_afterwards():
@@ -152,7 +98,7 @@ def test_a_one_shot_container_run_gives_its_exit_code_and_output_afterwards():
         assert started["State"]["Status"] != "created"
         done = system_wait(kind="container", target=name, until="not-running", timeout_seconds=60)
         assert (done["met"], done["detail"]["status_code"]) == (True, 3)
-        assert container_logs(name).strip() == "one-shot-output"
+        assert [line["text"] for line in container_logs(name)["lines"]] == ["one-shot-output"]
     finally:
         container_remove(name, force=True)
 
@@ -170,7 +116,7 @@ def test_a_one_shot_container_run_with_timeout_seconds_needs_one_call():
         assert (result["exit_code"], result["timed_out"], result["truncated"]) == (3, False, False)
         assert (result["stdout"], result["stderr"]) == ("out\n", "err\n")
         assert result["removed"] is True
-        assert not container_list(all=True, filters={"name": name})
+        assert not container_list({"name": name})
     finally:
         if not result.get("removed"):
             container_remove(name, force=True)
@@ -184,7 +130,7 @@ def test_a_one_shot_container_run_that_outlives_timeout_seconds_is_left_running(
         )
         assert (result["timed_out"], result["exit_code"], result["removed"]) == (True, None, False)
         assert result["stdout"].strip() == "started"
-        assert container_list(filters={"name": name})[0]["State"] == "running"
+        assert container_list({"name": name})[0]["State"] == "running"
     finally:
         container_remove(name, force=True)
 
@@ -248,7 +194,7 @@ def test_a_one_shot_run_that_cannot_start_leaves_nothing_behind_with_auto_remove
     try:
         with pytest.raises(Exception, match="no-such-binary"):
             container_run("alpine:3", command=["no-such-binary"], name=name, timeout_seconds=30, auto_remove=True)
-        assert not container_list(all=True, filters={"name": name})
+        assert not container_list({"name": name})
     finally:
-        if container_list(all=True, filters={"name": name}):
+        if container_list({"name": name}):
             container_remove(name, force=True)

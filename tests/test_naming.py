@@ -8,7 +8,7 @@ import inspect
 import re
 
 import tests.stand_in
-from docker_mcp.server import _seen_tool_names
+from docker_mcp.server import _tool_registry
 
 # The approved namespace prefixes: one per tool domain. A new domain must add its prefix here AND
 # follow the naming rule.
@@ -33,7 +33,8 @@ _APPROVED_PREFIXES = (
     "system",
 )
 
-_NAME_PATTERN = re.compile(rf"^({'|'.join(_APPROVED_PREFIXES)})_[a-z0-9_]+$")
+# A tool with actions is the noun alone, or the noun and what sets it apart.
+_NAME_PATTERN = re.compile(rf"^({'|'.join(_APPROVED_PREFIXES)})(_[a-z0-9_]+)?$")
 
 # Short-form verbs the convention bans in favor of their long forms. `_ls`/`_rm` must never
 # reappear ( → `_list` / `_remove`); `get_`-style prefixes died with the 1.x names ( → `_inspect`).
@@ -41,14 +42,14 @@ _BANNED_FRAGMENTS = ("_ls", "_rm", "_rmi")
 
 
 def test_every_tool_name_uses_an_approved_namespace_prefix():
-    unmatched = sorted(name for name in _seen_tool_names if not _NAME_PATTERN.match(name))
+    unmatched = sorted(name for name in _tool_registry if not _NAME_PATTERN.match(name))
     assert unmatched == [], f"tool names outside the naming convention: {unmatched}"
 
 
 def test_no_tool_name_uses_a_banned_short_form_verb():
     offenders = sorted(
         name
-        for name in _seen_tool_names
+        for name in _tool_registry
         if any(name.endswith(fragment) or f"{fragment}_" in name for fragment in _BANNED_FRAGMENTS)
     )
     assert offenders == [], f"tool names using banned short-form verbs: {offenders}"
@@ -58,7 +59,7 @@ def test_no_tool_name_starts_with_a_bare_verb():
     # The 1.x style (`list_containers`, `get_image`, `create_volume`) put the verb first; the 2.0
     # convention leads with the namespace. Catch regressions to verb-first names.
     banned_leading_verbs = ("list_", "get_", "create_", "remove_", "update_", "inspect_")
-    offenders = sorted(name for name in _seen_tool_names if name.startswith(banned_leading_verbs))
+    offenders = sorted(name for name in _tool_registry if name.startswith(banned_leading_verbs))
     assert offenders == [], f"verb-first tool names (1.x style): {offenders}"
 
 
@@ -92,10 +93,32 @@ _BANNED_PARAMS = frozenset(
 )
 
 
+# An action's parameters stand among those of the tool's others, so one that names an object says which kind.
+_BANNED_IN_ACTIONS = _BANNED_PARAMS | {"id_or_name", "name_or_id"}
+
+
+def _offered():
+    """Yield (name, tool) for every tool the server offers, which leaves out the stand-in's."""
+    for name in sorted(set(_tool_registry) - set(tests.stand_in.TOOLS)):
+        yield name, _tool_registry[name].tool
+
+
+def _parameters():
+    """Yield (where, parameter, the names banned there) for each action of a tool, and each operation without one."""
+    for name, tool in _offered():
+        for action, does in tool.actions.items():
+            for param in does.takes:
+                yield f"{name} {action}", param, _BANNED_IN_ACTIONS
+    for name, func in _tool_functions():
+        for param in inspect.signature(func).parameters:
+            yield name, param, _BANNED_PARAMS
+
+
 def _tool_functions():
-    """Yield (tool_name, function) for every registered tool, from the stand-in."""
-    for name in sorted(_seen_tool_names):
-        func = tests.stand_in.TOOLS.get(name)
+    """Yield (tool_name, function) for every operation whose docstring is a tool's description, from the stand-in."""
+    operations = tests.stand_in.operations()
+    for name in sorted(set(_tool_registry) - tests.stand_in.called_by_a_tool()):
+        func = operations.get(name)
         if func is not None:
             yield name, func
 
@@ -177,13 +200,17 @@ def test_the_echo_check_flags_an_echo_and_passes_a_line_with_meaning():
 
 
 def test_no_tool_uses_a_banned_parameter_spelling():
-    offenders = [
-        f"{name}({param})"
-        for name, func in _tool_functions()
-        for param in inspect.signature(func).parameters
-        if param in _BANNED_PARAMS
-    ]
+    offenders = [f"{where}({param})" for where, param, banned in _parameters() if param in banned]
     assert offenders == [], f"banned parameter spellings: {offenders}"
+
+
+def test_the_object_a_tool_acts_on_is_named_for_its_kind():
+    offenders = [f"{name}({tool.target})" for name, tool in _offered() if tool.target in {"name", "id"}]
+    assert offenders == [], f"say what kind of object it is: {offenders}"
+
+
+def test_the_parameter_checks_reach_the_tools_offered():
+    assert ("container logs", "container") in {(where, param) for where, param, _ in _parameters()}
 
 
 # Durations are `timeout_seconds`, or `stop_timeout_seconds` for Docker's stop grace (AGENTS.md, naming
@@ -193,9 +220,8 @@ _DURATION_NAMES = frozenset({"timeout_seconds", "stop_timeout_seconds"})
 
 def test_every_duration_parameter_is_timeout_seconds():
     offenders = [
-        f"{name}({param})"
-        for name, func in _tool_functions()
-        for param in inspect.signature(func).parameters
+        f"{where}({param})"
+        for where, param, _ in _parameters()
         if param.endswith("_seconds") and param not in _DURATION_NAMES
     ]
     assert offenders == [], f"durations must be timeout_seconds or stop_timeout_seconds: {offenders}"

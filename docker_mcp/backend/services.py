@@ -567,7 +567,7 @@ def _read_task_logs(task: str, params: dict, max_bytes: int, host: str | None) -
     # Not falling back to `task` when the id is absent: that is the unresolved reference this
     # exists to avoid, so the fallback would quietly reinstate the defect on the one path where the
     # daemon has already behaved unexpectedly. A bare KeyError would be no better - it is not in
-    # `_LIBRARY_FAILURES`, so it reaches the client as "Error executing tool" with the text withheld.
+    # `LIBRARY_FAILURES`, so it reaches the client as "Error executing tool" with the text withheld.
     task_id = document.get("ID")
     if not task_id:
         raise RemoteFailureError(

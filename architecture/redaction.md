@@ -18,7 +18,9 @@ module per concern:
   (`DOCKER_MCP_SERVER_REDACT_NAMES`), and which hosts are redacted.  `load()` runs in
   `docker_mcp/__init__.py` after `_hosts.load()`, because `host_redacted` reads each host's `redact`
   option, and before the tools import.  `redacts(host)` is the one place the global switch and a
-  host's own option are combined; `host_redacted(label)` resolves a label and calls it.  A malformed
+  host's own option are combined; `host_redacted(label)` resolves a label and calls it.
+  `REDACT_BY_DEFAULT` is the one place the default is decided.  The extension and the plugin always send the
+  setting, so theirs has to agree, which `tests/test_docs.py` checks.  An unrecognised switch value or a malformed
   names value fails fast with `SystemExit(1)`, like a malformed `DOCKER_MCP_SERVER_HOSTS`.
 
 - **`store.py`** - `ValueStore`, every value redacted, once per host, with its tier (harvested or
@@ -29,7 +31,7 @@ module per concern:
 - **`markers.py`** - `MarkerCodec`: one AES block per marker under a per-process key, holding value
   identifier, form, host, a 5-byte counter and a check field.  `read` cannot tell an altered marker from
   one issued by an earlier process; both fail the check field.
-- **`rules.py`** - the shape rules as a table, `PUBLIC_FIELDS`, and the credential-named flag rule.
+- **`rules.py`** - the shape rules as a table, `PUBLIC_FIELDS`, the credential-named flag rule, and the same for a label or driver option (`NAMED_VALUES`).
 - **`matcher.py`** - the Aho-Corasick index (`pyahocorasick`) over every stored value's forms.
 - **`harvest.py`** - `HostHarvest`, one per redacted host: reads credential-named values from container,
   image and service environments, image history build arguments and credential-named Swarm configs.  It
@@ -44,12 +46,11 @@ module per concern:
   not the server's.  A result naming an ID
   the snapshot has not seen prompts one more comparison, once per ID, since network and plugin IDs look
   the same.  Each image's history is read once.  A container or image removed mid-harvest is skipped.
-- **`wire.py`** - `wrap`, applied by `server.tool()` and `server.resource()` outside the failure
-  translation (outermost for a resource; for a tool only the compact rendering of its result sits
-  outside it), and `REDACTOR`, the process's one `Redactor`.  It also holds `NO_DAEMON_TOOLS`,
+- **`wire.py`** - what a call passes through: `prepare` before it, `redact_arrival` as Docker's answer comes in,
+  `redact_answer` or `redact_message` on the way out; and `REDACTOR`, the process's one `Redactor`.  It also holds `NO_DAEMON_TOOLS`,
   `BYTE_TOOLS`, `FILE_TOOLS`, the Compose `.env` harvest and `disable_core_dumps` (called from `main()`).
-  A harvest that fails with a library failure refuses the call, with the error translated as
-  `_LIBRARY_FAILURES` does it: output that might hold a value the harvest could not read is not
+  A harvest that fails with a library failure refuses the call, with the error worded as
+  `LIBRARY_FAILURES` does it: output that might hold a value the harvest could not read is not
   returned.  The connection-control tools are not held up by a harvest, so `system_reconnect` still
   recovers a host whose client is wedged.
 - **`redactor.py`** - `Redactor`: `remember` (store a harvested value), `redact` (walk a result and
@@ -60,7 +61,7 @@ module per concern:
   image metadata, build arguments, bake overrides); `_TOOL_ARGUMENTS` overrides a name for one tool
   (`labels` is image metadata only in the build tools), and `_NESTED_KEYS_BY_ARGUMENT` applies the
   guardrail inside `extra_kwargs`, `updates` and `conf`, where `conf`'s labels are the image's own.
-  For a tool in a CLI-backed domain (`server.tool()` passes `command_line=domain in _CLI_DOMAINS`),
+  For a tool in a CLI-backed domain (`server.register` passes `command_line=domain in _CLI_DOMAINS`),
   every argument the table swaps back is refused instead (`COMMAND_LINE`), except those in
   `ENVIRONMENT_ARGUMENTS`, which reach the CLI through its environment; within `env`, a name
   `_cli.values_by_name` would put on the command line is refused (`ENV_NAME`), by the same test, with
@@ -118,28 +119,34 @@ cannot see would come back unredacted.  Neither is reachable before the overall 
 
 ### The wire
 
-`wrap` judges each call by its `Scope`: `HOST_ARGUMENT` (the `host` argument, or the default host),
-`DEFAULT_HOST` (a resource whose URI names no host) or `NO_DAEMON`.  A tool's scope is derived: it has a
-`host` argument, or it is in `NO_DAEMON_TOOLS`.  A resource's is required by `server.resource(scope=...)`.
-`test_every_registered_tool_and_resource_is_classified_for_redaction` holds both, so a new one cannot
-slip through.
+**What Docker sends is redacted as it arrives**, by the back end, with `redact_arrival` or `redact_arriving_lines`,
+before anything reshapes it.  Redaction recognises a credential by its whole text.  Once a log line has been
+cut to length, a command quoted, or a key spread over lines split, the pieces match nothing and go out.  `redact_answer` then goes over
+every answer again: a safety net, for a credential learnt since or one an answer gained on the way.
+`test_a_secret_is_replaced_as_it_arrives_wherever_docker_sends_it` switches the net off and plants a secret in every
+text Docker sends each tool, so a read that skips the first step fails it.
 
-`server.tool()` passes `writes=True` for every tool that is not `READ_ONLY`, connection control included,
-since logging in with a credential read from the daemon is legitimate.  While redaction is on anywhere,
-a write's markers go through `swap.swap_markers` first, on every host: swapped back on a redacted host
-that accepts writes, refused everywhere else, since no marker was issued for an unfiltered host.  A call
-to an unknown host, and a write the guard refuses on a read-only host (`guarded`, from `_is_host_write`),
-are left alone, for the host guard to refuse with its own message.  Connection control is not guarded, so
-a `system_login` to a read-only host has its markers refused here.  The
-function is then called by name with the swapped arguments, and exactly as it arrived when nothing was
-swapped.
+Each call is judged by the host it reaches: the one named, or the default.  An operation in `NO_DAEMON_TOOLS` reaches
+none; `tests/test_operations.py` holds that list to exactly the ones that take no `host`.
 
-For a call to a redacted host the wrapper refuses first (the budget; bytes in band), then, for a write to
-a host that accepts writes, searches the files or archive it reads (`disk.py`), refreshes the harvest,
-runs the call, redacts its result or the text of its translated failure (raised without the cause, which
-holds the same text unredacted), and asks the harvest about IDs in the result.
-A JSON resource body is parsed, redacted as data and dumped again, so an escaped value is still found.
-Anything else that fails inside redaction propagates: the call fails rather than returning output.
+`prepare` runs after the host guard, so a write the host does not accept is refused for that and nothing is swapped
+or read for it.  For anything that is not `READ_ONLY`, connection control included, since logging in with a credential
+read from the daemon is legitimate, it first deals with markers, on every host while redaction is on anywhere: swapped
+back on a redacted host that accepts writes, refused everywhere else, since no marker was issued for an unfiltered host.
+Connection control is allowed on a read-only host, so a `system_login` to one has its markers refused here.
+
+For a call to a redacted host it then refuses (the budget; bytes in band), searches the files or archive a write reads
+(`disk.py`), and refreshes the harvest.  `redact_arrival` asks the harvest about IDs it has not seen, so a container
+created during the call is covered.  A failure's message is redacted too, and raised without its cause, which holds
+the same text unredacted.  Anything that fails inside redaction fails the call rather than returning output.
+
+### The log
+
+`logs.py` redacts every log record as it is made, so a message or a traceback from this server, the MCP SDK or any
+other library is covered without the code that logs it doing anything.  A record does not say which host it is about, so
+all are redacted if any host is.  Text that cannot be redacted is withheld, and never fails the call.  The store's own
+messages are left alone, since they include the one saying nothing more can be redacted: they must hold no value.
+Text printed to stderr goes round this, so pass any that quotes an error through `redacted`.
 
 ## Measuring it
 
@@ -229,25 +236,22 @@ Each is a single table, so adding a case is a one-line change plus its test.
 1. A name a built-in pattern matches but whose value is public goes in `BUILTIN_EXCLUDED_PATTERNS` in
    `docker_mcp/redaction/settings.py`, as narrowly as possible: an exact name where a glob would also
    catch private material (`GPG_KEY`, not `GPG_KEY*`, which would catch `GPG_KEY_PASSPHRASE`).
-2. Add it to `test_public_keys_are_left_alone_by_default`, and a private name it must not catch to
+2. Add it to `test_names_whose_values_are_public_are_left_alone_by_default`, and a private name it must not catch to
    `test_the_public_key_exclusions_leave_private_material_harvested`, in
    `tests/test_redaction_settings.py`.
 3. Add it to the exclusion list in `REDACTION.md`, in the same order;
    `test_redaction_md_lists_exactly_the_built_in_exclusions` fails until the two agree.
 
-### Adding a tool or resource
+### Adding a tool
 
-1. A tool that takes `host` needs nothing more.  A tool that reaches no daemon and takes no `host` goes in
-   `NO_DAEMON_TOOLS` in `docker_mcp/redaction/wire.py`; the classification test fails until it is there.
-2. A tool returning raw bytes in band goes in `BYTE_TOOLS`.
-   A tool writing daemon output to a file on the server host goes in `FILE_TOOLS`.  The lists in
-   `REDACTION.md` are held to them by tests in
-   `tests/test_redaction_wire.py`.
-3. A resource passes `scope=` to `@resource()`: `HOST_ARGUMENT` for `{host}` in the URI, `DEFAULT_HOST`
-   for daemon data with no host in the URI, `NO_DAEMON` otherwise.
-4. A tool that filters or pages its own output does it through `_results.keep_matching` and
-   `_results.first_page`, which judge a redacted copy (`redact_for_host`) and return the original, for the
-   wire to redact as it does every result.
+1. A back-end read passes what Docker sent through `redact_arrival` first; the contract test holds it to that once the
+   tool has an entry in `SENT` in `tests/test_tool_contract.py`.
+2. An operation that reaches no daemon and takes no `host` goes in `NO_DAEMON_TOOLS` in
+   `docker_mcp/redaction/wire.py`; `tests/test_operations.py` fails until it is there.
+3. One returning raw bytes in band goes in `BYTE_TOOLS`, and one writing daemon output to a file on the server host in
+   `FILE_TOOLS`.  The lists in `REDACTION.md` are held to them by tests in `tests/test_redaction_wire.py`.
+4. An operation that filters or pages its own output does it through `_results.keep_matching` and
+   `_results.first_page`, which judge a redacted copy and return the original, for the wire to redact.
 
 ### Adding an argument to a write tool
 

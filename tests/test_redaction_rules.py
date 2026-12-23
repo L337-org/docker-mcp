@@ -184,6 +184,15 @@ def test_random_base64_containing_slashes_is_not_mistaken_for_a_path():
     assert rooted in _found(f"blob {rooted}")  # rooted, but a `+` says it is not a path
 
 
+def test_the_rest_of_a_path_after_a_dot_in_a_folder_name_is_left_alone():
+    rest = "CQxDOG/tmp5/test_an_archive_from_a_file_ho0/upload"
+    assert _found(f"the file '/private/tmp/units.{rest}.tar' holds a marker") == []
+    # Only a path makes it one: on its own, or after a dot that ends a word, it is still judged by its look.
+    assert _found(f"value {rest}") == [rest]
+    assert _found(f"done.{rest}") == [rest]
+    assert _found(f"/srv/sam@{rest}") == [rest]
+
+
 def test_a_real_path_with_a_random_looking_segment_is_left_alone():
     assert _found("/var/lib/docker/overlay2/Zq8xT2mR9vLk4WnB7yHc3PdF6sJg1QaE/diff") == []
 
@@ -222,3 +231,10 @@ def test_an_excluded_flag_name_stops_the_flag_rule_taking_its_value(monkeypatch)
     assert _found("app --token-ttl 3600") == ["3600"]
     monkeypatch.setattr(settings, "_names", parse_names("!TOKEN_TTL"))
     assert _found("app --token-ttl 3600") == []
+
+
+def test_punctuation_alone_is_not_a_credential():
+    # How a shell quotes the quotes round a flag's value.
+    assert _found("sh -c 'app --password '\"'\"'[REDACTED:x]'\"'\"''") == []
+    assert _found("--password '***'") == []
+    assert _found("--password 'p*1'") == ["p*1"]

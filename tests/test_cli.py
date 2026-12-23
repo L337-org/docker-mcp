@@ -406,6 +406,11 @@ def test_raise_on_cli_failure_falls_back_to_stdout_then_placeholder():
         raise_on_cli_failure(CliResult(1, "", "", False), "context inspect")
 
 
+def test_raise_on_cli_failure_loses_none_of_the_output_and_says_when_some_was_cut():
+    with pytest.raises(RemoteFailureError, match=r"(?s)exit code 1: denied\nstep 3 of 9\n\(the output was longer"):
+        raise_on_cli_failure(CliResult(1, "step 3 of 9", "denied", True), "compose up")
+
+
 # ---------- parse_ndjson ----------
 
 
@@ -1181,3 +1186,12 @@ def test_a_shell_special_name_in_vars_is_refused_with_the_reason():
 
 def test_shell_special_names_are_case_sensitive_like_the_shell():
     assert cli_module.cli_variables({"uid": "1000"}) == {"uid": "1000"}
+
+
+def test_a_python_of_its_own_returns_what_it_wrote_and_says_why_it_failed():
+    echo = "import sys; sys.stdout.buffer.write(sys.stdin.buffer.read())"
+    assert cli_module.run_python(echo, b"\xff text", timeout=30) == b"\xff text"
+    with pytest.raises(RemoteFailureError, match="exited 3: no luck"):
+        cli_module.run_python("import sys; print('no luck', file=sys.stderr); sys.exit(3)", b"", timeout=30)
+    with pytest.raises(subprocess.TimeoutExpired):
+        cli_module.run_python("import time; time.sleep(30)", b"", timeout=0.5)

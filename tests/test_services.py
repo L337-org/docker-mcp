@@ -291,7 +291,7 @@ def test_service_scale_reports_success_whatever_docker_py_returns(on_the_wire):
         mock_client.return_value.services.get.return_value = service
         result = on_the_wire("service_scale", {"id_or_name": "svc1", "replicas": 5})
     assert not result.is_error
-    assert result.structured_content == {"result": True}
+    assert result.structured_content == {"raw": True}
     service.scale.assert_called_once_with(5)
 
 
@@ -818,7 +818,7 @@ def test_service_logs_for_a_task_releases_the_connection_on_both_paths():
 def test_service_logs_for_a_task_refuses_a_task_document_with_no_id():
     # Falling back to the caller's reference here would reinstate the unresolved-identifier bug on
     # the one path where the daemon has already misbehaved, and a bare KeyError is not in
-    # `_LIBRARY_FAILURES`, so it would reach the client as "Error executing tool" with no detail.
+    # `LIBRARY_FAILURES`, so it would reach the client as "Error executing tool" with no detail.
     api = _task_api()
     api.inspect_task.return_value = {"Spec": {"ContainerSpec": {"TTY": False}}}
     with _patch() as mock_client:

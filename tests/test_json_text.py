@@ -1,8 +1,6 @@
-"""Tool results and JSON resource bodies reach a client as compact JSON, carrying the same data as before.
+"""Tool results reach a client as compact JSON.
 
-Asserted on the wire - through `call_tool` and `read_resource`, the paths a client uses - because the
-layout is decided by the registration wrappers and the SDK together, which no direct call of a tool
-function can see.
+Asserted on the wire, through `call_tool`, because the SDK has a part in the layout, which no direct call can see.
 """
 
 import ast
@@ -12,7 +10,7 @@ from unittest.mock import MagicMock, patch
 
 import anyio
 import pytest
-from mcp.types import CallToolResult, InputRequiredResult, TextContent
+from mcp.types import CallToolResult, TextContent
 
 import docker_mcp._hosts as hosts
 from docker_mcp._hosts import parse_registry
@@ -20,7 +18,7 @@ from docker_mcp._json_text import compact_json
 from docker_mcp.redaction import settings, wire
 from docker_mcp.redaction.redactor import Redactor
 from docker_mcp.redaction.settings import NameRules
-from docker_mcp.server import COMPACTS_RESULTS, mcp
+from docker_mcp.server import mcp
 from tests.conftest import repository_files
 
 _REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -33,7 +31,7 @@ def _assert_compact(text: str) -> None:
 
 
 def _call(name: str, arguments: dict) -> CallToolResult:
-    result = anyio.run(mcp.call_tool, name, arguments)
+    result = anyio.run(mcp.call_tool, name, {"action": "call", **arguments})
     assert isinstance(result, CallToolResult)
     return result
 
@@ -41,14 +39,6 @@ def _call(name: str, arguments: dict) -> CallToolResult:
 def _texts(result: CallToolResult) -> list[str]:
     assert all(isinstance(block, TextContent) for block in result.content)
     return [block.text for block in result.content if isinstance(block, TextContent)]
-
-
-def _read(uri: str) -> str:
-    result = anyio.run(mcp.read_resource, uri)
-    assert not isinstance(result, InputRequiredResult)
-    [contents] = list(result)
-    assert isinstance(contents.content, str)
-    return contents.content
 
 
 # ---------- the encoder ----------
@@ -103,91 +93,17 @@ def test_compact_json_writes_non_ascii_as_itself_and_unknown_types_as_their_str(
 # ---------- tool results ----------
 
 
-def test_every_registered_tool_renders_its_results_through_its_own_conversion():
-    """The guard that a bypass of `@tool()`, or an SDK change to where the conversion lives, cannot pass.
-
-    Either leaves a tool whose lists reach the client split into one block per item again, and only a
-    walk of the built server sees every tool, including one in a module that does not exist yet.
-    """
-    missing = []
-    for name, registered in mcp._tool_manager._tools.items():
-        conversion = getattr(registered.fn, COMPACTS_RESULTS, None)
-        if conversion is None or conversion.get("convert") != registered.fn_metadata.convert_result:
-            missing.append(name)
-    assert not missing, f"tools {sorted(missing)} would send a list as one text block per item"
-
-
-def test_without_its_conversion_a_tool_result_is_handed_to_the_sdk_unchanged():
-    """The degrade path the registration comment promises: if the SDK internals the conversion comes
-    from move, results go out as the SDK renders them rather than the call failing."""
-    from docker_mcp.server import _compact_results
-
-    value = {"a": [1, 2]}
-    assert _compact_results(lambda: value, {})() is value
-
-    async def async_tool():
-        return value
-
-    assert anyio.run(_compact_results(async_tool, {})) is value
-
-
-def test_a_dict_result_is_one_compact_block_with_the_same_data():
-    expected = {"ApiVersion": "1.51", "Components": [{"Name": "Engine", "Details": {"Os": "linux"}}]}
+@pytest.mark.parametrize(
+    "value",
+    [{"Components": [{"Name": "Engine", "Details": {"Os": "linux"}}]}, [{"Labels": {"k": "v w"}}], [], True, "a\n{}"],
+)
+def test_a_result_is_one_compact_block_with_the_same_data_as_its_structured_content(value):
     with patch("docker_mcp.backend.system._get_client") as client:
-        client.return_value.version.return_value = expected
-        texts = _texts(_call("system_version", {}))
-    assert len(texts) == 1
-    _assert_compact(texts[0])
-    assert json.loads(texts[0]) == expected
-
-
-def test_a_list_result_is_one_compact_array_and_its_structured_content_is_the_sdks_own():
-    # A tool of its own, because no back-end operation is annotated as a list of anything in particular, and
-    # only a parametrised list gives the SDK an output schema to build structured content from.
-    from docker_mcp.server import _seen_tool_names, _tool_registry, tool
-
-    expected = [{"Name": "a", "Labels": None}, {"Name": "b", "Labels": {"k": "v w"}}]
-
-    def typed_listing() -> list[dict]:
-        return expected
-
-    tool()(typed_listing)
-    try:
-        result = _call("typed_listing", {})
-        sdk_own = mcp._tool_manager._tools["typed_listing"].fn_metadata.convert_result(expected)
-    finally:
-        mcp._tool_manager.remove_tool("typed_listing")
-        _seen_tool_names.discard("typed_listing")
-        _tool_registry.pop("typed_listing")
-    texts = _texts(result)
-    assert len(texts) == 1, "a list must not be split into one text block per item"
-    _assert_compact(texts[0])
-    assert json.loads(texts[0]) == expected
-    assert isinstance(sdk_own, CallToolResult)
-    assert result.structured_content == sdk_own.structured_content == {"result": expected}
-
-
-def test_a_string_result_reaches_the_client_exactly_as_returned():
-    text = 'first line\n{"not": "parsed"}\n'
-    with patch("docker_mcp.backend.containers._get_client") as client:
-        client.return_value.containers.get.return_value.logs.return_value = text.encode()
-        result = _call("container_logs", {"id_or_name": "web"})
-    assert _texts(result) == [text]
-
-
-def test_an_empty_list_result_is_an_empty_array_rather_than_no_text_at_all():
-    with patch("docker_mcp.backend.containers._get_client") as client:
-        client.return_value.containers.list.return_value = []
-        result = _call("container_list", {})
-    assert _texts(result) == ["[]"]
-
-
-def test_a_bool_result_is_compact_json_with_its_structured_content():
-    with patch("docker_mcp.backend.system._get_client") as client:
-        client.return_value.ping.return_value = True
-        result = _call("system_ping", {})
-    assert _texts(result) == ["true"]
-    assert result.structured_content == {"result": True}
+        client.return_value.version.return_value = value
+        result = _call("system_version", {})
+    [text] = _texts(result)
+    _assert_compact(text)
+    assert json.loads(text) == result.structured_content == {"raw": value}
 
 
 @pytest.fixture
@@ -207,44 +123,14 @@ def test_a_result_from_a_redacted_host_is_compact_and_redacted(_redacted_prod):
     secret = 'multi\nline "quoted" credential'
     _redacted_prod.remember(secret, "prod")
     with patch("docker_mcp.backend.containers._get_client") as client:
-        client.return_value.containers.get.return_value.attrs = {"Config": {"Env": [f"PASSWORD={secret}"]}}
+        client.return_value.containers.get.return_value.attrs = {
+            "Id": "a" * 64,
+            "Config": {"Env": [f"PASSWORD={secret}"]},
+        }
         result = _call("container_inspect", {"id_or_name": "web", "host": "prod"})
     [text] = _texts(result)
     _assert_compact(text)
-    assert secret not in json.loads(text)["Config"]["Env"][0]
-
-
-# ---------- resources ----------
-
-
-def test_a_json_resource_body_is_compact():
-    _assert_compact(_read("stand-in://json"))
-
-
-def test_a_json_resource_from_a_redacted_host_is_written_back_compact(_redacted_prod, monkeypatch):
-    secret = 'multi\nline "quoted" credential'
-    _redacted_prod.remember(secret, "prod")
-    monkeypatch.setattr(hosts, "_registry", parse_registry("prod=ssh://prod(redact), dev=ssh://dev"))
-    with patch("tests.stand_in.body", return_value={"log": secret}):
-        body = _read("stand-in://json")
-    _assert_compact(body)
-    assert secret not in json.loads(body)["log"]
-
-
-def test_a_resource_says_why_an_anticipated_failure_happened_and_withholds_a_bug():
-    from mcp.server.mcpserver.exceptions import ResourceError, UnexpectedResourceError
-
-    from docker_mcp.exceptions import ToolInputError
-
-    for uri in ("stand-in://json", "stand-in://prod/web"):  # static, and a template
-        with patch("tests.stand_in.body", side_effect=ToolInputError("no such thing")):
-            with pytest.raises(ResourceError, match="no such thing") as refused:
-                _read(uri)
-        assert not isinstance(refused.value, UnexpectedResourceError)
-        with patch("tests.stand_in.body", side_effect=AttributeError("'NoneType' object")):
-            with pytest.raises(UnexpectedResourceError) as crashed:
-                _read(uri)
-        assert "NoneType" not in str(crashed.value)
+    assert secret not in json.loads(text)["raw"]["Config"]["Env"][0]
 
 
 # ---------- the source ----------
@@ -253,8 +139,7 @@ def test_a_resource_says_why_an_anticipated_failure_happened_and_withholds_a_bug
 def test_nothing_in_the_package_lays_json_out_with_indentation():
     """A body or result written with `indent=` goes back to costing an agent its context.
 
-    The wire checks above cover what is registered in this process, which in a single-host run leaves
-    out the host-qualified resources; this covers every rendering, registered or not.
+    The wire checks above cover tool results; this covers every rendering.
     """
     offenders = [
         f"{path}:{node.lineno}"

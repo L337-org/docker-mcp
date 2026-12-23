@@ -1,4 +1,3 @@
-import asyncio
 import json
 from types import SimpleNamespace
 from typing import Any
@@ -8,11 +7,12 @@ from mcp.server.mcpserver.exceptions import ToolError
 
 import docker_mcp._hosts as hosts
 from docker_mcp._hosts import parse_registry
+from docker_mcp.exceptions import RemoteFailureError
 from docker_mcp.redaction import settings, wire
 from docker_mcp.redaction.markers import MARKER_PATTERN
 from docker_mcp.redaction.redactor import Redactor
 from docker_mcp.redaction.settings import NameRules
-from docker_mcp.redaction.wire import Scope
+from tests.stand_in import through_the_route
 
 _SECRET = "correct-horse-battery-staple-42"
 
@@ -44,16 +44,16 @@ def _setup(monkeypatch):
     return SimpleNamespace(redactor=redactor, harvest=harvest)
 
 
-def _tool(result: Any = None, error: str | None = None, name="container_inspect", scope=Scope.HOST_ARGUMENT, **kw):
+def _tool(result: Any = None, error: str | None = None, name="container_inspect"):
     calls = []
 
     def target(id_or_name: str = "x", host: str | None = None, dest_path: str | None = None) -> Any:
         calls.append(host)
         if error is not None:
-            raise ToolError(error)
+            raise RemoteFailureError(error)
         return result
 
-    return wire.wrap(target, name, scope, ToolError, **kw), calls
+    return through_the_route(name, target), calls
 
 
 def test_output_from_a_redacted_host_is_redacted(_setup):
@@ -80,18 +80,11 @@ def test_a_call_naming_no_host_is_judged_by_the_default_host(_setup, monkeypatch
     assert _SECRET not in wrapped()
 
 
-def test_a_resource_scoped_to_the_default_host_is_redacted_when_that_host_is(_setup, monkeypatch):
-    monkeypatch.setattr(settings, "_global", True)
-    _setup.redactor.remember(_SECRET, "dev")
-    wrapped, _ = _tool(f"log {_SECRET}", scope=Scope.DEFAULT_HOST)
-    assert _SECRET not in wrapped(host="prod")  # the URI names no host: the default, dev, decides
-
-
 def test_a_call_that_reaches_no_daemon_is_never_redacted(_setup, monkeypatch):
     monkeypatch.setattr(settings, "_global", True)
     _setup.redactor.remember(_SECRET, "prod")
-    wrapped, _ = _tool(f"x {_SECRET}", name="registry_tags", scope=Scope.NO_DAEMON)
-    assert wrapped() == f"x {_SECRET}"
+    call = through_the_route("registry_tags", lambda: f"x {_SECRET}")
+    assert call() == f"x {_SECRET}"
 
 
 def test_error_text_from_a_redacted_host_is_redacted_and_carries_no_unredacted_cause(_setup):
@@ -100,7 +93,7 @@ def test_error_text_from_a_redacted_host_is_redacted_and_carries_no_unredacted_c
     with pytest.raises(ToolError) as caught:
         wrapped(host="prod")
     assert _SECRET not in str(caught.value)
-    assert caught.value.__cause__ is None and caught.value.__suppress_context__
+    assert caught.value.__cause__ is None and caught.value.__context__ is None
 
 
 def test_at_the_budget_every_call_to_a_redacted_host_is_refused_before_it_runs(_setup, monkeypatch):
@@ -122,7 +115,8 @@ def test_bytes_in_band_are_refused_on_a_redacted_host_only(_setup, name):
 
 
 @pytest.mark.parametrize("name", ["container_export", "image_save"])
-def test_writing_bytes_to_a_file_stays_allowed_on_a_redacted_host(_setup, name):
+def test_writing_bytes_to_a_file_stays_allowed_on_a_redacted_host(_setup, monkeypatch, name):
+    monkeypatch.setattr(hosts, "_registry", parse_registry("dev=ssh://dev, prod=ssh://prod(redact)"))
     wrapped, calls = _tool({"path": "/tmp/out.tar"}, name=name)
     assert wrapped(host="prod", dest_path="/tmp/out.tar") == {"path": "/tmp/out.tar"}
     assert calls == ["prod"]
@@ -134,61 +128,27 @@ def test_ids_in_a_result_are_offered_to_the_harvest(_setup):
     assert _setup.harvest.unseen == [{"abcdef0123456789"}]
 
 
-def test_a_json_resource_is_redacted_as_data_so_escaped_values_are_still_found(_setup):
-    awkward = 'multi\nline "quoted" credential'
-    _setup.redactor.remember(awkward, "prod")
-    body = json.dumps({"log": awkward}, indent=2)
-    assert awkward not in body  # escaped in the text, so only parsing finds it
-    wrapped, _ = _tool(body, json_text=True)
-    out = wrapped(host="prod")
-    assert awkward not in json.loads(out)["log"] and out.startswith('{"log":')  # written back compact
-
-
 def test_a_compose_projects_env_file_is_harvested(_setup, tmp_path):
     (tmp_path / ".env").write_text("# comment\nDB_PASSWORD='wordlike1'\nexport API_TOKEN=tok-value\nTAG=v1\n")
 
     def compose_config(project_dir: str | None = None, host: str | None = None) -> str:
         return "password is wordlike1, token tok-value, tag v1"
 
-    wrapped = wire.wrap(compose_config, "compose_config", Scope.HOST_ARGUMENT, ToolError)
+    wrapped = through_the_route("compose_config", compose_config)
     out = wrapped(project_dir=str(tmp_path), host="prod")
     assert "wordlike1" not in out and "tok-value" not in out and "tag v1" in out
 
 
-def test_a_failure_inside_redaction_propagates_rather_than_returning_output(_setup, monkeypatch):
+def test_a_failure_inside_redaction_fails_the_call_rather_than_returning_output(_setup, monkeypatch):
     def broken(value, host):
-        raise RuntimeError("redactor failed")
+        raise RuntimeError("redactor failed on output")
 
     monkeypatch.setattr(_setup.redactor, "redact", broken)
     wrapped, _ = _tool("output")
-    with pytest.raises(RuntimeError, match="redactor failed"):
+    # Even the message of the failure cannot be redacted, so nothing is said but that it crashed.
+    with pytest.raises(ToolError, match="failed unexpectedly: RuntimeError") as caught:
         wrapped(host="prod")
-
-
-def test_an_async_callable_is_redacted_the_same_way(_setup):
-    _setup.redactor.remember(_SECRET, "prod")
-
-    async def target(host: str | None = None):
-        return f"x {_SECRET}"
-
-    async def failing(host: str | None = None):
-        raise ToolError(f"failed: {_SECRET}")
-
-    assert _SECRET not in asyncio.run(wire.wrap(target, "t", Scope.HOST_ARGUMENT, ToolError)(host="prod"))
-    with pytest.raises(ToolError) as caught:
-        asyncio.run(wire.wrap(failing, "t", Scope.HOST_ARGUMENT, ToolError)(host="prod"))
-    assert _SECRET not in str(caught.value)
-
-
-def test_the_wrapper_keeps_the_signature_and_records_its_scope():
-    def target(id_or_name: str, host: str | None = None) -> dict:
-        return {}
-
-    wrapped = wire.wrap(target, "t", Scope.HOST_ARGUMENT, ToolError)
-    import inspect
-
-    assert inspect.signature(wrapped) == inspect.signature(target)
-    assert getattr(wrapped, wire.REDACTION_SCOPE) is Scope.HOST_ARGUMENT
+    assert "output" not in str(caught.value)
 
 
 def test_core_dumps_are_switched_off():
@@ -228,25 +188,17 @@ def test_a_harvest_failing_after_the_call_withholds_the_output(monkeypatch):
     failing = _FailingHarvest(docker.errors.NotFound("No such container: abc"), before_the_call=False)
     monkeypatch.setattr(wire, "_harvest_for", lambda label: failing)
     wrapped, calls = _tool({"Id": "abcdef0123456789"})
-    with pytest.raises(ToolError, match="the call ran, but its output is withheld"):
+    with pytest.raises(ToolError, match="and what it answered is withheld"):
         wrapped(host="prod")
     assert calls == ["prod"]
 
 
-def test_a_harvest_failure_that_is_not_a_library_failure_propagates_as_the_bug_it_is(monkeypatch):
-    failing = _FailingHarvest(RuntimeError("harvest bug"))
-    monkeypatch.setattr(wire, "_harvest_for", lambda label: failing)
-    wrapped, _ = _tool("x")
-    with pytest.raises(RuntimeError, match="harvest bug"):
-        wrapped(host="prod")
-
-
-def test_a_tool_wrapped_without_harvest_works_when_the_harvest_would_fail(_setup, monkeypatch):
+def test_connection_control_works_when_the_harvest_would_fail(_setup, monkeypatch):
     # system_reconnect must recover a host whose pooled client is wedged, which a harvest would fail on.
     failing = _FailingHarvest(ConnectionError("wedged"))
     monkeypatch.setattr(wire, "_harvest_for", lambda label: failing)
     _setup.redactor.remember(_SECRET, "prod")
-    wrapped, calls = _tool({"Id": "abcdef0123456789", "note": _SECRET}, name="system_reconnect", harvest=False)
+    wrapped, calls = _tool({"Id": "abcdef0123456789", "note": _SECRET}, name="system_reconnect")
     out = wrapped(host="prod")
     assert calls == ["prod"] and _SECRET not in json.dumps(out)
 
@@ -269,7 +221,7 @@ def test_a_compose_env_file_is_read_by_composes_rules(_setup, tmp_path, line, va
     def compose_config(project_dir: str | None = None, host: str | None = None) -> str:
         return f"value: {value}"
 
-    wrapped = wire.wrap(compose_config, "compose_config", Scope.HOST_ARGUMENT, ToolError)
+    wrapped = through_the_route("compose_config", compose_config)
     assert value not in wrapped(project_dir=str(tmp_path), host="prod")
 
 
@@ -282,7 +234,7 @@ def test_a_compose_env_file_is_read_from_the_first_compose_files_directory(_setu
     def compose_config(project_dir: str | None = None, files: list[str] | None = None, host: str | None = None) -> str:
         return "from-the-app-dir"
 
-    wrapped = wire.wrap(compose_config, "compose_config", Scope.HOST_ARGUMENT, ToolError)
+    wrapped = through_the_route("compose_config", compose_config)
     assert "from-the-app-dir" not in wrapped(project_dir=str(tmp_path), files=["srv/app/compose.yml"], host="prod")
 
 

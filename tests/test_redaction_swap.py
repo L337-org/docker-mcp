@@ -1,4 +1,3 @@
-import asyncio
 import base64
 import inspect
 import secrets
@@ -16,7 +15,7 @@ from docker_mcp.redaction.markers import MARKER_PATTERN
 from docker_mcp.redaction.redactor import Redactor
 from docker_mcp.redaction.settings import NameRules
 from docker_mcp.redaction.store import UNSTORED_VALUE_ID
-from docker_mcp.redaction.wire import Scope
+from tests.stand_in import actions_that_change_things, through_the_route
 
 # Generated per run, so no fixed value can be mistaken for a real credential.
 _SECRET = "pw-" + secrets.token_urlsafe(18)
@@ -53,7 +52,7 @@ def _marker(redactor: Redactor, text: str = _SECRET, host: str = "prod") -> str:
     return found.group(0)
 
 
-def _write_tool(name="container_create", scope=Scope.HOST_ARGUMENT, writes=True, guarded=True):
+def _write_tool(name="container_create"):
     calls: list[dict[str, Any]] = []
 
     def target(
@@ -86,7 +85,7 @@ def _write_tool(name="container_create", scope=Scope.HOST_ARGUMENT, writes=True,
         )
         return "ok"
 
-    return wire.wrap(target, name, scope, ToolError, writes=writes, guarded=guarded), calls
+    return through_the_route(name, target), calls
 
 
 # ---------- swapping back ----------
@@ -125,26 +124,12 @@ def test_a_call_with_no_marker_reaches_the_tool_exactly_as_it_arrived(redactor):
         return "ok"
 
     environment = {"A": "1"}
-    wire.wrap(target, "container_create", Scope.HOST_ARGUMENT, ToolError, writes=True)(
-        environment=environment, host="prod"
-    )
+    through_the_route("container_create", target)(environment=environment, host="prod")
     assert received[0] is environment
 
 
-def test_an_async_write_is_swapped_back_the_same_way(redactor):
-    received = []
-
-    async def target(environment: dict | None = None, host: str | None = None) -> str:
-        received.append(environment)
-        return "ok"
-
-    wrapped = wire.wrap(target, "container_create", Scope.HOST_ARGUMENT, ToolError, writes=True)
-    asyncio.run(wrapped(environment={"PW": _marker(redactor)}, host="prod"))
-    assert received == [{"PW": _SECRET}]
-
-
 def test_a_read_only_tool_is_not_touched(redactor):
-    wrapped, calls = _write_tool(name="container_logs", writes=False)
+    wrapped, calls = _write_tool(name="container_logs")
     marker = _marker(redactor)
     wrapped(command=[marker], host="prod")
     assert calls[0]["command"] == [marker]
@@ -158,13 +143,10 @@ def test_with_redaction_off_everywhere_a_marker_shaped_string_is_left_alone(reda
     assert calls[0]["command"] == [text]
 
 
-def test_a_guarded_write_to_a_read_only_redacted_host_is_left_for_the_host_guard_to_refuse(redactor):
-    # Swapping first would refuse with a marker message, or swap a value into a call the guard then
-    # refuses anyway; the guard's own message says why the call cannot run there.
+def test_a_write_to_a_read_only_redacted_host_is_refused_for_that_and_not_for_its_marker(redactor):
     wrapped, calls = _write_tool()
-    marker = "[REDACTED:AAAAAAAAAAAAAAAAAAAAAA]"
-    wrapped(command=[marker], host="stage")
-    assert calls[0]["command"] == [marker]
+    message = _refusal(wrapped, calls, command=["[REDACTED:AAAAAAAAAAAAAAAAAAAAAA]"], host="stage")
+    assert "read-only" in message and "marker that" not in message
 
 
 # ---------- refusals ----------
@@ -227,14 +209,15 @@ def test_a_marker_in_connection_control_to_a_read_only_host_is_refused(redactor)
     # The host guard lets system_login through on a read-only host, so the marker would otherwise reach
     # the registry as a literal password; a read-only host never swaps one back.
     redactor.remember(_SECRET, "stage")
-    wrapped, calls = _write_tool(name="system_login", guarded=False)
+    wrapped, calls = _write_tool(name="system_login")
     message = _refusal(wrapped, calls, command=[_marker(redactor, host="stage")], host="stage")
     assert "only on a redacted host that accepts writes" in message
 
 
 def test_a_marker_in_a_tool_that_reaches_no_daemon_is_refused(redactor):
-    wrapped, calls = _write_tool(name="context_create", scope=Scope.NO_DAEMON)
-    message = _refusal(wrapped, calls, command=[_marker(redactor)])
+    calls = []
+    call = through_the_route("context_create", lambda description=None: calls.append(description))
+    message = _refusal(call, calls, description=_marker(redactor))
     assert "by a tool that reaches no daemon" in message
 
 
@@ -330,13 +313,9 @@ def _can_hold_text(annotation: Any) -> bool:
 
 def test_every_argument_of_every_write_tool_that_can_hold_text_is_classified():
     """A write tool added later cannot take a marker without someone deciding what happens to it."""
-    from docker_mcp.server import TOOL_CATEGORIES, ToolCategory, mcp
-
     unclassified = []
-    for name, registered in mcp._tool_manager._tools.items():
-        if TOOL_CATEGORIES.get(name, ToolCategory.MUTATING) is ToolCategory.READ_ONLY:
-            continue
-        for parameter in inspect.signature(registered.fn).parameters.values():
+    for name, takes in actions_that_change_things():
+        for parameter in takes.values():
             if parameter.name == "host" or not _can_hold_text(parameter.annotation):
                 continue
             if swap.kind_of(name, parameter.name) is None:
@@ -364,14 +343,7 @@ def test_the_nested_guardrail_covers_the_keys_with_no_top_level_argument(key, ki
 
 
 def test_the_table_names_only_arguments_that_exist():
-    from docker_mcp.server import TOOL_CATEGORIES, ToolCategory, mcp
-
-    present = {
-        parameter
-        for name, registered in mcp._tool_manager._tools.items()
-        if TOOL_CATEGORIES.get(name, ToolCategory.MUTATING) is not ToolCategory.READ_ONLY
-        for parameter in inspect.signature(registered.fn).parameters
-    }
+    present = {parameter for _, takes in actions_that_change_things() for parameter in takes}
     assert set(swap.ARGUMENTS) - present == set()
 
 
@@ -392,7 +364,7 @@ def _cli_tool(name="buildx_imagetools_create"):
         calls.append({"command": command, "env": env, "vars": vars})
         return "ok"
 
-    return wire.wrap(target, name, Scope.HOST_ARGUMENT, ToolError, writes=True, guarded=True, command_line=True), calls
+    return through_the_route(name, target, command_line=True), calls
 
 
 def test_a_cli_backed_tool_swaps_back_only_what_reaches_the_cli_through_its_environment(redactor):
@@ -432,7 +404,7 @@ def test_an_env_name_the_cli_cannot_carry_is_refused_with_the_workarounds_for_th
     wrapped, calls = _cli_tool()
     message = _refusal(wrapped, calls, env={name: _marker(redactor)}, host="prod")
     assert f"`env[{name!r}]`" in message
-    assert f'exec env \\"{name}=$VALUE\\" <command>' in message
+    assert f"exec env '{name}'=\\\"$VALUE\\\" <command>" in message
     assert f"`{name}: ${{VALUE}}`" in message
     assert "{name}" not in message
 
@@ -449,15 +421,13 @@ def test_the_registered_compose_exec_refuses_a_marker_in_its_command(redactor):
 
     registered = mcp._tool_manager._tools["compose_exec"]
     with pytest.raises(ToolError, match="on its command line"):
-        registered.fn(service="db", command=["psql", "-p", _marker(redactor)], host="prod")
+        registered.fn(action="call", service="db", command=["psql", "-p", _marker(redactor)], host="prod")
 
 
 def test_a_marker_in_a_context_tool_is_refused_for_having_no_host_not_pointed_at_env_or_vars(redactor):
     # context_create is CLI-backed, but reaches no daemon: the command-line advice would point to routes
     # it does not have.
-    wrapped_no_daemon = wire.wrap(
-        lambda description=None: "ok", "context_create", Scope.NO_DAEMON, ToolError, writes=True, command_line=True
-    )
+    wrapped_no_daemon = through_the_route("context_create", lambda description=None: "ok", command_line=True)
     with pytest.raises(ToolError) as caught:
         wrapped_no_daemon(description=_marker(redactor))
     message = str(caught.value)

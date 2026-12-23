@@ -236,6 +236,55 @@ def test_a_path_after_a_credential_flag_is_left_alone_in_a_list_and_in_text(reda
     assert redactor.report("prod")["discovered_values"] == 1
 
 
+@pytest.mark.parametrize(
+    "document",
+    [
+        {"Config": {"Labels": {"password": "wordpass"}}},
+        {"labels": {"com.example.api-key": "wordpass"}},
+        {"Annotations": {"db.password": "wordpass"}},
+        {"Options": {"password": "wordpass"}},
+        {"DriverOpts": {"secret": "wordpass"}},
+        {"HostConfig": {"LogConfig": {"Type": "splunk", "Config": {"splunk-token": "wordpass"}}}},
+    ],
+)
+def test_a_label_or_driver_option_named_as_a_credential_is_one_and_swaps_back(redactor, document):
+    redacted = redactor.redact(document, "prod")
+    assert "wordpass" not in repr(redacted)
+    assert _swap_back(redactor, repr(redacted), "prod") == repr(document)
+    # It is known from then on, wherever it turns up.
+    assert "wordpass" not in redactor.redact("login with wordpass failed", "prod")
+    # The second pass leaves the marker as it is.
+    assert redactor.redact(redacted, "prod") == redacted
+
+
+@pytest.mark.parametrize(
+    ("name", "value"),
+    [
+        ("traefik.http.middlewares.m.passtlsclientcert.pem", "true"),
+        ("traefik.http.routers.r.tls.certresolver", "letsencrypt"),
+        ("com.example.key-file", "/run/secrets/key"),
+        ("com.example.token", ""),
+        ("com.example.token", "-"),
+        ("com.example.team", "wordpass"),
+    ],
+)
+def test_a_label_that_holds_no_credential_is_left_alone_and_not_remembered(redactor, name, value):
+    document = {"Labels": {name: value}}
+    assert redactor.redact(document, "prod") == document
+    assert redactor.report("prod")["discovered_values"] == 0
+
+
+def test_dockers_own_fields_are_not_judged_by_their_names(redactor):
+    document = {"Secrets": [{"SecretName": "db", "SecretID": "abc"}], "Config": {"TokenTTL": "wordy"}}
+    assert redactor.redact(document, "prod") == document
+
+
+def test_a_name_the_setting_excludes_is_not_a_credential_as_a_label_either(redactor, monkeypatch):
+    monkeypatch.setattr(settings, "_names", NameRules(excluded=("COM_EXAMPLE_SORT_KEY",)))
+    document = {"Labels": {"com.example.sort-key": "name"}}
+    assert redactor.redact(document, "prod") == document
+
+
 def test_partly_overlapping_credentials_leave_nothing_in_clear(redactor):
     # A known value immediately followed by a random run the generic rule finds: the run starts inside
     # the known value's text, so replacing either alone would leave part of the other.
@@ -345,3 +394,25 @@ def test_a_marker_shaped_string_this_process_did_not_issue_is_redacted_as_text(r
     redacted = redactor.redact(f"PASSWORD={forged}", "prod")
     assert forged not in redacted
     assert len(find_markers(redacted)) == 1
+
+
+@pytest.mark.parametrize(
+    ("lines", "kept"),
+    [
+        (["a", "b"], [0, 1]),
+        (["a", "one1 two2", "three3 four4", "b"], [0, 1, 3]),
+        (["one1 two2", "three3 four4"], [0]),
+        (["x one1 two2", "three3 four4 one1 two2", "three3 four4 y", "b"], [0, 3]),
+        ([_SECRET, "", _SECRET + " " + _SECRET, "b"], [0, 1, 2, 3]),
+        ([], []),
+    ],
+)
+def test_lines_keep_their_places_and_a_value_over_several_leaves_one(redactor, lines, kept):
+    redactor.remember("one1 two2\nthree3 four4", "prod")
+    redactor.remember(_SECRET, "prod")
+    found = redactor.redact_lines(lines, "prod")
+    assert [position for position, _ in found] == kept
+    text = "\n".join(line for _, line in found)
+    assert "one1" not in text
+    assert "four4" not in text
+    assert _swap_back(redactor, text, "prod") == "\n".join(lines)

@@ -21,10 +21,12 @@ import tokenize
 
 from docker_mcp.server import _CLI_DOMAINS, _tool_registry
 from tests.conftest import repository_files
+from tests.stand_in import called_by_a_tool
 
 PACKAGE = pathlib.Path(__file__).resolve().parent.parent / "docker_mcp"
 NOQA = re.compile(r"#\s*noqa:\s*([\w,]+)")
 ROOT = PACKAGE.parent
+_CALLED_BY_A_TOOL = called_by_a_tool()
 
 
 def _python_files():
@@ -86,16 +88,11 @@ def _marker_codes(node, lines):
 def _decorator_names(node):
     """The callee name of each decorator on a definition.
 
-    Matched on the callee rather than on the decorator's unparsed text, because the text
-    includes the arguments: `@resource("docker-mcp://tool-catalog", ...)` contains the word
-    "tool" and was being read as a tool decorator, which misclassified that resource and made
-    both guards below wrong about it.
-
     Args:
         node: the function or method
 
     Returns:
-        set: the decorator callee names, `server.tool(...)` contributing "tool"
+        set: the decorator callee names, `_actions.action(...)` contributing "action"
     """
     names = set()
     for decorator in node.decorator_list:
@@ -108,31 +105,15 @@ def _decorator_names(node):
 
 
 def _is_tool(node):
-    """Whether a definition is a registered MCP tool, or a back-end operation one can be made from.
+    """Whether a definition is an action of a tool, or a back-end operation one can be made from.
 
     Args:
         node: the function or method
 
     Returns:
-        bool: True when a decorator is `tool`, or it is a back-end function a tool is registered from
+        bool: True when a decorator is `action`, or it is a back-end function no tool calls yet
     """
-    return "tool" in _decorator_names(node) or node.name in _tool_registry
-
-
-def _is_advertised(node):
-    """Whether a definition's docstring is sent to clients.
-
-    A tool's docstring is its description and a resource's reaches clients through
-    `list_resources()` / `list_resource_templates()`, so in both cases every byte is paid for on
-    every session and the docstring is written for that reader rather than for a maintainer.
-
-    Args:
-        node: the function or method
-
-    Returns:
-        bool: True for a registered tool, or when a decorator names `resource`
-    """
-    return _is_tool(node) or "resource" in _decorator_names(node)
+    return "action" in _decorator_names(node) or node.name in _tool_registry.keys() - _CALLED_BY_A_TOOL
 
 
 def _has_undocumented_args(node):
@@ -282,7 +263,7 @@ def test_the_raises_markers_sit_on_real_exemptions():
             # An advertised docstring deliberately carries no Raises section: it is the client's
             # description, and a `Raises:` block there is wire cost on every session rather than
             # documentation for a maintainer. Marking the definition is the whole point.
-            if not _is_advertised(node):
+            if not _is_tool(node):
                 wrong.append(f"{where}: marked DOC501/DOC502/DOC503, documents no exception, and is not advertised")
             continue
         elif documented <= raised and not unresolvable:
@@ -299,7 +280,7 @@ def test_no_advertised_docstring_carries_a_raises_section():
 
     `pyproject.toml` records this as a decision rather than a backlog, and the DOC501/DOC502/DOC503
     marker on the definition is how it is expressed. What makes it more than a byte argument is that
-    the class name is unobservable: `_translate_failures` re-raises as `error_cls(str(exc))`, so a
+    the class name is unobservable: a failure reaches the client as its message, so a
     client receives the message and never the type. A `Raises:` block advertises `ToolInputError` and
     `RemoteFailureError` to a reader who only ever sees a `ToolError`.
 
@@ -312,7 +293,7 @@ def test_no_advertised_docstring_carries_a_raises_section():
     wrong = [
         f"{path.relative_to(ROOT)}:{node.lineno} {node.name}"
         for path, node, _ in _definitions()
-        if _is_advertised(node) and re.search(r"^Raises:", ast.get_docstring(node) or "", re.MULTILINE)
+        if _is_tool(node) and re.search(r"^Raises:", ast.get_docstring(node) or "", re.MULTILINE)
     ]
 
     assert not wrong, (
@@ -411,10 +392,25 @@ def test_every_doc_marker_sits_on_the_line_pydoclint_reads():
             if token.type != tokenize.COMMENT or not marker.search(token.string):
                 continue
             line = lines[token.start[0] - 1]
-            if not re.match(r"\s*(async\s+)?def\s", line):
+            if not re.match(r"\s*(async\s+)?def\s|class\s", line):
                 stray.append(f"{path.relative_to(ROOT)}:{token.start[0]} {line.strip()[:70]}")
 
     assert not stray, "these DOC markers are not on a definition line:\n  " + "\n  ".join(stray)
+
+
+def test_the_attribute_exemption_sits_only_on_typed_dicts():
+    """A result's `TypedDict` is published as its schema, docstring and all, so its keys are described there."""
+    import importlib
+    import typing
+
+    wrong = []
+    for path in sorted(PACKAGE.rglob("*.py")):
+        lines = path.read_text(encoding="utf-8").splitlines()
+        marked = [match.group(1) for line in lines if (match := re.match(r"class (\w+).*# noqa: DOC601,DOC603$", line))]
+        if marked:
+            module = importlib.import_module(".".join(path.relative_to(ROOT).with_suffix("").parts))
+            wrong += [f"{path.name} {name}" for name in marked if not typing.is_typeddict(getattr(module, name))]
+    assert not wrong, f"only a TypedDict may leave its keys out of its docstring: {wrong}"
 
 
 def test_no_args_entry_carries_its_type_in_the_dash_form():
@@ -446,13 +442,12 @@ def test_no_args_entry_carries_its_type_in_the_dash_form():
 
 
 def _tool_names():
-    """Every registered tool's name.
+    """Every tool a client is offered, or will be: a back-end operation no tool calls yet stands for one.
 
     Returns:
-        set: the tool names, taken from the definitions `_is_tool` accepts while walking the
-            AST, rather than by importing the server
+        set: the names
     """
-    return {node.name for _, node, _ in _definitions() if _is_tool(node)}
+    return set(_tool_registry) - _CALLED_BY_A_TOOL
 
 
 def _returns_attrs(node):
@@ -511,7 +506,8 @@ def test_every_sibling_reference_names_a_registered_tool():
     A token matching one of the function's own parameters is skipped: `plugin_data_dir` and
     `compose_files` are parameters that happen to share the domain-prefixed shape.
     """
-    names = _tool_names()
+    # An operation a tool calls is not one a client can, but another operation's docstring may still name it.
+    names = _tool_names() | _CALLED_BY_A_TOOL
     prefixes = {name.split("_")[0] for name in names}
     token = re.compile(r"`([a-z][a-z0-9_]*)\s*(?:\([^`]*\))?`")
     wrong = []

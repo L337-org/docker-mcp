@@ -11,10 +11,16 @@ The subprocess-based tests in test_server.py set these vars explicitly for the *
 freshly built environment, so clearing them in this (parent) process does not affect those cases.
 """
 
+import contextlib
+import importlib
 import os
+import pkgutil
 import shutil
 import subprocess
+from collections.abc import Generator
 from pathlib import Path
+from typing import Any
+from unittest.mock import patch
 
 import pytest
 
@@ -32,12 +38,13 @@ for _tunable in (
     # Provenance stamping is on by default and the label tests assert it; a shell opt-out would
     # break them.
     "DOCKER_MCP_SERVER_NO_LABELS",
-    # Read at import by `redaction.settings.load()`: a shell value would pin redaction on for every
-    # test, and a malformed names value would abort collection with SystemExit.
-    "DOCKER_MCP_SERVER_REDACT",
+    # Read at import by `redaction.settings.load()`: a malformed value would abort collection with SystemExit.
     "DOCKER_MCP_SERVER_REDACT_NAMES",
 ):
     os.environ.pop(_tunable, None)
+
+# Set rather than cleared, so no test depends on whether redaction is on by default: one that needs it on says so.
+os.environ["DOCKER_MCP_SERVER_REDACT"] = "0"
 
 # Net-new (canonical only, no alias). `docker_mcp/__init__.py` calls `_hosts.load()` on first import,
 # which parses this var and fail-fasts (SystemExit) on a malformed value — so a developer's shell value
@@ -96,9 +103,69 @@ def on_the_wire():
 
         from docker_mcp.server import mcp
 
-        return anyio.run(mcp.call_tool, name, arguments)
+        return anyio.run(mcp.call_tool, name, {"action": "call", **arguments})
 
     return call
+
+
+@pytest.fixture
+def ask():
+    """Call a tool as a client does, over the protocol in memory: the argument check included, which `call_tool` skips.
+
+    Returns the client's own `CallToolResult`, after checking that the text and the structured content agree.
+    """
+
+    def call(tool: str, **arguments):
+        import json
+
+        import anyio
+        from mcp import Client
+        from mcp.types import TextContent
+
+        from docker_mcp.server import mcp
+
+        async def run():
+            async with Client(mcp) as client:
+                return await client.call_tool(tool, arguments)
+
+        result = anyio.run(run)
+        [block] = result.content
+        assert isinstance(block, TextContent)
+        if not result.is_error:
+            assert json.loads(block.text) == result.structured_content
+        return result
+
+    return call
+
+
+@pytest.fixture
+def configure_hosts(monkeypatch):
+    """Give the running server these hosts, as `DOCKER_MCP_SERVER_HOSTS` would have at startup."""
+    from docker_mcp import _hosts
+
+    def configure(value: str) -> None:
+        monkeypatch.setattr(_hosts, "_registry", _hosts.parse_registry(value))
+
+    return configure
+
+
+@contextlib.contextmanager
+def docker_clients(**behaviour: Any) -> Generator[None]:
+    """Replace the Docker client in every back-end module, so no call in a test can reach a real daemon.
+
+    Args:
+        **behaviour: `return_value` or `side_effect` for what stands in for `_get_client(host)`
+
+    Yields:
+        None: while it is replaced
+    """
+    from docker_mcp import backend
+
+    with contextlib.ExitStack() as stack:
+        for info in pkgutil.iter_modules(backend.__path__, "docker_mcp.backend."):
+            if hasattr(importlib.import_module(info.name), "_get_client"):
+                stack.enter_context(patch(f"{info.name}._get_client", **behaviour))
+        yield
 
 
 _REPO_ROOT = Path(__file__).resolve().parent.parent

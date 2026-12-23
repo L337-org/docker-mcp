@@ -10,7 +10,7 @@ from tests.conftest import _REPO_ROOT
 _IMPORT_ALONE = """
 import importlib, importlib.abc, pkgutil, sys, types
 
-BLOCKED = ("mcp", "mcp_types", "docker_mcp.server", "docker_mcp.tools")
+BLOCKED = ("mcp", "mcp_types", "docker_mcp.server", "docker_mcp.tools", "docker_mcp.objects")
 
 class Block(importlib.abc.MetaPathFinder):
     def find_spec(self, name, path=None, target=None):
@@ -45,7 +45,7 @@ def test_no_back_end_function_imports_what_is_above_it_when_called():
     """An import inside a function runs only when called, so the check above cannot see it."""
     import ast
 
-    above = ("mcp", "mcp_types", "docker_mcp.server", "docker_mcp.tools")
+    above = ("mcp", "mcp_types", "docker_mcp.server", "docker_mcp.tools", "docker_mcp.objects")
     offenders = []
     for path in sorted((_REPO_ROOT / "docker_mcp" / "backend").rglob("*.py")):
         for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):

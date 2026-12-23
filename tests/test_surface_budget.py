@@ -24,17 +24,32 @@ import os
 import subprocess
 import sys
 from dataclasses import dataclass
+from unittest.mock import patch
+
+from tests.conftest import docker_clients
+from tests.test_container_tool import Docker, made
+from tests.test_tool_contract import CALLS
 
 # Each tool, prompt or resource added raises its ceiling to what it measures plus about two per cent: enough that
 # ordinary rewording does not trip the gate, little enough that real growth does.
-MAX_SINGLE_TOOL_WIRE_BYTES = 0
-MAX_TOOL_WIRE_BYTES = 0
+MAX_SINGLE_TOOL_WIRE_BYTES = 14_000
+MAX_TOOL_WIRE_BYTES = 14_000
 MAX_PROMPT_WIRE_BYTES = 0
 MAX_RESOURCE_WIRE_BYTES = 0  # resources and templates together
 # The default rendering only: the host caveat adds to it, and `tests/test_server.py` checks the longest
 # rendering against `INSTRUCTIONS_CHAR_LIMIT`, so this ceiling only has to stop the default creeping up.
-MAX_INSTRUCTIONS_BYTES = 64
-MAX_TOTAL_WIRE_BYTES = 64
+MAX_INSTRUCTIONS_BYTES = 650
+MAX_TOTAL_WIRE_BYTES = 14_650
+# What each action's default result may take on the sample objects below, held to the same two per cent.
+MAX_DEFAULT_RESULT_BYTES = {
+    "container list": 5_040,
+    "container inspect": 780,
+    "container logs": 10_100,
+    "container stats": 361,
+    "container top": 602,
+    "container diff": 615,
+    "container diagnose": 3_370,
+}
 
 # Measured in a child, because this process also has the tools `tests/stand_in.py` registers.
 _MEASURE = """
@@ -127,3 +142,66 @@ def test_the_advertised_surface_stays_within_budget() -> None:
         + "\n\nRaising a budget is a deliberate decision, not a way to make this green. "
         "Every byte is paid for by every client on every session before it asks for anything."
     )
+
+
+# --- default results -------------------------------------------------------------------------------
+
+
+def _busy_container(number: int):
+    """A container as a Compose project of ordinary size has them: published ports, networks, mounts, limits, a log."""
+    name = f"shop-service{number}-1"
+    networks = {"Networks": {net: {"IPAddress": f"172.18.{index}.{number + 2}"} for index, net in enumerate("ab")}}
+    labels = {f"com.docker.compose.{key}": value for key, value in {"project": "shop", "service": name[5:-2]}.items()}
+    labels |= {f"com.docker.compose.{key}": "x" * 40 for key in ("config-hash", "image", "version", "container-number")}
+    container = made(
+        name,
+        text="Up 5 hours (healthy)",
+        Labels=labels,
+        Env=[f"SETTING_{index}=value-{index}" for index in range(15)],
+    )
+    container.attrs |= {
+        "Path": "docker-entrypoint.sh",
+        "Args": ["server", "--port", "8080"],
+        "NetworkSettings": networks
+        | {"Ports": {"8080/tcp": [{"HostIp": "127.0.0.1", "HostPort": str(8000 + number)}]}},
+        "HostConfig": {"RestartPolicy": {"Name": "unless-stopped"}, "Memory": 512 * 1024 * 1024},
+    }
+    container.entry |= {
+        "Labels": labels,
+        "NetworkSettings": networks,
+        "Ports": [{"IP": "127.0.0.1", "PrivatePort": 8080, "PublicPort": 8000 + number, "Type": "tcp"}],
+    }
+    lines = [
+        f"2026-01-02T03:04:05.000000000Z INFO request {line:04} handled in 12 ms, status 200" for line in range(400)
+    ]
+    container.logs.side_effect = lambda **asked: iter(
+        ["\n".join(lines[-asked["tail"] :]).encode()] if asked["stdout"] else []
+    )
+    container.top.return_value = {
+        "Titles": ["UID", "PID", "PPID", "C", "STIME", "TTY", "TIME", "CMD"],
+        "Processes": [["root", str(pid), "1", "0", "10:00", "?", "00:00:01", "server --port 8080"] for pid in range(5)],
+    }
+    container.diff.return_value = [{"Kind": 1, "Path": f"/var/cache/app/file{index}"} for index in range(20)]
+    return container
+
+
+def test_default_results_stay_within_budget(ask) -> None:
+    """What a call costs an agent that asked for nothing in particular, on twenty containers like the one above.
+
+    A definition is paid for once a session and a result on every call, so the results are the larger cost.
+    """
+    docker_client = Docker(*map(_busy_container, range(20)))
+    events = [{"time": 1767323045 + index, "Action": "start"} for index in range(10)]
+    with (
+        docker_clients(return_value=docker_client),
+        patch("docker_mcp.backend.containers.system_events", return_value=events),
+    ):
+        sizes = {}
+        for tool, action, arguments in CALLS:
+            named = {key: "shop-service1-1" if value == "web" else value for key, value in arguments.items()}
+            result = ask(tool, action=action, **named)
+            assert not result.is_error, result.content[0].text
+            sizes[f"{tool} {action}"] = len(result.content[0].text.encode())
+    assert set(sizes) == set(MAX_DEFAULT_RESULT_BYTES), "every action needs a ceiling, and only actions there are"
+    over = {call: size for call, size in sizes.items() if size > MAX_DEFAULT_RESULT_BYTES[call]}
+    assert not over, f"default results over their ceilings: {over}"

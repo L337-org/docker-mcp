@@ -167,13 +167,12 @@ def test_the_enumeration_check_itself_flags_what_it_should(line, expected):
 
 
 # A tool docstring is not an internal comment: the server advertises it verbatim as the tool's
-# `description`, so it is product prose that a model reads when choosing between 164 tools. 163 em
-# dashes had accumulated in these docstrings before anyone noticed, so the rule is pinned here rather
-# than left to be remembered.
+# `description`, so it is product prose that a model reads when choosing between tools. The rule is
+# pinned here rather than left to be remembered.
 #
 # This is ASCII-only, not merely ASCII *punctuation*, and that is deliberate: the house style lets a
 # symbol carrying meaning survive elsewhere in shipped prose, but an allow-list is a thing to argue
-# over and none of the 164 descriptions has needed one. The three arrows and one ellipsis found during
+# over and no description has needed one. The three arrows and one ellipsis found during
 # the sweep all read better as words (`dict of str to str`). If a description ever genuinely needs a
 # symbol, widen this check deliberately rather than working around it - and update the rule in
 # AGENTS.md in the same change, since it promises exactly what this enforces.
@@ -207,9 +206,9 @@ def test_advertised_tool_descriptions_are_plain_ascii():
 
 def test_the_ascii_check_reads_distinct_real_descriptions():
     # Guards the check above rather than the code it checks. A first attempt at this measurement
-    # walked `_tool_registry`, which maps to the `@tool()` wrapper, so every tool reported the
-    # decorator's own 95-character docstring: 164 tools, one string, and the check would have passed
-    # no matter what the tools actually said. Distinctness is what makes that failure visible.
+    # walked `_tool_registry`, which held each tool's wrapper, so every tool reported the
+    # wrapper's own docstring: one string, and the check would have passed no matter what the tools
+    # actually said. Distinctness is what makes that failure visible.
     descriptions = [t.description or "" for t in asyncio.run(mcp.list_tools())]
     assert len(descriptions) > 100
     assert len(set(descriptions)) > 100
@@ -227,6 +226,18 @@ def test_the_instruction_file_names_a_check_that_exists():
     defined = set(re.findall(r"^def (test_\w+)", Path(__file__).read_text(encoding="utf-8"), re.M))
     missing = sorted(referenced - defined)
     assert not missing, f"named in AGENTS.md but not defined here: {missing}"
+
+
+def test_every_test_the_docs_name_exists():
+    tests = "\n".join((_REPO_ROOT / path).read_text(encoding="utf-8") for path in repository_files("tests/*.py"))
+    known = set(re.findall(r"def (test_\w+)", tests)) | {Path(p).stem for p in repository_files("tests/*.py")}
+    named = {
+        (path, name)
+        for path in _DOC_FILES
+        for name in re.findall(r"`(test_\w+)`", (_REPO_ROOT / path).read_text(encoding="utf-8"))
+    }
+    assert named
+    assert not sorted((path, name) for path, name in named if name not in known)
 
 
 def test_the_pre_commit_hook_the_docs_tell_contributors_to_install_exists_and_is_committable():
@@ -290,6 +301,18 @@ def test_every_redaction_setting_warns_and_links_absolutely(path):
     assert "not access control" in options["redact"]["description"]
 
 
+@pytest.mark.parametrize("path", ["manifest.json", "claude-plugin/.claude-plugin/plugin.json"])
+def test_the_extension_and_plugin_redact_by_default_if_the_server_does(path):
+    """Both always send the setting, so theirs is the default their users get."""
+    import json
+
+    from docker_mcp.redaction.settings import REDACT_BY_DEFAULT
+
+    options = json.loads((_REPO_ROOT / path).read_text(encoding="utf-8"))
+    options = options.get("user_config") or options["userConfig"]
+    assert options["redact"]["default"] is REDACT_BY_DEFAULT
+
+
 def test_no_other_shipped_document_mentions_redaction_unwarned():
     """A new mention of the mode has to be added above, with its warning and link."""
     # Every shipped markdown file: the root documents, the architecture notes, the plugin and the skill,
@@ -303,6 +326,7 @@ def test_no_other_shipped_document_mentions_redaction_unwarned():
     assert any("skills" in path.parts for path in candidates), "the skill's files moved; update this scan"
     # REDACTION.md is the full treatment; architecture/redaction.md and hosts.md are its contributor
     # notes, which route to it; docker-sdk.md only names the harvest module among the SDK calls it lists;
+    # adding-a-tool.md only says where in a call redaction comes;
     # AGENTS.md and CLAUDE.md are assistant instructions, not documentation a user reads to decide whether
     # to rely on the mode.
     exempt = {
@@ -312,6 +336,7 @@ def test_no_other_shipped_document_mentions_redaction_unwarned():
         "architecture/redaction.md",
         "architecture/hosts.md",
         "architecture/docker-sdk.md",
+        "architecture/adding-a-tool.md",
     }
     unlisted = [
         rel

@@ -53,6 +53,7 @@ from docker_mcp.backend._ssh_proxy import (
 from docker_mcp.backend._utils import classify_host_kernel, close_stream_quietly, env_flag, in_container
 from docker_mcp.exceptions import RemoteFailureError, ToolInputError, ToolRefusalError
 from docker_mcp.redaction import settings as redaction_settings
+from docker_mcp.redaction.logs import redacted
 
 # One lazily-built docker-py client per configured host label (the pool). FastMCP runs sync tools
 # concurrently in a worker threadpool, so building in `_get_client`, teardown in `close`, and the swap
@@ -206,6 +207,10 @@ def _ensure_ssh_port(url: str) -> str:
     return urllib.parse.urlunparse(parsed._replace(netloc=f"{parsed.netloc}:{target.port}"))
 
 
+# Idle connections kept to an SSH host, each an open session there; more are opened when needed and then closed.
+_SSH_IDLE_CONNECTIONS = 4
+
+
 class _FamilyFallbackSSHAdapter(SSHHTTPAdapter):
     """docker-py's SSH adapter, connecting to whichever resolved address answers while checking the host key by name.
 
@@ -218,7 +223,24 @@ class _FamilyFallbackSSHAdapter(SSHHTTPAdapter):
     instead: a host listed in `known_hosts` only by name was refused, and a stale entry for its address
     from an earlier machine was checked in place of the right one.  A `ProxyCommand` from
     `~/.ssh/config`, which docker-py turns into the socket itself, is left as it is.
+
+    It also keeps one pool of connections for the host.  docker-py keeps one for each URL, up to nine, and every
+    idle connection is an open SSH session, so nine different requests used nine of the ten sessions sshd allows
+    by default and two reads at once then failed with "Connect failed".
     """
+
+    def get_connection(self, url: Any, proxies: Any = None) -> Any:
+        """The pool of connections to the host.
+
+        Args:
+            url: the request's URL, which does not matter: every one goes to the same daemon
+            proxies: passed on
+
+        Returns:
+            Any: the one pool
+        """
+        self.max_pool_size = _SSH_IDLE_CONNECTIONS
+        return super().get_connection("ssh://", proxies)
 
     def _connect(self) -> None:
         if not self.ssh_client:
@@ -666,18 +688,17 @@ def _event_time(value: str | int | float, name: str) -> float:
         try:
             number = float(text)
         except ValueError:
-            return _event_time_text(text, value, name)
+            return _event_time_text(text, name)
     if not math.isfinite(number):
-        raise ToolInputError(f"`{name}` {value!r} is not a finite unix timestamp.")
+        raise ToolInputError(f"`{name}` is not a finite unix timestamp.")
     return number
 
 
-def _event_time_text(text: str, value: str, name: str) -> float:
+def _event_time_text(text: str, name: str) -> float:
     """A duration or a date-time, for `_event_time`.
 
     Args:
-        text: `value`, stripped
-        value: the caller's value, for the error
+        text: the caller's value, stripped
         name: the argument's name, for the error
 
     Returns:
@@ -694,7 +715,7 @@ def _event_time_text(text: str, value: str, name: str) -> float:
         return datetime.fromisoformat(text).timestamp()
     except ValueError:
         raise ToolInputError(
-            f"`{name}` {value!r} is not a unix timestamp, a duration such as '10m', or an RFC 3339 time."
+            f"`{name}` is not a unix timestamp, a duration such as '10m', or an RFC 3339 time."
         ) from None
 
 
@@ -1168,7 +1189,7 @@ def startup_preflight(warnings: Sequence[str]) -> None:
         client = _get_client()
         client.ping()
     except Exception as exc:  # noqa: BLE001 - startup diagnostics must never abort the server
-        print(_connection_help(exc, default), file=sys.stderr, flush=True)
+        print(redacted(_connection_help(exc, default)), file=sys.stderr, flush=True)
         return
     if in_container():
         self_host = _self_host()

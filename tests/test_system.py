@@ -531,6 +531,18 @@ def test_startup_preflight_unreachable_prints_help_and_does_not_raise(monkeypatc
     assert system_module._self_container_id is None
 
 
+def test_why_the_daemon_could_not_be_reached_is_redacted(monkeypatch, capsys):
+    monkeypatch.setattr(system_module.redaction_settings, "_global", True)
+
+    def fail(*_):
+        raise RuntimeError("tried https://me:hunter2xyz@h")
+
+    monkeypatch.setattr(system_module, "_get_client", fail)
+    system_module.startup_preflight([])
+    err = capsys.readouterr().err
+    assert "cannot reach the Docker daemon" in err and "hunter2xyz" not in err
+
+
 def test_startup_preflight_in_container_help_is_os_aware(monkeypatch, capsys):
     monkeypatch.setattr(system_module, "in_container", lambda: True)
     monkeypatch.setattr(system_module, "classify_host_kernel", lambda: "docker-desktop")
@@ -904,6 +916,10 @@ def test_docker_py_still_builds_and_connects_its_ssh_adapter_the_way_the_subclas
     adapter = system_module._FamilyFallbackSSHAdapter("ssh://bob@example.invalid:2222")
     assert calls == [{"hostname": "example.invalid", "port": 2222, "username": "bob", "sock": sock}]
     assert vars(adapter)["ssh_params"] == {"hostname": "example.invalid", "port": 2222, "username": "bob"}
+    # One pool of a few connections whatever the URL: one each, as docker-py keeps them, uses up sshd's sessions.
+    pool = adapter.get_connection("http+docker://ssh/v1.51/containers/json")
+    assert adapter.get_connection("http+docker://ssh/v1.51/events?since=1") is pool
+    assert pool.pool.maxsize == system_module._SSH_IDLE_CONNECTIONS
 
 
 def test_the_ssh_adapter_defaults_to_port_22(monkeypatch):

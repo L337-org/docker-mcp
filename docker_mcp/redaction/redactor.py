@@ -1,6 +1,6 @@
 """The redactor: replaces credentials in what a redacted host returns, and reads markers back.
 
-`redact` walks a tool result or resource body - dict keys and values, lists, strings - and replaces
+`redact` walks a tool result - dict keys and values, lists, strings - and replaces
 every stored value's forms and everything a shape rule finds with a marker.  `remember` stores a value
 read directly from the daemon (the harvest, wired in by the change that redacts output).  `resolve`
 turns a marker back into the text it replaced, for swapping back in writes, or says why it cannot.
@@ -152,7 +152,7 @@ class Redactor:
     # --- redacting --------------------------------------------------------------------------------
 
     def redact(self, value: Any, host: str) -> Any:
-        """Replace every credential in a tool result or resource body with a marker.
+        """Replace every credential in a tool result with a marker.
 
         Strings are redacted wherever they are, dict keys included; other scalars and bytes are
         returned as they are.  Under a public field (`rules.PUBLIC_FIELDS`) the shape rules are not
@@ -180,16 +180,60 @@ class Redactor:
             self._rotate(state)
             raise RedactionResetError(_RESET_MESSAGE) from None
 
-    def _walk(self, state: _State, value: Any, index: int, *, shape_rules: bool) -> Any:
+    def redact_lines(self, lines: list[str], host: str) -> list[tuple[int, str]]:
+        """Redact lines as the one text they came from, so a credential written over several is found.
+
+        Args:
+            lines: the lines, without their line ends
+            host: the host the call targeted
+
+        Returns:
+            list: each line left, with its position in `lines`; those a credential ran on into are part of the
+                line it started on
+
+        Raises:
+            RedactionBudgetError: the overall budget is reached
+            RedactionResetError: the redactor started a new generation partway through
+        """
+        text = "\n".join(lines)
+        if self.budget_reached():
+            raise RedactionBudgetError(BUDGET_MESSAGE)
+        index = self._host_index(host)
+        state = self._state
+        try:
+            chosen = self._candidates(state, text, shape_rules=True)
+            redacted = self._replaced(state, text, index, chosen).split("\n")
+        except IdentifiersExhaustedError, CounterExhaustedError:
+            self._rotate(state)
+            raise RedactionResetError(_RESET_MESSAGE) from None
+        kept, at, spans = [], 0, iter(chosen)
+        span = next(spans, None)
+        for position, line in enumerate(lines):
+            end_before = at - 1  # the line end that starts this line
+            while span is not None and span.end <= end_before:
+                span = next(spans, None)
+            if position == 0 or span is None or not span.start <= end_before:
+                kept.append(position)
+            at += len(line) + 1
+        # No lines at all join to the same text as one empty line.
+        return list(zip(kept, redacted, strict=True)) if lines else []
+
+    def _walk(self, state: _State, value: Any, index: int, *, shape_rules: bool, under: Any = None) -> Any:
+        # `under` is the field a dict is the value of, which says whether its keys are names somebody chose.
         if isinstance(value, str):
             return self._redact_text(state, value, index, shape_rules=shape_rules)
         if isinstance(value, dict):
-            return {
-                self._walk(state, key, index, shape_rules=shape_rules): self._walk(
-                    state, item, index, shape_rules=shape_rules and key not in rules.PUBLIC_FIELDS
-                )
-                for key, item in value.items()
-            }
+            walked_items = {}
+            for key, item in value.items():
+                shown = self._walk(state, key, index, shape_rules=shape_rules)
+                if shape_rules and under in rules.NAMED_VALUES and rules.is_credential_entry(key, item):
+                    walked_items[shown] = self._replace_whole(state, item, index)
+                    continue
+                # A container's log driver keeps its options under `Config`, which elsewhere is Docker's own.
+                field = "Options" if (under, key) == ("LogConfig", "Config") else key
+                rules_apply = shape_rules and key not in rules.PUBLIC_FIELDS
+                walked_items[shown] = self._walk(state, item, index, shape_rules=rules_apply, under=field)
+            return walked_items
         if isinstance(value, list | tuple):
             walked = []
             for position, item in enumerate(value):
@@ -210,11 +254,16 @@ class Redactor:
         return value
 
     def _replace_whole(self, state: _State, text: str, index: int) -> str:
-        # The element after a credential-named flag in an exec-form command: the whole string is the value.
+        # After a credential-named flag in an exec-form command, or under a credential-named label or driver option:
+        # the whole string is the value.
         known = state.store.get_for(text, index)
         return self._render(state, text, index, [_Candidate(0, len(text), known, forms.RAW)])
 
     def _redact_text(self, state: _State, text: str, index: int, *, shape_rules: bool) -> str:
+        return self._replaced(state, text, index, self._candidates(state, text, shape_rules=shape_rules))
+
+    def _candidates(self, state: _State, text: str, *, shape_rules: bool) -> list[_Candidate]:
+        # What is to be replaced, in order, none overlapping another or a marker this process issued.
         candidates = [
             _Candidate(hit.start, hit.end, entry, hit.form_id)
             for hit in state.matcher.find(text)
@@ -223,17 +272,18 @@ class Redactor:
         ]
         if shape_rules:
             candidates.extend(_Candidate(span.start, span.end, None, forms.RAW) for span in rules.find(text))
-        if not candidates:
-            return text
-        return self._render(state, text, index, _choose(candidates))
+        return _outside_markers(text, _choose(candidates), _own_marker_spans(state, text)) if candidates else []
 
     def _render(self, state: _State, text: str, index: int, chosen: list[_Candidate]) -> str:
         # `chosen` is non-overlapping and in order.  A marker this process issued is never replaced: doing so
         # would make it unreadable, so a write could no longer swap it back.  Output should never hold one,
         # since markers are swapped back before a write reaches the daemon, but redacting text twice would.
+        return self._replaced(state, text, index, _outside_markers(text, chosen, _own_marker_spans(state, text)))
+
+    def _replaced(self, state: _State, text: str, index: int, chosen: list[_Candidate]) -> str:
         pieces: list[str] = []
         position = 0
-        for candidate in _outside_markers(text, chosen, _own_marker_spans(state, text)):
+        for candidate in chosen:
             pieces.append(text[position : candidate.start])
             pieces.append(self._marker_for(state, candidate, text[candidate.start : candidate.end], index))
             position = candidate.end

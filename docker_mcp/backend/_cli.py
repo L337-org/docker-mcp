@@ -410,6 +410,35 @@ _plugin_cache: dict[str, tuple[float, bool]] = {}
 _plugin_cache_lock = threading.Lock()
 
 
+def run_python(code: str, stdin: bytes, *, timeout: float) -> bytes:
+    """Run a fixed script in a Python of its own, for work that must be possible to stop.
+
+    Args:
+        code: the script, which is never built from a caller's text; that goes in `stdin`
+        stdin: what it reads
+        timeout: the wall-clock limit in seconds
+
+    Returns:
+        bytes: what it wrote
+
+    Raises:
+        RemoteFailureError: it failed
+    """
+    done = subprocess.run(  # noqa: S603 - our own interpreter and a fixed script, no shell
+        [sys.executable, "-I", "-c", code],
+        shell=False,
+        capture_output=True,
+        timeout=timeout,
+        input=stdin,
+        env=_safe_env(),
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0) if sys.platform == "win32" else 0,
+        check=False,
+    )
+    if done.returncode:
+        raise RemoteFailureError(f"a helper process exited {done.returncode}: {_decode(done.stderr)[0].strip()}")
+    return done.stdout
+
+
 def _clear_plugin_cache() -> None:
     """Drop all cached plugin-availability results (used by tests; also handy after install/remove)."""
     with _plugin_cache_lock:
@@ -1000,13 +1029,13 @@ def raise_on_cli_failure(result: CliResult, command: str) -> None:
 
     Raises:
         RemoteFailureError: the subprocess exited non-zero; the message carries its
-            stderr.
+            stderr and stdout.
     """
     if result.returncode != 0:
-        raise RemoteFailureError(
-            f"`docker {command}` failed with exit code {result.returncode}: "
-            f"{result.stderr.strip() or result.stdout.strip() or '<no output>'}"
-        )
+        output = [text for text in (result.stderr.strip(), result.stdout.strip()) if text] or ["<no output>"]
+        if result.truncated:
+            output.append("(the output was longer than this server keeps, so some is missing)")
+        raise RemoteFailureError(f"`docker {command}` failed with exit code {result.returncode}: " + "\n".join(output))
 
 
 def parse_ndjson(text: str, *, truncated: bool = False, what: str = "docker output") -> list[dict]:
