@@ -9,10 +9,10 @@ import pytest
 from docker.errors import DockerException
 
 import docker_mcp._hosts as _hosts_mod
-import docker_mcp.tools.system as system_module
+import docker_mcp.backend.system as system_module
+import docker_mcp.tools.v2.system as system_tools
 from docker_mcp._hosts import Host, parse_registry
-from docker_mcp.exceptions import RemoteFailureError, ToolInputError, ToolRefusalError
-from docker_mcp.tools.system import (
+from docker_mcp.backend.system import (
     _get_client,
     system_close,
     system_df,
@@ -24,6 +24,7 @@ from docker_mcp.tools.system import (
     system_reconnect,
     system_version,
 )
+from docker_mcp.exceptions import RemoteFailureError, ToolInputError, ToolRefusalError
 
 
 def _set_multi(monkeypatch, spec="local=unix:///local.sock, prod=tcp://prod:2376"):
@@ -55,7 +56,7 @@ class _BlockingStream:
 def test_ping():
     mock_client = MagicMock()
     mock_client.ping.return_value = True
-    with patch("docker_mcp.tools.system._get_client", return_value=mock_client):
+    with patch("docker_mcp.backend.system._get_client", return_value=mock_client):
         assert system_ping() is True
     mock_client.ping.assert_called_once()
 
@@ -63,21 +64,21 @@ def test_ping():
 def test_version():
     mock_client = MagicMock()
     mock_client.version.return_value = {"Version": "24.0.0"}
-    with patch("docker_mcp.tools.system._get_client", return_value=mock_client):
+    with patch("docker_mcp.backend.system._get_client", return_value=mock_client):
         assert system_version() == {"Version": "24.0.0"}
 
 
 def test_info():
     mock_client = MagicMock()
     mock_client.info.return_value = {"ID": "abc"}
-    with patch("docker_mcp.tools.system._get_client", return_value=mock_client):
+    with patch("docker_mcp.backend.system._get_client", return_value=mock_client):
         assert system_info() == {"ID": "abc"}
 
 
 def _df(reply, **kwargs):
     mock_client = MagicMock()
     mock_client.df.return_value = reply
-    with patch("docker_mcp.tools.system._get_client", return_value=mock_client):
+    with patch("docker_mcp.backend.system._get_client", return_value=mock_client):
         return system_df(**kwargs)
 
 
@@ -212,7 +213,7 @@ def test_df_verbose_on_a_pre_v152_reply_returns_the_legacy_lists_as_items():
 def test_login():
     mock_client = MagicMock()
     mock_client.login.return_value = {"Status": "Login Succeeded"}
-    with patch("docker_mcp.tools.system._get_client", return_value=mock_client):
+    with patch("docker_mcp.backend.system._get_client", return_value=mock_client):
         result = system_login("user", "pass", registry="https://example.com")
     assert result == {"Status": "Login Succeeded"}
     # No `email`: the Engine removed it from AuthConfig at API v1.56 and had ignored it long
@@ -235,7 +236,7 @@ def _client_with_auths(auths: dict) -> MagicMock:
 
 def test_logout_clears_all_cached_credentials_by_default():
     mock_client = _client_with_auths({"docker.io": {"username": "u"}, "ghcr.io": {"username": "v"}})
-    with patch("docker_mcp.tools.system._get_client", return_value=mock_client):
+    with patch("docker_mcp.backend.system._get_client", return_value=mock_client):
         result = system_logout()
     assert sorted(result["cleared"]) == ["docker.io", "ghcr.io"]
     assert mock_client.api._auth_configs["auths"] == {}
@@ -243,7 +244,7 @@ def test_logout_clears_all_cached_credentials_by_default():
 
 def test_logout_clears_only_the_named_registry():
     mock_client = _client_with_auths({"docker.io": {"username": "u"}, "ghcr.io": {"username": "v"}})
-    with patch("docker_mcp.tools.system._get_client", return_value=mock_client):
+    with patch("docker_mcp.backend.system._get_client", return_value=mock_client):
         result = system_logout(registry="ghcr.io")
     assert result == {"cleared": ["ghcr.io"]}
     # The other registry's credential is left intact.
@@ -252,7 +253,7 @@ def test_logout_clears_only_the_named_registry():
 
 def test_logout_named_registry_not_present_is_a_noop():
     mock_client = _client_with_auths({"docker.io": {"username": "u"}})
-    with patch("docker_mcp.tools.system._get_client", return_value=mock_client):
+    with patch("docker_mcp.backend.system._get_client", return_value=mock_client):
         result = system_logout(registry="quay.io")
     assert result == {"cleared": []}
     assert set(mock_client.api._auth_configs["auths"]) == {"docker.io"}
@@ -262,14 +263,14 @@ def test_logout_degrades_to_noop_when_internal_shape_is_absent():
     # If a future docker-py drops/renames _auth_configs, logout must not raise.
     mock_client = MagicMock()
     mock_client.api._auth_configs = None
-    with patch("docker_mcp.tools.system._get_client", return_value=mock_client):
+    with patch("docker_mcp.backend.system._get_client", return_value=mock_client):
         assert system_logout() == {"cleared": []}
 
 
 def test_events_collects_full_stream_when_under_limit():
     mock_client = MagicMock()
     mock_client.events.return_value = iter([{"event": "a"}, {"event": "b"}])
-    with patch("docker_mcp.tools.system._get_client", return_value=mock_client):
+    with patch("docker_mcp.backend.system._get_client", return_value=mock_client):
         result = system_events(since="2024-01-01T00:00:00Z", until="2024-01-02T00:00:00Z")
     assert result == [{"event": "a"}, {"event": "b"}]
     mock_client.events.assert_called_once_with(since=1704067200.0, until=1704153600.0, filters=None, decode=True)
@@ -291,7 +292,7 @@ def test_events_collects_full_stream_when_under_limit():
 )
 def test_event_times_are_converted_the_way_the_cli_converts_them(monkeypatch, value, expected):
     # The Engine reads only a unix timestamp; anything else comes back as no events.
-    from docker_mcp.tools import system as system_module
+    from docker_mcp.backend import system as system_module
 
     monkeypatch.setattr(system_module.time, "time", lambda: 1_000_000.0)
     assert system_module._event_time(value, "since") == expected
@@ -300,7 +301,7 @@ def test_event_times_are_converted_the_way_the_cli_converts_them(monkeypatch, va
 @pytest.mark.parametrize("value", ["yesterday", "10x", "", "m", "nan", "inf", float("inf")])
 def test_an_event_time_the_cli_would_not_accept_is_refused(value):
     mock_client = MagicMock()
-    with patch("docker_mcp.tools.system._get_client", return_value=mock_client):
+    with patch("docker_mcp.backend.system._get_client", return_value=mock_client):
         with pytest.raises(ToolInputError, match="not a (finite )?unix timestamp"):
             system_events(since=value)
     mock_client.events.assert_not_called()
@@ -309,7 +310,7 @@ def test_an_event_time_the_cli_would_not_accept_is_refused(value):
 def test_events_stops_at_limit():
     mock_client = MagicMock()
     mock_client.events.return_value = iter([{"event": str(i)} for i in range(10)])
-    with patch("docker_mcp.tools.system._get_client", return_value=mock_client):
+    with patch("docker_mcp.backend.system._get_client", return_value=mock_client):
         result = system_events(limit=3)
     assert result == [{"event": "0"}, {"event": "1"}, {"event": "2"}]
 
@@ -320,7 +321,7 @@ def test_events_returns_on_timeout_when_stream_is_quiet():
     stream = _BlockingStream()
     mock_client = MagicMock()
     mock_client.events.return_value = stream
-    with patch("docker_mcp.tools.system._get_client", return_value=mock_client):
+    with patch("docker_mcp.backend.system._get_client", return_value=mock_client):
         result = system_events(timeout_seconds=0.1)
     assert result == []
     assert stream.close_calls >= 1
@@ -328,7 +329,7 @@ def test_events_returns_on_timeout_when_stream_is_quiet():
 
 def test_get_client_wraps_daemon_unreachable():
     system_module._clients.clear()
-    with patch("docker_mcp.tools.system._build_default_client", side_effect=DockerException("connection refused")):
+    with patch("docker_mcp.backend.system._build_default_client", side_effect=DockerException("connection refused")):
         with pytest.raises(RemoteFailureError, match="Cannot reach the Docker daemon"):
             _get_client()
     system_module._clients.clear()
@@ -353,7 +354,7 @@ def test_reconnect_rebuilds_default_from_pinned_endpoint():
     new_client = MagicMock()
     new_client.version.return_value = {"Version": "26.0.0"}
     system_module._clients["default"] = old_client
-    with patch("docker_mcp.tools.system._build_default_client", return_value=new_client):
+    with patch("docker_mcp.backend.system._build_default_client", return_value=new_client):
         result = system_reconnect()
     assert result == {"Version": "26.0.0"}
     assert system_module._clients["default"] is new_client
@@ -366,7 +367,7 @@ def test_reconnect_keeps_old_client_when_rebuild_unreachable():
     new_client = MagicMock()
     new_client.version.side_effect = DockerException("connection refused")
     system_module._clients["default"] = old_client
-    with patch("docker_mcp.tools.system._build_default_client", return_value=new_client):
+    with patch("docker_mcp.backend.system._build_default_client", return_value=new_client):
         with pytest.raises(RemoteFailureError, match="daemon is unreachable"):
             system_reconnect()
     # The working client must survive a failed rebuild, and the half-built one is closed.
@@ -394,7 +395,7 @@ def test_events_returns_collected_when_stream_close_raises():
 
     mock_client = MagicMock()
     mock_client.events.return_value = _FiniteRaisingCloseStream()
-    with patch("docker_mcp.tools.system._get_client", return_value=mock_client):
+    with patch("docker_mcp.backend.system._get_client", return_value=mock_client):
         result = system_events(limit=10)
     assert result == [{"event": "a"}, {"event": "b"}]
 
@@ -616,8 +617,8 @@ def test_build_default_client_honors_docker_host(monkeypatch):
     monkeypatch.setenv("DOCKER_HOST", "tcp://10.0.0.5:2375")
     sentinel = MagicMock()
     with (
-        patch("docker_mcp.tools.system.docker.from_env", return_value=sentinel) as from_env,
-        patch("docker_mcp.tools.system.docker.DockerClient") as ctor,
+        patch("docker_mcp.backend.system.docker.from_env", return_value=sentinel) as from_env,
+        patch("docker_mcp.backend.system.docker.DockerClient") as ctor,
     ):
         assert system_module._build_default_client() is sentinel
     # DOCKER_HOST goes through from_env (which applies its TLS env). use_context=False keeps docker-py
@@ -631,8 +632,8 @@ def test_build_default_client_uses_resolved_base_url(monkeypatch):
     monkeypatch.delenv("DOCKER_HOST", raising=False)
     sentinel = MagicMock()
     with (
-        patch("docker_mcp.tools.system.resolve_auto", return_value="unix:///x/docker.sock"),
-        patch("docker_mcp.tools.system.docker.DockerClient", return_value=sentinel) as ctor,
+        patch("docker_mcp.backend.system.resolve_auto", return_value="unix:///x/docker.sock"),
+        patch("docker_mcp.backend.system.docker.DockerClient", return_value=sentinel) as ctor,
     ):
         assert system_module._build_default_client() is sentinel
     ctor.assert_called_once_with(base_url="unix:///x/docker.sock")
@@ -642,8 +643,8 @@ def test_build_default_client_falls_back_to_from_env(monkeypatch):
     monkeypatch.delenv("DOCKER_HOST", raising=False)
     sentinel = MagicMock()
     with (
-        patch("docker_mcp.tools.system.resolve_auto", return_value=None),
-        patch("docker_mcp.tools.system.docker.from_env", return_value=sentinel) as from_env,
+        patch("docker_mcp.backend.system.resolve_auto", return_value=None),
+        patch("docker_mcp.backend.system.docker.from_env", return_value=sentinel) as from_env,
     ):
         assert system_module._build_default_client() is sentinel
     # This is the branch that actually needed the pin: no DOCKER_HOST and nothing from resolve_auto,
@@ -658,8 +659,8 @@ def test_build_default_client_keeps_the_context_pin_when_it_rewrites_the_url(mon
     monkeypatch.setenv("DOCKER_HOST", "ssh://bob@example.com")
     sentinel = MagicMock()
     with (
-        patch("docker_mcp.tools.system._ensure_ssh_port", return_value="ssh://bob@example.com:22"),
-        patch("docker_mcp.tools.system.docker.from_env", return_value=sentinel) as from_env,
+        patch("docker_mcp.backend.system._ensure_ssh_port", return_value="ssh://bob@example.com:22"),
+        patch("docker_mcp.backend.system.docker.from_env", return_value=sentinel) as from_env,
     ):
         assert system_module._build_default_client() is sentinel
     kwargs = from_env.call_args.kwargs
@@ -671,7 +672,7 @@ def test_from_env_no_context_pins_the_kwarg_and_forwards_the_rest():
     # The single choke point every from_env call goes through, so the pin can't be forgotten at a new
     # call site. A caller must not be able to override it back on.
     sentinel = MagicMock()
-    with patch("docker_mcp.tools.system.docker.from_env", return_value=sentinel) as from_env:
+    with patch("docker_mcp.backend.system.docker.from_env", return_value=sentinel) as from_env:
         assert system_module._from_env_no_context(timeout=7) is sentinel
     from_env.assert_called_once_with(use_context=False, timeout=7)
 
@@ -683,7 +684,7 @@ def test_get_client_routes_to_named_host(monkeypatch):
     _set_multi(monkeypatch)
     system_module._clients.clear()
     sentinel = MagicMock()
-    with patch("docker_mcp.tools.system._build_client", return_value=sentinel) as build:
+    with patch("docker_mcp.backend.system._build_client", return_value=sentinel) as build:
         assert _get_client("prod") is sentinel
         assert _get_client("prod") is sentinel  # cached: built once
     build.assert_called_once()
@@ -714,8 +715,8 @@ def test_build_client_uses_per_host_cert_dir(monkeypatch):
     host = Host("prod", "tcp://prod:2376", cert_dir="/certs/prod")
     sentinel, tls_obj = MagicMock(), MagicMock()
     with (
-        patch("docker_mcp.tools.system._tls_from_dir", return_value=tls_obj) as tls,
-        patch("docker_mcp.tools.system.docker.DockerClient", return_value=sentinel) as ctor,
+        patch("docker_mcp.backend.system._tls_from_dir", return_value=tls_obj) as tls,
+        patch("docker_mcp.backend.system.docker.DockerClient", return_value=sentinel) as ctor,
     ):
         assert system_module._build_client(host) is sentinel
     tls.assert_called_once_with("/certs/prod")
@@ -729,8 +730,8 @@ def test_build_client_falls_back_to_global_tls_env(monkeypatch):
     host = Host("prod", "tcp://prod:2376")  # no per-host cert dir
     sentinel, tls_obj = MagicMock(), MagicMock()
     with (
-        patch("docker_mcp.tools.system._tls_from_dir", return_value=tls_obj) as tls,
-        patch("docker_mcp.tools.system.docker.DockerClient", return_value=sentinel) as ctor,
+        patch("docker_mcp.backend.system._tls_from_dir", return_value=tls_obj) as tls,
+        patch("docker_mcp.backend.system.docker.DockerClient", return_value=sentinel) as ctor,
     ):
         assert system_module._build_client(host) is sentinel
     tls.assert_called_once_with("/global/certs")
@@ -742,7 +743,7 @@ def test_build_client_plaintext_when_no_tls(monkeypatch):
     monkeypatch.delenv("DOCKER_TLS_VERIFY", raising=False)
     host = Host("prod", "tcp://prod:2376")
     sentinel = MagicMock()
-    with patch("docker_mcp.tools.system.docker.DockerClient", return_value=sentinel) as ctor:
+    with patch("docker_mcp.backend.system.docker.DockerClient", return_value=sentinel) as ctor:
         assert system_module._build_client(host) is sentinel
     ctor.assert_called_once_with(base_url="tcp://prod:2376")  # no tls kwarg
 
@@ -781,8 +782,8 @@ def test_build_client_platform_default_ignores_ambient_docker_host(monkeypatch):
     monkeypatch.delenv("DOCKER_TLS_VERIFY", raising=False)
     sentinel = MagicMock()
     with (
-        patch("docker_mcp.tools.system.docker.DockerClient", return_value=sentinel) as ctor,
-        patch("docker_mcp.tools.system.docker.from_env") as from_env,
+        patch("docker_mcp.backend.system.docker.DockerClient", return_value=sentinel) as ctor,
+        patch("docker_mcp.backend.system.docker.from_env") as from_env,
     ):
         assert system_module._build_client(Host("local", None)) is sentinel
     ctor.assert_called_once_with()  # no base_url -> platform socket/npipe; ambient DOCKER_HOST ignored
@@ -844,7 +845,7 @@ def test_build_default_client_splices_ssh_config_port_into_docker_host(tmp_path,
     monkeypatch.setattr("os.path.expanduser", lambda p: str(config) if p == "~/.ssh/config" else p)
     monkeypatch.setenv("DOCKER_HOST", "ssh://bob@example.com")
     sentinel = MagicMock()
-    with patch("docker_mcp.tools.system.docker.from_env", return_value=sentinel) as from_env:
+    with patch("docker_mcp.backend.system.docker.from_env", return_value=sentinel) as from_env:
         assert system_module._build_default_client() is sentinel
     assert from_env.call_args.kwargs["environment"]["DOCKER_HOST"] == "ssh://bob@example.com:1234"
 
@@ -856,7 +857,7 @@ def test_build_client_splices_ssh_config_port_for_multi_host_ssh_entry(tmp_path,
     monkeypatch.setattr("os.path.expanduser", lambda p: str(config) if p == "~/.ssh/config" else p)
     host = Host("remote", "ssh://bob@example.com")
     sentinel = MagicMock()
-    with patch("docker_mcp.tools.system.docker.DockerClient", return_value=sentinel) as ctor:
+    with patch("docker_mcp.backend.system.docker.DockerClient", return_value=sentinel) as ctor:
         assert system_module._build_client(host) is sentinel
     ctor.assert_called_once_with(base_url="ssh://bob@example.com:1234")
 
@@ -950,7 +951,7 @@ def test_a_client_built_for_an_ssh_host_uses_the_adapter_and_the_url_keeps_the_h
         return MagicMock()
 
     original = _installed_adapter()
-    with patch("docker_mcp.tools.system.docker.DockerClient", side_effect=fake_client):
+    with patch("docker_mcp.backend.system.docker.DockerClient", side_effect=fake_client):
         system_module._build_client(Host("remote", "ssh://bob@example.com:2222"))
     assert seen["adapter"] is system_module._FamilyFallbackSSHAdapter
     assert seen["kwargs"] == {"base_url": "ssh://bob@example.com:2222"}
@@ -961,7 +962,7 @@ def test_the_adapter_swap_is_undone_when_building_a_client_fails(monkeypatch):
     _set_multi(monkeypatch)
     original = _installed_adapter()
     with (
-        patch("docker_mcp.tools.system.docker.DockerClient", side_effect=OSError("unreachable")),
+        patch("docker_mcp.backend.system.docker.DockerClient", side_effect=OSError("unreachable")),
         pytest.raises(OSError),
     ):
         system_module._build_client(Host("remote", "ssh://bob@example.com:2222"))
@@ -986,7 +987,8 @@ def _helper_result(**extra):
     ],
 )
 def test_system_wait_dispatches_each_daemon_kind_with_the_default_poll(kind, until, module, helper, target_key):
-    with patch(f"docker_mcp.tools.{module}.{helper}", return_value=_helper_result(**{target_key: "t"}, state="s")) as h:
+    reading = _helper_result(**{target_key: "t"}, state="s")
+    with patch(f"docker_mcp.backend.{module}.{helper}", return_value=reading) as h:
         result = system_module.system_wait(kind=kind, target="t", until=until, host="h")
     args = h.call_args
     assert args.args[:4] == ("t", until, 600.0, 2.0)
@@ -1004,14 +1006,14 @@ def test_system_wait_dispatches_each_daemon_kind_with_the_default_poll(kind, unt
 
 
 def test_system_wait_passes_each_kinds_own_options_through():
-    with patch("docker_mcp.tools.containers._wait_container", return_value=_helper_result()) as container:
+    with patch("docker_mcp.backend.containers._wait_container", return_value=_helper_result()) as container:
         system_module.system_wait(kind="container", target="c", until="log-match", pattern="ready", regex=True)
     assert container.call_args.kwargs == {"pattern": "ready", "regex": True, "host": None}
-    with patch("docker_mcp.tools.services._wait_service", return_value=_helper_result()) as service:
+    with patch("docker_mcp.backend.services._wait_service", return_value=_helper_result()) as service:
         system_module.system_wait(kind="service", target="s", until="running", replicas=3, poll_interval=0.5)
     assert service.call_args.args[3] == 0.5
     assert service.call_args.kwargs["replicas"] == 3
-    with patch("docker_mcp.tools.compose._wait_compose", return_value=_helper_result()) as compose:
+    with patch("docker_mcp.backend.compose._wait_compose", return_value=_helper_result()) as compose:
         system_module.system_wait(kind="compose", target="app", until="running", services=["web"])
     assert compose.call_args.kwargs["services"] == ["web"]
 
@@ -1027,7 +1029,7 @@ def test_system_wait_passes_each_kinds_own_options_through():
 )
 def test_system_wait_registry_tag_splits_the_target_and_polls_more_slowly(target, repository, tag):
     result_value = {"repository": repository, "tag": tag, "met": True, "timed_out": False, "waited_seconds": 1.0}
-    with patch("docker_mcp.tools.registry._wait_registry_tag", return_value=result_value) as h:
+    with patch("docker_mcp.backend.registry._wait_registry_tag", return_value=result_value) as h:
         result = system_module.system_wait(
             kind="registry_tag", target=target, until="present", username="u", password="p", limit=50
         )
@@ -1039,7 +1041,7 @@ def test_system_wait_registry_tag_splits_the_target_and_polls_more_slowly(target
 @pytest.mark.parametrize("target", ["alpine", "localhost:5000/app", "alpine@sha256:" + "a" * 64])
 def test_system_wait_registry_tag_needs_a_tag_not_a_digest(target):
     with (
-        patch("docker_mcp.tools.registry._wait_registry_tag") as h,
+        patch("docker_mcp.backend.registry._wait_registry_tag") as h,
         pytest.raises(ToolInputError, match="repository:tag"),
     ):
         system_module.system_wait(kind="registry_tag", target=target, until="present")
@@ -1068,12 +1070,12 @@ def test_system_wait_registry_tag_needs_a_tag_not_a_digest(target):
 def test_system_wait_refuses_what_does_not_belong_to_the_kind_before_waiting(call, message):
     call.setdefault("target", "alpine:1")
     helpers = [
-        "docker_mcp.tools.containers._wait_container",
-        "docker_mcp.tools.services._wait_service",
-        "docker_mcp.tools.nodes._wait_node",
-        "docker_mcp.tools.stack._wait_stack",
-        "docker_mcp.tools.compose._wait_compose",
-        "docker_mcp.tools.registry._wait_registry_tag",
+        "docker_mcp.backend.containers._wait_container",
+        "docker_mcp.backend.services._wait_service",
+        "docker_mcp.backend.nodes._wait_node",
+        "docker_mcp.backend.stack._wait_stack",
+        "docker_mcp.backend.compose._wait_compose",
+        "docker_mcp.backend.registry._wait_registry_tag",
     ]
     patches = [patch(h) for h in helpers]
     mocks = [p.start() for p in patches]
@@ -1089,7 +1091,7 @@ def test_system_wait_refuses_what_does_not_belong_to_the_kind_before_waiting(cal
 def test_system_wait_has_no_ceiling_short_of_what_a_socket_can_hold():
     # The owner chose no upper limit on the wait; only values a socket timeout cannot represent are refused.
     reading = {"met": True, "timed_out": False, "waited_seconds": 0.0}
-    with patch("docker_mcp.tools.containers._wait_container", return_value=reading) as helper:
+    with patch("docker_mcp.backend.containers._wait_container", return_value=reading) as helper:
         system_module.system_wait(
             kind="container", target="web", until="not-running", timeout_seconds=system_module._MAX_WAIT_SECONDS
         )
@@ -1097,9 +1099,9 @@ def test_system_wait_has_no_ceiling_short_of_what_a_socket_can_hold():
 
 
 def test_system_wait_refuses_a_kind_whose_domain_is_disabled(monkeypatch):
-    monkeypatch.setattr(system_module, "_WAIT_ENABLED", ("container",))
+    monkeypatch.setattr(system_tools, "_WAIT_ENABLED", ("container",))
     with pytest.raises(ToolInputError, match="enabled kinds: \\['container'\\]"):
-        system_module.system_wait(kind="stack", target="shop", until="removed")
+        system_tools._fit_to_enabled_kinds(system_module.system_wait)(kind="stack", target="shop", until="removed")
 
 
 def test_system_wait_bad_until_is_refused_on_the_wire(on_the_wire):
@@ -1110,8 +1112,8 @@ def test_system_wait_bad_until_is_refused_on_the_wire(on_the_wire):
 
 
 def _fitted(monkeypatch, enabled, stub):
-    monkeypatch.setattr(system_module, "_WAIT_ENABLED", enabled)
-    return system_module._fit_to_enabled_kinds(stub)
+    monkeypatch.setattr(system_tools, "_WAIT_ENABLED", enabled)
+    return system_tools._fit_to_enabled_kinds(stub)
 
 
 def test_fit_to_enabled_kinds_drops_a_disabled_kinds_lines_args_and_parameters(monkeypatch):
@@ -1181,21 +1183,15 @@ def test_system_wait_description_fits_what_claude_code_shows():
 
 def test_startup_preflight_prints_each_configuration_warning_even_when_the_daemon_is_down(capsys):
     warnings = ["DOCKER_MCP_SERVER_DISABLE names 'swram', ...", "host 'prod' is redacted without ro ..."]
-    with (
-        patch.object(system_module, "configuration_warnings", return_value=warnings),
-        patch.object(system_module, "_get_client", side_effect=DockerException("connection refused")),
-    ):
-        system_module.startup_preflight()
+    with patch.object(system_module, "_get_client", side_effect=DockerException("connection refused")):
+        system_module.startup_preflight(warnings)
     lines = capsys.readouterr().err.splitlines()
     assert lines[:2] == [f"docker-mcp-server: WARNING: {w}" for w in warnings]
 
 
 def test_startup_preflight_prints_no_warning_for_a_sound_configuration(capsys):
-    with (
-        patch.object(system_module, "configuration_warnings", return_value=[]),
-        patch.object(system_module, "_get_client", side_effect=DockerException("connection refused")),
-    ):
-        system_module.startup_preflight()
+    with patch.object(system_module, "_get_client", side_effect=DockerException("connection refused")):
+        system_module.startup_preflight([])
     assert "WARNING" not in capsys.readouterr().err
 
 

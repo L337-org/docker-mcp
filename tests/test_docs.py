@@ -334,7 +334,7 @@ def _contributing_layout_tree() -> str:
 def test_contributing_layout_tree_names_every_package_module():
     """The hand-drawn tree in CONTRIBUTING.md names every module and subpackage git would commit.
 
-    Covers `docker_mcp/` and `docker_mcp/tools/`, one level each: a subpackage such as `redaction/`
+    Covers `docker_mcp/`, `backend/` and `tools/`, one level each: a subpackage such as `redaction/`
     is named as a directory, not file by file.  Dunder modules are left out, since the tree describes
     only the ones a contributor needs.
     """
@@ -345,11 +345,11 @@ def test_contributing_layout_tree_names_every_package_module():
     expected = set()
     for path in repository_files("docker_mcp"):
         parts = path.split("/")
-        if len(parts) >= 3 and parts[1] == "tools":
+        if len(parts) >= 3 and parts[1] in ("backend", "tools"):
             child, is_dir = parts[2], len(parts) > 3
         else:
             child, is_dir = parts[1], len(parts) > 2
-        if child.startswith("__") or (child == "tools" and is_dir):
+        if child.startswith("__") or (child in ("backend", "tools") and is_dir):
             continue
         if not is_dir and not child.endswith(".py"):
             continue

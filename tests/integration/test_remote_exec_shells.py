@@ -10,7 +10,7 @@ import subprocess
 
 import pytest
 
-from docker_mcp.tools._ssh_proxy import PosixDialect, encode_env_value
+from docker_mcp.backend._ssh_proxy import PosixDialect, encode_env_value
 
 _VALUES = {
     "MULTI": "line1\nline2\n\n",

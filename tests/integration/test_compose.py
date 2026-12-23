@@ -6,8 +6,8 @@ from pathlib import Path
 
 import pytest
 
-from docker_mcp.tools._cli import has_plugin
-from docker_mcp.tools.compose import (
+from docker_mcp.backend._cli import has_plugin
+from docker_mcp.backend.compose import (
     compose_config,
     compose_down,
     compose_images,
@@ -19,8 +19,8 @@ from docker_mcp.tools.compose import (
     compose_unpause,
     compose_up,
 )
-from docker_mcp.tools.containers import container_logs, container_remove
-from docker_mcp.tools.system import system_wait
+from docker_mcp.backend.containers import container_logs, container_remove
+from docker_mcp.backend.system import system_wait
 from tests.integration.conftest import fail_unless_environmental
 
 # A tiny compose project: one alpine container that sleeps. Avoids pulling a large image
@@ -74,7 +74,7 @@ def _pull_or_skip(compose_project):
     """Pull project images upfront. Skip the test if the registry can't be reached in a reasonable time."""
     import subprocess
 
-    from docker_mcp.tools.compose import compose_pull
+    from docker_mcp.backend.compose import compose_pull
 
     try:
         result = compose_pull(

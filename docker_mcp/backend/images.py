@@ -11,15 +11,14 @@ from typing import cast
 
 from docker.errors import DockerException
 
-from docker_mcp.exceptions import RemoteFailureError, ToolInputError
-from docker_mcp.server import tool
-from docker_mcp.tools._utils import (
+from docker_mcp.backend._utils import (
     drop_none,
     host_read_path,
     open_host_read_file,
     stream_to_file,
 )
-from docker_mcp.tools.system import _get_client
+from docker_mcp.backend.system import _get_client
+from docker_mcp.exceptions import RemoteFailureError, ToolInputError
 
 
 def _dockerfile_outside_context(dockerfile: str, path: str) -> bool:
@@ -43,7 +42,6 @@ def _dockerfile_outside_context(dockerfile: str, path: str) -> bool:
     return os.path.relpath(absolute, path).startswith("..")
 
 
-@tool()
 def image_build(  # noqa: DOC101,DOC103,DOC501,DOC503
     path: str | None = None,
     tag: str | None = None,
@@ -140,7 +138,6 @@ def image_build(  # noqa: DOC101,DOC103,DOC501,DOC503
     return image.attrs
 
 
-@tool()
 def image_inspect(id_or_name: str, host: str | None = None) -> dict:  # noqa: DOC101,DOC103
     """
     Return the full inspect detail for a single local image.
@@ -161,7 +158,6 @@ def image_inspect(id_or_name: str, host: str | None = None) -> dict:  # noqa: DO
     return _get_client(host).images.get(id_or_name).attrs
 
 
-@tool()
 def image_registry_data(  # noqa: DOC101,DOC103
     repository: str,
     auth_config: dict | None = None,
@@ -189,7 +185,6 @@ def image_registry_data(  # noqa: DOC101,DOC103
     return _get_client(host).images.get_registry_data(repository, auth_config=auth_config).attrs
 
 
-@tool()
 def image_list(  # noqa: DOC101,DOC103
     repository: str | None = None,
     all: bool = False,
@@ -224,7 +219,6 @@ def image_list(  # noqa: DOC101,DOC103
     return client.api.images(name=repository, all=all, filters=filters)
 
 
-@tool()
 def image_pull(  # noqa: DOC101,DOC103
     repository: str,
     tag: str | None = None,
@@ -262,7 +256,6 @@ def image_pull(  # noqa: DOC101,DOC103
     return result.attrs
 
 
-@tool()
 def image_push(  # noqa: DOC101,DOC103,DOC501,DOC503
     repository: str, tag: str | None = None, auth_config: dict | None = None, host: str | None = None
 ) -> str:
@@ -300,7 +293,6 @@ def image_push(  # noqa: DOC101,DOC103,DOC501,DOC503
     return text
 
 
-@tool()
 def image_remove(  # noqa: DOC101,DOC103
     id_or_name: str,
     force: bool = False,
@@ -328,7 +320,6 @@ def image_remove(  # noqa: DOC101,DOC103
     return True
 
 
-@tool()
 def image_search(term: str, limit: int | None = None, host: str | None = None) -> list:  # noqa: DOC101,DOC103
     """
     Search Docker Hub for public images matching a term.
@@ -347,7 +338,6 @@ def image_search(term: str, limit: int | None = None, host: str | None = None) -
     return _get_client(host).images.search(term=term, limit=limit)
 
 
-@tool()
 def image_prune(  # noqa: DOC101,DOC103,DOC501,DOC503
     filters: dict | None = None,
     build_cache: bool = False,
@@ -390,7 +380,6 @@ def image_prune(  # noqa: DOC101,DOC103,DOC501,DOC503
     return {**result, "BuildCache": cache}
 
 
-@tool()
 def image_load(  # noqa: DOC101,DOC103,DOC501,DOC503
     data: bytes | None = None,
     from_file: str | None = None,
@@ -420,7 +409,6 @@ def image_load(  # noqa: DOC101,DOC103,DOC501,DOC503
         return [i.attrs for i in _get_client(host).images.load(handle)]
 
 
-@tool()
 def image_import(  # noqa: DOC101,DOC103,DOC501,DOC503
     repository: str | None = None,
     tag: str | None = None,
@@ -524,7 +512,6 @@ def image_import(  # noqa: DOC101,DOC103,DOC501,DOC503
     return api.import_image_from_url(cast(str, from_url), **common)
 
 
-@tool()
 def image_save(  # noqa: DOC101,DOC103
     id_or_name: str,
     dest_path: str,
@@ -553,7 +540,6 @@ def image_save(  # noqa: DOC101,DOC103
     return {"path": str(path), "bytes_written": written}
 
 
-@tool()
 def image_tag(  # noqa: DOC101,DOC103
     id_or_name: str, repository: str, tag: str | None = None, host: str | None = None
 ) -> bool:
@@ -581,7 +567,6 @@ def image_tag(  # noqa: DOC101,DOC103
     return image.tag(repository, tag=tag)
 
 
-@tool()
 def image_history(id_or_name: str, host: str | None = None) -> list:  # noqa: DOC101,DOC103
     """
     Return the layer history of an image.

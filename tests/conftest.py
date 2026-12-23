@@ -54,7 +54,7 @@ def _force_host_install(monkeypatch):
     even when run inside a devcontainer (where `/.dockerenv` exists), so existing `stream_to_file`
     tests don't trip the mount check. Tests that exercise the in-container behaviour re-patch it.
     """
-    monkeypatch.setattr("docker_mcp.tools._utils.in_container", lambda: False)
+    monkeypatch.setattr("docker_mcp.backend._utils.in_container", lambda: False)
 
 
 @pytest.fixture(autouse=True)

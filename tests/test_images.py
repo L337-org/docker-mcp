@@ -5,8 +5,7 @@ import pytest
 from docker.errors import APIError
 from mcp.server.mcpserver.exceptions import ToolError
 
-from docker_mcp.exceptions import RemoteFailureError, ToolInputError
-from docker_mcp.tools.images import (
+from docker_mcp.backend.images import (
     image_build,
     image_history,
     image_import,
@@ -22,10 +21,11 @@ from docker_mcp.tools.images import (
     image_search,
     image_tag,
 )
+from docker_mcp.exceptions import RemoteFailureError, ToolInputError
 
 
 def _patch():
-    return patch("docker_mcp.tools.images._get_client")
+    return patch("docker_mcp.backend.images._get_client")
 
 
 def test_image_build():

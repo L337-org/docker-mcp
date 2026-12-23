@@ -100,7 +100,7 @@ _harvests_lock = threading.Lock()
 
 def _client_for(label: str) -> Any:
     # Imported here: docker_mcp.tools imports docker_mcp.server, which imports this module.
-    from docker_mcp.tools.system import _get_client
+    from docker_mcp.backend.system import _get_client
 
     return _get_client(label)
 

@@ -3,9 +3,8 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
-from docker_mcp.exceptions import RemoteFailureError, ToolInputError
-from docker_mcp.tools._cli import CliResult
-from docker_mcp.tools.compose import (
+from docker_mcp.backend._cli import CliResult
+from docker_mcp.backend.compose import (
     _global_args,
     _split_cp_arg,
     _wait_compose,
@@ -30,13 +29,14 @@ from docker_mcp.tools.compose import (
     compose_unpause,
     compose_up,
 )
+from docker_mcp.exceptions import RemoteFailureError, ToolInputError
 
 
 @pytest.fixture(autouse=True)
 def _stub_plugin_check():  # pyright: ignore[reportUnusedFunction]
     # Every test that calls `_run_compose` ultimately calls `require_plugin("compose")`.
     # We don't want those tests to shell out to a real `docker compose version` probe.
-    with patch("docker_mcp.tools.compose.require_plugin"):
+    with patch("docker_mcp.backend.compose.require_plugin"):
         yield
 
 
@@ -92,7 +92,7 @@ def test_global_args_multiple_files_and_profiles():
 
 
 def test_compose_up_minimal_uses_detach():
-    with patch("docker_mcp.tools.compose.run_docker", return_value=_ok()) as run:
+    with patch("docker_mcp.backend.compose.run_docker", return_value=_ok()) as run:
         compose_up()
     args = run.call_args.args[0]
     assert args[:2] == ["compose", "up"]
@@ -100,7 +100,7 @@ def test_compose_up_minimal_uses_detach():
 
 
 def test_compose_up_passes_global_flags_and_subcommand_flags():
-    with patch("docker_mcp.tools.compose.run_docker", return_value=_ok()) as run:
+    with patch("docker_mcp.backend.compose.run_docker", return_value=_ok()) as run:
         compose_up(
             project_dir="/tmp/proj",
             files=["docker-compose.yml", "docker-compose.override.yml"],
@@ -132,7 +132,7 @@ def test_compose_up_passes_global_flags_and_subcommand_flags():
 
 
 def test_compose_down_includes_volumes_and_orphans_when_set():
-    with patch("docker_mcp.tools.compose.run_docker", return_value=_ok()) as run:
+    with patch("docker_mcp.backend.compose.run_docker", return_value=_ok()) as run:
         compose_down(volumes=True, remove_orphans=True)
     args = run.call_args.args[0]
     assert "down" in args
@@ -145,7 +145,7 @@ def test_compose_down_includes_volumes_and_orphans_when_set():
 
 def test_compose_ps_parses_ndjson():
     body = '{"Name":"web","State":"running"}\n{"Name":"db","State":"running"}\n'
-    with patch("docker_mcp.tools.compose.run_docker", return_value=_ok(body)):
+    with patch("docker_mcp.backend.compose.run_docker", return_value=_ok(body)):
         result = compose_ps()
     assert result["services"] == [
         {"Name": "web", "State": "running"},
@@ -157,13 +157,13 @@ def test_compose_ps_parses_ndjson():
 
 
 def test_compose_ps_handles_single_object_response():
-    with patch("docker_mcp.tools.compose.run_docker", return_value=_ok('{"Name":"web"}')):
+    with patch("docker_mcp.backend.compose.run_docker", return_value=_ok('{"Name":"web"}')):
         result = compose_ps()
     assert result["services"] == [{"Name": "web"}]
 
 
 def test_compose_ps_returns_empty_services_on_failure():
-    with patch("docker_mcp.tools.compose.run_docker", return_value=_fail("no such project")):
+    with patch("docker_mcp.backend.compose.run_docker", return_value=_fail("no such project")):
         result = compose_ps()
     assert result["services"] == []
     assert result["raw"]["returncode"] == 1
@@ -173,7 +173,7 @@ def test_compose_ps_returns_empty_services_on_failure():
 
 
 def test_compose_ps_passes_all_and_services():
-    with patch("docker_mcp.tools.compose.run_docker", return_value=_ok("[]")) as run:
+    with patch("docker_mcp.backend.compose.run_docker", return_value=_ok("[]")) as run:
         compose_ps(services=["web"], all=True)
     args = run.call_args.args[0]
     assert args[-3:] == ["--all", "web"] or args[-2:] == ["--all", "web"] or "--all" in args
@@ -183,7 +183,7 @@ def test_compose_ps_passes_all_and_services():
 
 
 def test_compose_logs_default_tail_and_no_color():
-    with patch("docker_mcp.tools.compose.run_docker", return_value=_ok("hello")) as run:
+    with patch("docker_mcp.backend.compose.run_docker", return_value=_ok("hello")) as run:
         result = compose_logs()
     args = run.call_args.args[0]
     assert "--no-color" in args
@@ -194,21 +194,21 @@ def test_compose_logs_default_tail_and_no_color():
 
 
 def test_compose_logs_tail_all_literal():
-    with patch("docker_mcp.tools.compose.run_docker", return_value=_ok()) as run:
+    with patch("docker_mcp.backend.compose.run_docker", return_value=_ok()) as run:
         compose_logs(tail="all")
     args = run.call_args.args[0]
     assert args[args.index("--tail") + 1] == "all"
 
 
 def test_compose_logs_tail_defaults_bounded():
-    with patch("docker_mcp.tools.compose.run_docker", return_value=_ok()) as run:
+    with patch("docker_mcp.backend.compose.run_docker", return_value=_ok()) as run:
         compose_logs()
     args = run.call_args.args[0]
     assert args[args.index("--tail") + 1] == "200"
 
 
 def test_compose_logs_with_since_until_timestamps_services():
-    with patch("docker_mcp.tools.compose.run_docker", return_value=_ok()) as run:
+    with patch("docker_mcp.backend.compose.run_docker", return_value=_ok()) as run:
         compose_logs(since="10m", until="2024-01-01T00:00:00", timestamps=True, services=["web"])
     args = run.call_args.args[0]
     assert args[args.index("--since") + 1] == "10m"
@@ -222,7 +222,7 @@ def test_compose_logs_with_since_until_timestamps_services():
 
 def test_compose_config_default_returns_yaml_text():
     yaml_text = "services:\n  web:\n    image: nginx\n"
-    with patch("docker_mcp.tools.compose.run_docker", return_value=_ok(yaml_text)) as run:
+    with patch("docker_mcp.backend.compose.run_docker", return_value=_ok(yaml_text)) as run:
         result = compose_config()
     args = run.call_args.args[0]
     assert "config" in args
@@ -231,7 +231,7 @@ def test_compose_config_default_returns_yaml_text():
 
 
 def test_compose_config_json_returns_parsed_dict():
-    with patch("docker_mcp.tools.compose.run_docker", return_value=_ok('{"services": {"web": {}}}')) as run:
+    with patch("docker_mcp.backend.compose.run_docker", return_value=_ok('{"services": {"web": {}}}')) as run:
         result = compose_config(format="json")
     args = run.call_args.args[0]
     assert args[args.index("--format") + 1] == "json"
@@ -239,7 +239,7 @@ def test_compose_config_json_returns_parsed_dict():
 
 
 def test_compose_config_services_only_lists_names():
-    with patch("docker_mcp.tools.compose.run_docker", return_value=_ok("web\ndb\n")) as run:
+    with patch("docker_mcp.backend.compose.run_docker", return_value=_ok("web\ndb\n")) as run:
         result = compose_config(services_only=True)
     args = run.call_args.args[0]
     assert "--services" in args
@@ -248,7 +248,7 @@ def test_compose_config_services_only_lists_names():
 
 
 def test_compose_config_returns_none_on_failure():
-    with patch("docker_mcp.tools.compose.run_docker", return_value=_fail("invalid compose file")):
+    with patch("docker_mcp.backend.compose.run_docker", return_value=_fail("invalid compose file")):
         result = compose_config(format="json")
     assert result["config"] is None
     assert result["raw"]["returncode"] == 1
@@ -257,9 +257,9 @@ def test_compose_config_returns_none_on_failure():
 
 def test_compose_config_leaves_stdout_out_of_raw_once_config_carries_it():
     yaml_body = "services:\n  web: {}\n"
-    with patch("docker_mcp.tools.compose.run_docker", return_value=_ok(yaml_body)):
+    with patch("docker_mcp.backend.compose.run_docker", return_value=_ok(yaml_body)):
         rendered = compose_config()
-    with patch("docker_mcp.tools.compose.run_docker", return_value=_ok('{"services": {"web": {}}}')):
+    with patch("docker_mcp.backend.compose.run_docker", return_value=_ok('{"services": {"web": {}}}')):
         parsed = compose_config(format="json")
     assert (rendered["config"], parsed["config"]) == (yaml_body, {"services": {"web": {}}})
     for result in (rendered, parsed):
@@ -270,7 +270,7 @@ def test_compose_config_leaves_stdout_out_of_raw_once_config_carries_it():
 
 
 def test_compose_build_flags():
-    with patch("docker_mcp.tools.compose.run_docker", return_value=_ok()) as run:
+    with patch("docker_mcp.backend.compose.run_docker", return_value=_ok()) as run:
         compose_build(pull=True, no_cache=True, services=["web"])
     args = run.call_args.args[0]
     assert "build" in args
@@ -280,7 +280,7 @@ def test_compose_build_flags():
 
 
 def test_compose_pull_ignore_failures():
-    with patch("docker_mcp.tools.compose.run_docker", return_value=_ok()) as run:
+    with patch("docker_mcp.backend.compose.run_docker", return_value=_ok()) as run:
         compose_pull(ignore_pull_failures=True, services=["web", "db"])
     args = run.call_args.args[0]
     assert "pull" in args
@@ -289,7 +289,7 @@ def test_compose_pull_ignore_failures():
 
 
 def test_compose_restart_with_stop_timeout():
-    with patch("docker_mcp.tools.compose.run_docker", return_value=_ok()) as run:
+    with patch("docker_mcp.backend.compose.run_docker", return_value=_ok()) as run:
         compose_restart(stop_timeout_seconds=30, services=["web"])
     args = run.call_args.args[0]
     assert "restart" in args
@@ -301,7 +301,7 @@ def test_compose_restart_with_stop_timeout():
 
 
 def test_compose_run_is_always_detached_keeps_its_container_and_has_no_tty():
-    with patch("docker_mcp.tools.compose.run_docker", return_value=_ok()) as run:
+    with patch("docker_mcp.backend.compose.run_docker", return_value=_ok()) as run:
         compose_run(service="web", command=["python", "-V"])
     args = run.call_args.args[0]
     assert args[:2] == ["compose", "run"]
@@ -315,7 +315,7 @@ def test_compose_run_is_always_detached_keeps_its_container_and_has_no_tty():
 
 
 def test_compose_run_with_env_workdir_user_name():
-    with patch("docker_mcp.tools.compose.run_docker", return_value=_ok()) as run:
+    with patch("docker_mcp.backend.compose.run_docker", return_value=_ok()) as run:
         compose_run(
             service="web",
             command=["sh", "-c", "echo hi"],
@@ -337,7 +337,7 @@ def test_compose_run_with_env_workdir_user_name():
 
 
 def test_compose_exec_uses_no_tty_and_passes_argv():
-    with patch("docker_mcp.tools.compose.run_docker", return_value=_ok()) as run:
+    with patch("docker_mcp.backend.compose.run_docker", return_value=_ok()) as run:
         compose_exec(service="web", command=["ls", "/srv"])
     args = run.call_args.args[0]
     assert args[:2] == ["compose", "exec"]
@@ -347,7 +347,7 @@ def test_compose_exec_uses_no_tty_and_passes_argv():
 
 
 def test_compose_exec_with_index_workdir_user_env():
-    with patch("docker_mcp.tools.compose.run_docker", return_value=_ok()) as run:
+    with patch("docker_mcp.backend.compose.run_docker", return_value=_ok()) as run:
         compose_exec(
             service="web",
             command=["env"],
@@ -369,20 +369,20 @@ def test_compose_exec_with_index_workdir_user_env():
 
 def test_compose_ls_parses_array():
     body = '[{"Name":"demo","Status":"running(2)"}]'
-    with patch("docker_mcp.tools.compose.run_docker", return_value=_ok(body)):
+    with patch("docker_mcp.backend.compose.run_docker", return_value=_ok(body)):
         result = compose_list()
     assert result == [{"Name": "demo", "Status": "running(2)"}]
 
 
 def test_compose_ls_all_flag():
-    with patch("docker_mcp.tools.compose.run_docker", return_value=_ok("[]")) as run:
+    with patch("docker_mcp.backend.compose.run_docker", return_value=_ok("[]")) as run:
         compose_list(all=True)
     args = run.call_args.args[0]
     assert "--all" in args
 
 
 def test_compose_ls_raises_on_failure():
-    with patch("docker_mcp.tools.compose.run_docker", return_value=_fail("daemon unreachable")):
+    with patch("docker_mcp.backend.compose.run_docker", return_value=_fail("daemon unreachable")):
         with pytest.raises(RemoteFailureError, match="daemon unreachable"):
             compose_list()
 
@@ -391,7 +391,7 @@ def test_compose_ls_raises_on_failure():
 
 
 def test_compose_stop_with_timeout_and_services():
-    with patch("docker_mcp.tools.compose.run_docker", return_value=_ok()) as run:
+    with patch("docker_mcp.backend.compose.run_docker", return_value=_ok()) as run:
         compose_stop(project_dir="/srv/app", stop_timeout_seconds=15, services=["web"])
     args = run.call_args.args[0]
     assert "stop" in args
@@ -406,7 +406,7 @@ def test_compose_stop_rejects_flag_like_service():
 
 
 def test_compose_start_passes_services_last():
-    with patch("docker_mcp.tools.compose.run_docker", return_value=_ok()) as run:
+    with patch("docker_mcp.backend.compose.run_docker", return_value=_ok()) as run:
         compose_start(project_name="demo", services=["web", "db"])
     args = run.call_args.args[0]
     assert "start" in args
@@ -415,7 +415,7 @@ def test_compose_start_passes_services_last():
 
 
 def test_compose_start_returns_raw_dict_on_failure():
-    with patch("docker_mcp.tools.compose.run_docker", return_value=_fail("no such project")):
+    with patch("docker_mcp.backend.compose.run_docker", return_value=_fail("no such project")):
         result = compose_start()
     assert result["returncode"] == 1
     assert "no such project" in result["stderr"]
@@ -426,7 +426,7 @@ def test_compose_start_returns_raw_dict_on_failure():
 
 def test_compose_images_parses_json_list():
     body = '[{"Service":"web","Repository":"nginx","Tag":"1.27"}]'
-    with patch("docker_mcp.tools.compose.run_docker", return_value=_ok(body)) as run:
+    with patch("docker_mcp.backend.compose.run_docker", return_value=_ok(body)) as run:
         result = compose_images(project_dir="/srv/app", services=["web"])
     assert result == [{"Service": "web", "Repository": "nginx", "Tag": "1.27"}]
     argv = run.call_args.args[0]
@@ -436,12 +436,12 @@ def test_compose_images_parses_json_list():
 
 
 def test_compose_images_single_object_wrapped():
-    with patch("docker_mcp.tools.compose.run_docker", return_value=_ok('{"Service":"web"}')):
+    with patch("docker_mcp.backend.compose.run_docker", return_value=_ok('{"Service":"web"}')):
         assert compose_images() == [{"Service": "web"}]
 
 
 def test_compose_images_raises_on_failure():
-    with patch("docker_mcp.tools.compose.run_docker", return_value=_fail("no such project")):
+    with patch("docker_mcp.backend.compose.run_docker", return_value=_fail("no such project")):
         with pytest.raises(RemoteFailureError, match="compose images"):
             compose_images()
 
@@ -450,7 +450,7 @@ def test_compose_images_raises_on_failure():
 
 
 def test_compose_port_parses_host_and_port():
-    with patch("docker_mcp.tools.compose.run_docker", return_value=_ok("0.0.0.0:49153\n")) as run:
+    with patch("docker_mcp.backend.compose.run_docker", return_value=_ok("0.0.0.0:49153\n")) as run:
         result = compose_port("web", 80, protocol="tcp")
     assert result["published"] == "0.0.0.0:49153"
     assert result["host"] == "0.0.0.0"  # noqa: S104 — asserting parsed CLI output, not binding a socket
@@ -462,7 +462,7 @@ def test_compose_port_parses_host_and_port():
 
 
 def test_compose_port_passes_index_and_udp():
-    with patch("docker_mcp.tools.compose.run_docker", return_value=_ok("0.0.0.0:5353")) as run:
+    with patch("docker_mcp.backend.compose.run_docker", return_value=_ok("0.0.0.0:5353")) as run:
         compose_port("dns", 53, protocol="udp", index=2)
     argv = run.call_args.args[0]
     assert "udp" in argv
@@ -470,7 +470,7 @@ def test_compose_port_passes_index_and_udp():
 
 
 def test_compose_port_unpublished_is_none():
-    with patch("docker_mcp.tools.compose.run_docker", return_value=_ok("")):
+    with patch("docker_mcp.backend.compose.run_docker", return_value=_ok("")):
         result = compose_port("web", 80)
     assert result["published"] is None
     assert result["host"] is None and result["port"] is None
@@ -480,7 +480,7 @@ def test_compose_port_unpublished_is_none():
 def test_compose_port_multiline_parses_first_binding_and_lists_all():
     # A port can be published on several addresses (IPv4 + IPv6); each is its own line.
     out = "0.0.0.0:8080\n[::]:8080\n"
-    with patch("docker_mcp.tools.compose.run_docker", return_value=_ok(out)):
+    with patch("docker_mcp.backend.compose.run_docker", return_value=_ok(out)):
         result = compose_port("web", 80)
     # First binding drives the scalar fields; no newline/second-line leakage into host.
     assert result["published"] == "0.0.0.0:8080"
@@ -491,7 +491,7 @@ def test_compose_port_multiline_parses_first_binding_and_lists_all():
 
 
 def test_compose_port_raises_on_failure():
-    with patch("docker_mcp.tools.compose.run_docker", return_value=_fail("no such service")):
+    with patch("docker_mcp.backend.compose.run_docker", return_value=_fail("no such service")):
         with pytest.raises(RemoteFailureError, match="compose port"):
             compose_port("web", 80)
 
@@ -520,8 +520,8 @@ def _compose_container(name, service, status, health=None, exit_code=0, oneoff=F
 def _compose_wait(readings, until, **kwargs):
     """Run the compose wait against successive container listings, without sleeping."""
     with (
-        patch("docker_mcp.tools.compose._get_client") as get_client,
-        patch("docker_mcp.tools.compose.time.sleep") as sleep,
+        patch("docker_mcp.backend.compose._get_client") as get_client,
+        patch("docker_mcp.backend.compose.time.sleep") as sleep,
     ):
         get_client.return_value.containers.list.side_effect = readings
         kwargs.setdefault("timeout_seconds", 5)
@@ -683,7 +683,7 @@ def test_compose_wait_times_out_with_the_last_reading():
     [(-1, 1.0, "timeout_seconds must be >= 0"), (5, 0, "poll_interval must be > 0")],
 )
 def test_compose_wait_rejects_a_bad_bound_before_reading(timeout, interval, message):
-    with patch("docker_mcp.tools.compose._get_client") as get_client, pytest.raises(ToolInputError, match=message):
+    with patch("docker_mcp.backend.compose._get_client") as get_client, pytest.raises(ToolInputError, match=message):
         _wait_compose("app", "running", timeout, interval)
     get_client.assert_not_called()
 
@@ -692,7 +692,7 @@ def test_compose_wait_rejects_a_bad_bound_before_reading(timeout, interval, mess
 
 
 def test_compose_top_returns_raw_output():
-    with patch("docker_mcp.tools.compose.run_docker", return_value=_ok("UID PID ...")) as run:
+    with patch("docker_mcp.backend.compose.run_docker", return_value=_ok("UID PID ...")) as run:
         result = compose_top(services=["web"])
     assert result["stdout"] == "UID PID ..."
     argv = run.call_args.args[0]
@@ -704,7 +704,7 @@ def test_compose_top_returns_raw_output():
 
 
 def test_compose_cp_builds_args_both_positionals():
-    with patch("docker_mcp.tools.compose.run_docker", return_value=_ok()) as run:
+    with patch("docker_mcp.backend.compose.run_docker", return_value=_ok()) as run:
         compose_cp("web:/app/log.txt", "/tmp/log.txt", index=2, all_containers=True)
     argv = run.call_args.args[0]
     assert "cp" in argv
@@ -723,7 +723,7 @@ def test_compose_cp_rejects_stdout_dash_dest():
 
 
 def test_compose_kill_default_signal_omits_flag():
-    with patch("docker_mcp.tools.compose.run_docker", return_value=_ok()) as run:
+    with patch("docker_mcp.backend.compose.run_docker", return_value=_ok()) as run:
         compose_kill(services=["web"])
     argv = run.call_args.args[0]
     assert "kill" in argv
@@ -732,7 +732,7 @@ def test_compose_kill_default_signal_omits_flag():
 
 
 def test_compose_kill_custom_signal():
-    with patch("docker_mcp.tools.compose.run_docker", return_value=_ok()) as run:
+    with patch("docker_mcp.backend.compose.run_docker", return_value=_ok()) as run:
         compose_kill(signal="SIGTERM", remove_orphans=True)
     argv = run.call_args.args[0]
     assert "--signal" in argv and "SIGTERM" in argv
@@ -740,10 +740,10 @@ def test_compose_kill_custom_signal():
 
 
 def test_compose_pause_and_unpause():
-    with patch("docker_mcp.tools.compose.run_docker", return_value=_ok()) as run:
+    with patch("docker_mcp.backend.compose.run_docker", return_value=_ok()) as run:
         compose_pause(services=["web"])
     assert "pause" in run.call_args.args[0]
-    with patch("docker_mcp.tools.compose.run_docker", return_value=_ok()) as run:
+    with patch("docker_mcp.backend.compose.run_docker", return_value=_ok()) as run:
         compose_unpause(services=["web"])
     assert "unpause" in run.call_args.args[0]
 
@@ -757,10 +757,10 @@ def test_compose_stages_the_project_directory_when_there_is_no_local_plugin():
     that directory over first — and the `-f` values go with it so an absolute one can be reconciled.
     """
     with (
-        patch("docker_mcp.tools.compose.should_remote_exec", return_value=True) as should,
-        patch("docker_mcp.tools.compose.remote_stage_and_exec", return_value=_ok("")) as staged,
-        patch("docker_mcp.tools.compose.run_docker") as run,
-        patch("docker_mcp.tools.compose.require_plugin") as require,
+        patch("docker_mcp.backend.compose.should_remote_exec", return_value=True) as should,
+        patch("docker_mcp.backend.compose.remote_stage_and_exec", return_value=_ok("")) as staged,
+        patch("docker_mcp.backend.compose.run_docker") as run,
+        patch("docker_mcp.backend.compose.require_plugin") as require,
     ):
         compose_up(project_dir="/srv/app", files=["docker-compose.yml"], host="prod")
     run.assert_not_called()
@@ -774,8 +774,8 @@ def test_compose_stages_the_project_directory_when_there_is_no_local_plugin():
 def test_compose_passes_project_dir_none_through_so_the_backend_resolves_it():
     # The backend turns None into the server's own cwd; the tool must not pre-empt that with a guess.
     with (
-        patch("docker_mcp.tools.compose.should_remote_exec", return_value=True),
-        patch("docker_mcp.tools.compose.remote_stage_and_exec", return_value=_ok("")) as staged,
+        patch("docker_mcp.backend.compose.should_remote_exec", return_value=True),
+        patch("docker_mcp.backend.compose.remote_stage_and_exec", return_value=_ok("")) as staged,
     ):
         compose_ps(host="prod")
     assert staged.call_args.kwargs["cwd"] is None
@@ -783,10 +783,10 @@ def test_compose_passes_project_dir_none_through_so_the_backend_resolves_it():
 
 def test_compose_uses_the_local_cli_when_it_can():
     with (
-        patch("docker_mcp.tools.compose.should_remote_exec", return_value=False),
-        patch("docker_mcp.tools.compose.remote_stage_and_exec") as staged,
-        patch("docker_mcp.tools.compose.run_docker", return_value=_ok("")) as run,
-        patch("docker_mcp.tools.compose.require_plugin") as require,
+        patch("docker_mcp.backend.compose.should_remote_exec", return_value=False),
+        patch("docker_mcp.backend.compose.remote_stage_and_exec") as staged,
+        patch("docker_mcp.backend.compose.run_docker", return_value=_ok("")) as run,
+        patch("docker_mcp.backend.compose.require_plugin") as require,
     ):
         compose_down(project_dir="/srv/app", host="prod")
     staged.assert_not_called()
@@ -797,9 +797,9 @@ def test_compose_uses_the_local_cli_when_it_can():
 def test_compose_list_runs_remotely_without_staging_anything():
     # The one compose tool that asks the daemon rather than reading a directory.
     with (
-        patch("docker_mcp.tools.compose.should_remote_exec", return_value=True),
-        patch("docker_mcp.tools.compose.remote_stage_and_exec") as staged,
-        patch("docker_mcp.tools.compose.remote_exec_cli", return_value=_ok("[]")) as remote,
+        patch("docker_mcp.backend.compose.should_remote_exec", return_value=True),
+        patch("docker_mcp.backend.compose.remote_stage_and_exec") as staged,
+        patch("docker_mcp.backend.compose.remote_exec_cli", return_value=_ok("[]")) as remote,
     ):
         assert compose_list(host="prod") == []
     staged.assert_not_called()
@@ -808,8 +808,8 @@ def test_compose_list_runs_remotely_without_staging_anything():
 
 def test_compose_cp_still_works_on_the_local_path():
     with (
-        patch("docker_mcp.tools.compose.should_remote_exec", return_value=False),
-        patch("docker_mcp.tools.compose.run_docker", return_value=_ok("")) as run,
+        patch("docker_mcp.backend.compose.should_remote_exec", return_value=False),
+        patch("docker_mcp.backend.compose.run_docker", return_value=_ok("")) as run,
     ):
         compose_cp("web:/etc/app.conf", "/tmp/app.conf")
     assert run.call_args.args[0][-2:] == ["web:/etc/app.conf", "/tmp/app.conf"]
@@ -818,9 +818,9 @@ def test_compose_cp_still_works_on_the_local_path():
 def test_compose_cp_prefers_the_local_cli_even_when_ssh_is_configured():
     """A usable local CLI always wins — the remote session is never even opened."""
     with (
-        patch("docker_mcp.tools.compose.should_remote_exec", return_value=False),
-        patch("docker_mcp.tools.compose.remote_cli_session") as session_cm,
-        patch("docker_mcp.tools.compose.run_docker", return_value=_ok("")),
+        patch("docker_mcp.backend.compose.should_remote_exec", return_value=False),
+        patch("docker_mcp.backend.compose.remote_cli_session") as session_cm,
+        patch("docker_mcp.backend.compose.run_docker", return_value=_ok("")),
     ):
         compose_cp("web:/etc/app.conf", "/tmp/app.conf", host="prod")
     session_cm.assert_not_called()
@@ -845,7 +845,7 @@ def test_split_cp_arg_treats_a_dot_relative_path_as_local():
 def test_split_cp_arg_treats_a_windows_absolute_path_as_local(monkeypatch):
     # os.path.isabs reflects the platform docker-mcp-server itself runs on; simulate the Windows
     # answer here rather than relying on the CI runner's own platform.
-    monkeypatch.setattr("docker_mcp.tools.compose.os.path.isabs", lambda p: p.startswith("C:\\"))
+    monkeypatch.setattr("docker_mcp.backend.compose.os.path.isabs", lambda p: p.startswith("C:\\"))
     assert _split_cp_arg("C:\\Users\\me\\log.txt") == ("", "C:\\Users\\me\\log.txt")
 
 
@@ -859,9 +859,9 @@ def test_compose_cp_remote_stages_the_project_dir_then_the_local_source(tmp_path
     source_file.write_text("hi", encoding="utf-8")
     session = _fake_session()
     with (
-        patch("docker_mcp.tools.compose.should_remote_exec", return_value=True),
-        patch("docker_mcp.tools.compose.remote_cli_session", _session_cm(session)),
-        patch("docker_mcp.tools.compose.run_in_session", return_value=_ok("")) as run_in_session,
+        patch("docker_mcp.backend.compose.should_remote_exec", return_value=True),
+        patch("docker_mcp.backend.compose.remote_cli_session", _session_cm(session)),
+        patch("docker_mcp.backend.compose.run_in_session", return_value=_ok("")) as run_in_session,
     ):
         result = compose_cp(str(source_file), "web:/app/log.txt", project_dir=str(tmp_path), host="prod")
     assert result == {"returncode": 0, "stdout": "", "stderr": "", "truncated": False}
@@ -879,9 +879,9 @@ def test_compose_cp_remote_stages_a_local_source_directory_as_a_tree(tmp_path):
     source_dir.mkdir()
     session = _fake_session()
     with (
-        patch("docker_mcp.tools.compose.should_remote_exec", return_value=True),
-        patch("docker_mcp.tools.compose.remote_cli_session", _session_cm(session)),
-        patch("docker_mcp.tools.compose.run_in_session", return_value=_ok("")),
+        patch("docker_mcp.backend.compose.should_remote_exec", return_value=True),
+        patch("docker_mcp.backend.compose.remote_cli_session", _session_cm(session)),
+        patch("docker_mcp.backend.compose.run_in_session", return_value=_ok("")),
     ):
         compose_cp(str(source_dir), "web:/app/assets", project_dir=str(tmp_path), host="prod")
     session.stage_tree.assert_any_call(source_dir)
@@ -893,9 +893,9 @@ def test_compose_cp_remote_fetches_a_container_result_on_success(tmp_path):
     session = _fake_session()
     local_dest = tmp_path / "log.txt"
     with (
-        patch("docker_mcp.tools.compose.should_remote_exec", return_value=True),
-        patch("docker_mcp.tools.compose.remote_cli_session", _session_cm(session)),
-        patch("docker_mcp.tools.compose.run_in_session", return_value=_ok("")) as run_in_session,
+        patch("docker_mcp.backend.compose.should_remote_exec", return_value=True),
+        patch("docker_mcp.backend.compose.remote_cli_session", _session_cm(session)),
+        patch("docker_mcp.backend.compose.run_in_session", return_value=_ok("")) as run_in_session,
     ):
         compose_cp("web:/app/log.txt", str(local_dest), project_dir=str(tmp_path), host="prod")
     session.reserve_path.assert_called_once()
@@ -909,9 +909,9 @@ def test_compose_cp_remote_does_not_fetch_when_the_copy_fails(tmp_path):
     fallback never raises for an ordinary copy failure, and there is nothing worth fetching."""
     session = _fake_session()
     with (
-        patch("docker_mcp.tools.compose.should_remote_exec", return_value=True),
-        patch("docker_mcp.tools.compose.remote_cli_session", _session_cm(session)),
-        patch("docker_mcp.tools.compose.run_in_session", return_value=_fail("no container found")),
+        patch("docker_mcp.backend.compose.should_remote_exec", return_value=True),
+        patch("docker_mcp.backend.compose.remote_cli_session", _session_cm(session)),
+        patch("docker_mcp.backend.compose.run_in_session", return_value=_fail("no container found")),
     ):
         result = compose_cp("web:/app/log.txt", str(tmp_path / "log.txt"), project_dir=str(tmp_path), host="prod")
     assert result["returncode"] != 0
@@ -924,10 +924,10 @@ def test_compose_cp_remote_passes_through_ambiguous_direction_untouched(tmp_path
     real remote CLI give the same validation error `docker compose cp` would locally."""
     session = _fake_session()
     with (
-        patch("docker_mcp.tools.compose.should_remote_exec", return_value=True),
-        patch("docker_mcp.tools.compose.remote_cli_session", _session_cm(session)),
+        patch("docker_mcp.backend.compose.should_remote_exec", return_value=True),
+        patch("docker_mcp.backend.compose.remote_cli_session", _session_cm(session)),
         patch(
-            "docker_mcp.tools.compose.run_in_session", return_value=_fail("unknown copy direction")
+            "docker_mcp.backend.compose.run_in_session", return_value=_fail("unknown copy direction")
         ) as run_in_session,
     ):
         result = compose_cp("/tmp/a.txt", "/tmp/b.txt", project_dir=str(tmp_path), host="prod")
@@ -942,8 +942,8 @@ def test_compose_cp_remote_refuses_an_existing_local_destination_before_opening_
     existing = tmp_path / "already-here.txt"
     existing.write_text("here", encoding="utf-8")
     with (
-        patch("docker_mcp.tools.compose.should_remote_exec", return_value=True),
-        patch("docker_mcp.tools.compose.remote_cli_session") as session_cm,
+        patch("docker_mcp.backend.compose.should_remote_exec", return_value=True),
+        patch("docker_mcp.backend.compose.remote_cli_session") as session_cm,
     ):
         with pytest.raises(ToolInputError, match="already exists"):
             compose_cp("web:/app/log.txt", str(existing), host="prod")
@@ -953,9 +953,9 @@ def test_compose_cp_remote_refuses_an_existing_local_destination_before_opening_
 def test_compose_cp_remote_passes_index_all_containers_and_project_name_through(tmp_path):
     session = _fake_session()
     with (
-        patch("docker_mcp.tools.compose.should_remote_exec", return_value=True),
-        patch("docker_mcp.tools.compose.remote_cli_session", _session_cm(session)),
-        patch("docker_mcp.tools.compose.run_in_session", return_value=_ok("")) as run_in_session,
+        patch("docker_mcp.backend.compose.should_remote_exec", return_value=True),
+        patch("docker_mcp.backend.compose.remote_cli_session", _session_cm(session)),
+        patch("docker_mcp.backend.compose.run_in_session", return_value=_ok("")) as run_in_session,
     ):
         compose_cp(
             "web:/app/log.txt",
@@ -979,9 +979,9 @@ def test_compose_cp_remote_passes_index_all_containers_and_project_name_through(
 def test_compose_cp_remote_passes_timeout_seconds_through(tmp_path):
     session = _fake_session()
     with (
-        patch("docker_mcp.tools.compose.should_remote_exec", return_value=True),
-        patch("docker_mcp.tools.compose.remote_cli_session", _session_cm(session)),
-        patch("docker_mcp.tools.compose.run_in_session", return_value=_ok("")) as run_in_session,
+        patch("docker_mcp.backend.compose.should_remote_exec", return_value=True),
+        patch("docker_mcp.backend.compose.remote_cli_session", _session_cm(session)),
+        patch("docker_mcp.backend.compose.run_in_session", return_value=_ok("")) as run_in_session,
     ):
         compose_cp(
             "web:/app/log.txt", str(tmp_path / "log.txt"), project_dir=str(tmp_path), timeout_seconds=42.0, host="prod"
@@ -991,8 +991,8 @@ def test_compose_cp_remote_passes_timeout_seconds_through(tmp_path):
 
 def test_compose_cp_remote_raises_when_project_dir_is_unusable(tmp_path):
     with (
-        patch("docker_mcp.tools.compose.should_remote_exec", return_value=True),
-        patch("docker_mcp.tools.compose.remote_cli_session") as session_cm,
+        patch("docker_mcp.backend.compose.should_remote_exec", return_value=True),
+        patch("docker_mcp.backend.compose.remote_cli_session") as session_cm,
     ):
         with pytest.raises(ToolInputError, match="not a usable project directory"):
             compose_cp(
@@ -1004,8 +1004,8 @@ def test_compose_cp_remote_raises_when_project_dir_is_unusable(tmp_path):
 def test_compose_cp_remote_raises_when_the_local_source_is_missing(tmp_path):
     session = _fake_session()
     with (
-        patch("docker_mcp.tools.compose.should_remote_exec", return_value=True),
-        patch("docker_mcp.tools.compose.remote_cli_session", _session_cm(session)),
+        patch("docker_mcp.backend.compose.should_remote_exec", return_value=True),
+        patch("docker_mcp.backend.compose.remote_cli_session", _session_cm(session)),
     ):
         with pytest.raises(ToolInputError, match="does not exist"):
             compose_cp(str(tmp_path / "missing.txt"), "web:/app/log.txt", project_dir=str(tmp_path), host="prod")
@@ -1017,8 +1017,8 @@ def test_compose_cp_remote_propagates_a_staging_failure(tmp_path):
     session = _fake_session()
     session.stage_tree.side_effect = ValueError("past the staging limit")
     with (
-        patch("docker_mcp.tools.compose.should_remote_exec", return_value=True),
-        patch("docker_mcp.tools.compose.remote_cli_session", _session_cm(session)),
+        patch("docker_mcp.backend.compose.should_remote_exec", return_value=True),
+        patch("docker_mcp.backend.compose.remote_cli_session", _session_cm(session)),
     ):
         with pytest.raises(ValueError, match="past the staging limit"):
             compose_cp("web:/app/log.txt", str(tmp_path / "out.txt"), project_dir=str(tmp_path), host="prod")
@@ -1031,8 +1031,8 @@ def test_compose_run_command_tokens_are_not_mistaken_for_compose_files():
     /etc/hosts and rewrite the argument. Only the global prefix `_global_args` emits counts.
     """
     with (
-        patch("docker_mcp.tools.compose.should_remote_exec", return_value=True),
-        patch("docker_mcp.tools.compose.remote_stage_and_exec", return_value=_ok("")) as staged,
+        patch("docker_mcp.backend.compose.should_remote_exec", return_value=True),
+        patch("docker_mcp.backend.compose.remote_stage_and_exec", return_value=_ok("")) as staged,
     ):
         compose_run(
             service="app",
@@ -1046,8 +1046,8 @@ def test_compose_run_command_tokens_are_not_mistaken_for_compose_files():
 
 def test_compose_exec_command_tokens_are_not_mistaken_for_compose_files():
     with (
-        patch("docker_mcp.tools.compose.should_remote_exec", return_value=True),
-        patch("docker_mcp.tools.compose.remote_stage_and_exec", return_value=_ok("")) as staged,
+        patch("docker_mcp.backend.compose.should_remote_exec", return_value=True),
+        patch("docker_mcp.backend.compose.remote_stage_and_exec", return_value=_ok("")) as staged,
     ):
         compose_exec(service="app", command=["tar", "-f", "/etc/hosts", "-x"], host="prod")
     assert staged.call_args.kwargs["path_values"] == []
@@ -1075,7 +1075,7 @@ _VARS_TOOLS = [
 
 @pytest.mark.parametrize("call", _VARS_TOOLS)
 def test_vars_reach_the_cli_environment_and_never_its_command_line(call):
-    with patch("docker_mcp.tools.compose.run_docker", return_value=_ok()) as run:
+    with patch("docker_mcp.backend.compose.run_docker", return_value=_ok()) as run:
         call(vars={"DB_PASS": "s3 cret", "TAG": "v1"})
     assert run.call_args.kwargs["extra_env"] == {"DB_PASS": "s3 cret", "TAG": "v1"}
     assert not any("s3 cret" in token for token in run.call_args.args[0])
@@ -1084,7 +1084,7 @@ def test_vars_reach_the_cli_environment_and_never_its_command_line(call):
 @pytest.mark.parametrize("call", _VARS_TOOLS)
 def test_a_reserved_name_in_vars_is_refused_before_anything_runs(call):
     with (
-        patch("docker_mcp.tools.compose.run_docker") as run,
+        patch("docker_mcp.backend.compose.run_docker") as run,
         pytest.raises(ToolInputError, match="'DOCKER_HOST' is reserved"),
     ):
         call(vars={"DOCKER_HOST": "tcp://elsewhere:2375"})
@@ -1092,18 +1092,21 @@ def test_a_reserved_name_in_vars_is_refused_before_anything_runs(call):
 
 
 def test_compose_run_carries_vars_and_env_together_and_refuses_one_name_with_two_values():
-    with patch("docker_mcp.tools.compose.run_docker", return_value=_ok()) as run:
+    with patch("docker_mcp.backend.compose.run_docker", return_value=_ok()) as run:
         compose_run(service="web", env={"MODE": "x"}, vars={"TAG": "v1"})
     assert run.call_args.kwargs["extra_env"] == {"TAG": "v1", "MODE": "x"}
-    with patch("docker_mcp.tools.compose.run_docker") as run, pytest.raises(ToolInputError, match="also set in `vars`"):
+    with (
+        patch("docker_mcp.backend.compose.run_docker") as run,
+        pytest.raises(ToolInputError, match="also set in `vars`"),
+    ):
         compose_run(service="web", env={"TAG": "other"}, vars={"TAG": "v1"})
     run.assert_not_called()
 
 
 def test_compose_values_reach_the_remote_backend_as_extra_env():
     with (
-        patch("docker_mcp.tools.compose.should_remote_exec", return_value=True),
-        patch("docker_mcp.tools.compose.remote_stage_and_exec", return_value=_ok()) as staged,
+        patch("docker_mcp.backend.compose.should_remote_exec", return_value=True),
+        patch("docker_mcp.backend.compose.remote_stage_and_exec", return_value=_ok()) as staged,
     ):
         compose_run(service="web", env={"MODE": "x"}, vars={"TAG": "v1"})
     assert staged.call_args.kwargs["extra_env"] == {"TAG": "v1", "MODE": "x"}

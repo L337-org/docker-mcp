@@ -20,8 +20,7 @@ from pathlib import Path
 from docker_mcp._hosts import is_multi as _is_multi
 from docker_mcp._hosts import is_ssh_url
 from docker_mcp._hosts import resolve as _resolve_host
-from docker_mcp.exceptions import CapabilityError, RemoteFailureError, ToolInputError
-from docker_mcp.tools._ssh_proxy import (
+from docker_mcp.backend._ssh_proxy import (
     RemoteExecResult,
     RemoteStagingSession,
     is_shell_assignable,
@@ -29,6 +28,7 @@ from docker_mcp.tools._ssh_proxy import (
     run_remote_exec,
     ssh_proxy_for_docker_host,
 )
+from docker_mcp.exceptions import CapabilityError, RemoteFailureError, ToolInputError
 
 DEFAULT_TIMEOUT_SECONDS = 60.0
 

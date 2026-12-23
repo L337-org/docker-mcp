@@ -8,14 +8,9 @@ import pytest
 import docker_mcp._hosts as hosts
 from docker_mcp._hosts import parse_registry
 from docker_mcp._json_text import compact_json
-from docker_mcp.exceptions import ToolInputError, ToolRefusalError
-from docker_mcp.redaction import settings, wire
-from docker_mcp.redaction.markers import MARKER_PATTERN
-from docker_mcp.redaction.redactor import Redactor
-from docker_mcp.redaction.settings import NameRules
-from docker_mcp.tools import _results
-from docker_mcp.tools._cli import CliResult
-from docker_mcp.tools._results import (
+from docker_mcp.backend import _results
+from docker_mcp.backend._cli import CliResult
+from docker_mcp.backend._results import (
     IDLE_EXPIRY_SECONDS,
     OUTPUT_PATH,
     PAGE_BUDGET_CHARS,
@@ -28,6 +23,11 @@ from docker_mcp.tools._results import (
     redact_for_host,
     run_docker_to_file,
 )
+from docker_mcp.exceptions import ToolInputError, ToolRefusalError
+from docker_mcp.redaction import settings, wire
+from docker_mcp.redaction.markers import MARKER_PATTERN
+from docker_mcp.redaction.redactor import Redactor
+from docker_mcp.redaction.settings import NameRules
 
 _SECRET = "correct-horse-battery-staple-42"
 

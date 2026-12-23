@@ -7,7 +7,6 @@ configured hosts are reachable from here.
 # library of mcp tools relating to the system domain: daemon info/auth and client connection control
 
 import contextlib
-import inspect
 import math
 import os
 import re
@@ -15,7 +14,7 @@ import sys
 import threading
 import time
 import urllib.parse
-from collections.abc import Callable, Generator
+from collections.abc import Generator, Sequence
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Literal
@@ -46,12 +45,14 @@ from docker_mcp._hosts import (
 from docker_mcp._hosts import (
     resolve as _resolve_host,
 )
+from docker_mcp.backend._ssh_proxy import (
+    _CONNECT_TIMEOUT_CAP_SECONDS,
+    connect_socket_with_family_fallback,
+    parse_ssh_url,
+)
+from docker_mcp.backend._utils import classify_host_kernel, close_stream_quietly, env_flag, in_container
 from docker_mcp.exceptions import RemoteFailureError, ToolInputError, ToolRefusalError
 from docker_mcp.redaction import settings as redaction_settings
-from docker_mcp.redaction import wire as redaction_wire
-from docker_mcp.server import READONLY, configuration_warnings, is_domain_disabled, tool, tool_usable_on
-from docker_mcp.tools._ssh_proxy import _CONNECT_TIMEOUT_CAP_SECONDS, connect_socket_with_family_fallback, parse_ssh_url
-from docker_mcp.tools._utils import classify_host_kernel, close_stream_quietly, env_flag, in_container
 
 # One lazily-built docker-py client per configured host label (the pool). FastMCP runs sync tools
 # concurrently in a worker threadpool, so building in `_get_client`, teardown in `close`, and the swap
@@ -397,7 +398,6 @@ def _get_client(host: str | None = None) -> docker.DockerClient:  # noqa: DOC503
         return client
 
 
-@tool()
 def system_ping(host: str | None = None) -> bool:  # noqa: DOC101,DOC103
     """
     Check that the Docker server is responsive.
@@ -412,7 +412,6 @@ def system_ping(host: str | None = None) -> bool:  # noqa: DOC101,DOC103
     return _get_client(host).ping()
 
 
-@tool()
 def system_version(host: str | None = None) -> dict:  # noqa: DOC101,DOC103
     """
     Return Docker server version information.
@@ -426,7 +425,6 @@ def system_version(host: str | None = None) -> dict:  # noqa: DOC101,DOC103
     return _get_client(host).version()
 
 
-@tool()
 def system_info(host: str | None = None) -> dict:  # noqa: DOC101,DOC103
     """
     Return system-wide Docker information, like `docker info`.
@@ -543,7 +541,6 @@ def _summarise_df(raw: dict, verbose: bool) -> dict:
     return summary
 
 
-@tool()
 def system_df(verbose: bool = False, host: str | None = None) -> dict:  # noqa: DOC101,DOC103
     """
     Summarise Docker disk usage per category, as `docker system df` does: how much each takes and could free.
@@ -565,81 +562,6 @@ def system_df(verbose: bool = False, host: str | None = None) -> dict:  # noqa: 
     return _summarise_df(_get_client(host).df(), verbose)
 
 
-def _redaction_details(host: Host) -> dict:
-    """What an agent needs to know about markers on one redacted host, and the store's state there.
-
-    The server's instructions only point here, because what applies differs by host.  A host that accepts
-    writes swaps markers back in them; a read-only one (its own `ro`, or `DOCKER_MCP_SERVER_READONLY`)
-    never does.  The tools named are only those an agent could call there: a read-only host refuses the
-    file-writing tools, and global redaction withdraws `container_archive_get`, so naming them would
-    mislead.
-
-    Args:
-        host: a redacted host
-
-    Returns:
-        dict: `notes`, the rules that apply on this host, and `store`, its value counts and bytes
-    """
-    read_only = host.read_only or READONLY
-    notes = ["Credentials in this host's output show as [REDACTED:...] markers."]
-    if read_only:
-        # Nothing is written here, so markers are never swapped back: to a read tool one is literal text.
-        notes.append(
-            "Never pass a marker to a tool or write one to a file: it is not swapped back, so it would be used "
-            "as literal text."
-        )
-    else:
-        notes += [
-            "Pass a marker where a write to this host needs its credential: the real value is used. A marker "
-            "from another host or an earlier server run is refused, as is one in a name, image label, build "
-            "argument, or a CLI tool's command line (use `env` or `vars` there).",
-            "Never write a marker to a file: a call reading a file or archive that holds one is refused.",
-        ]
-    in_band = sorted(name for name in redaction_wire.BYTE_TOOLS if tool_usable_on(name, read_only=read_only))
-    if in_band:
-        notes.append(f"Bytes in band are refused here: {', '.join(in_band)}.")
-    writers = [name for name in redaction_wire.FILE_TOOLS if tool_usable_on(name, read_only=read_only)]
-    if writers:
-        notes.append(f"Files written to disk by {', '.join(writers)} are not redacted.")
-    return {"notes": notes, "store": redaction_wire.REDACTOR.report(host.label)}
-
-
-@tool()
-def host_list() -> list[dict]:
-    """
-    List the Docker hosts configured via DOCKER_MCP_SERVER_HOSTS.
-
-    With a single host (or the var unset) this is the one resolved daemon; with several it is
-    the set that the `host` argument selects from. The `default` entry is the one used when
-    `host` is omitted; pass a `name` as the `host` argument of daemon-backed tools
-    (`system_ping(host=...)` checks one entry). The `docker-mcp://hosts` resource mirrors this
-    tool.
-
-    Returns:
-        list[dict]: one per host: name; url (resolved daemon URL, null = docker-py platform default); read_only;
-            non_destructive (blocks destructive calls only); redact (whether its output is redacted, by its own
-            option or the global switch); redaction (for a redacted host, `notes` on how markers behave there and
-            the `store` state; else null); tls (whether a per-host cert dir is configured); default
-            (the omitted-host fallback)
-    """
-    hosts = _host_registry()
-    default_label = _default_host().label if hosts else None
-    return [
-        {
-            "name": host.label,
-            "url": host.url,
-            "read_only": host.read_only,
-            "non_destructive": host.non_destructive,
-            "redact": redaction_settings.redacts(host),
-            "redaction": _redaction_details(host) if redaction_settings.redacts(host) else None,
-            "tls": host.cert_dir is not None,
-            "default": host.label == default_label,
-        }
-        for host in hosts.values()
-    ]
-
-
-@tool()
 def system_login(  # noqa: DOC101,DOC103
     username: str,
     password: str,
@@ -680,7 +602,6 @@ def system_login(  # noqa: DOC101,DOC103
     )
 
 
-@tool()
 def system_logout(registry: str | None = None, host: str | None = None) -> dict:  # noqa: DOC101,DOC103
     """
     Clear cached registry credentials from this server's in-memory Docker client.
@@ -777,7 +698,6 @@ def _event_time_text(text: str, value: str, name: str) -> float:
         ) from None
 
 
-@tool()
 def system_events(  # noqa: DOC101,DOC103
     since: str | int | float | None = None,
     until: str | int | float | None = None,
@@ -843,6 +763,23 @@ def system_events(  # noqa: DOC101,DOC103
 # those modules import `_get_client` from here, so importing them at the top would be circular. A kind
 # is offered only while its domain is enabled, so `kind` and `until` are built from the enabled set at
 # import: a disabled domain's waits are never advertised, rather than advertised and refused (SU.8.1).
+WaitKind = Literal["container", "service", "node", "stack", "compose", "registry_tag"]
+WaitUntil = Literal[
+    "not-running",
+    "next-exit",
+    "removed",
+    "healthy",
+    "log-match",
+    "running",
+    "update-converged",
+    "ready",
+    "down",
+    "disconnected",
+    "unknown",
+    "converged",
+    "exited",
+    "present",
+]
 _WAIT_KINDS: dict[str, tuple[str, tuple[str, ...]]] = {
     "container": ("containers", ("not-running", "next-exit", "removed", "healthy", "log-match")),
     "service": ("services", ("running", "update-converged")),
@@ -851,34 +788,11 @@ _WAIT_KINDS: dict[str, tuple[str, tuple[str, ...]]] = {
     "compose": ("compose", ("running", "healthy", "exited")),
     "registry_tag": ("registry", ("present",)),
 }
-# Never empty: `containers` cannot be disabled (ALWAYS_ON_DOMAINS), so the container kind is always here.
-_WAIT_ENABLED = tuple(kind for kind, (domain, _) in _WAIT_KINDS.items() if not is_domain_disabled(domain))
-WaitKind = Literal[_WAIT_ENABLED]  # pyright: ignore[reportInvalidTypeForm]
-WaitUntil = Literal[  # pyright: ignore[reportInvalidTypeForm]
-    tuple(dict.fromkeys(until for kind in _WAIT_ENABLED for until in _WAIT_KINDS[kind][1]))
-]
 # The registry is polled over HTTPS and may rate-limit; everything else is a local daemon read.
 _WAIT_DEFAULT_POLL = {"registry_tag": 5.0}
 # A socket timeout ends up in a `timeval`, whose seconds are a 32-bit `long` on Windows (Winsock), so this is
 # the largest wait every platform can pass to the daemon: about 68 years.
 _MAX_WAIT_SECONDS = 2**31 - 1
-# Parameters only one kind uses: they leave the schema with their kind, so nothing disabled is advertised.
-_WAIT_KIND_PARAMS: dict[str, tuple[str, ...]] = {
-    "container": ("pattern", "regex"),
-    "service": ("replicas",),
-    "compose": ("services",),
-    "registry_tag": ("username", "password", "limit"),
-}
-# The summary when some kind is disabled; with every kind enabled the hand-written first line stands,
-# because it is tuned for what `tool_list` matches within one source line.
-_WAIT_SUMMARY_CLAUSES = {
-    "container": "a container exits or is healthy",
-    "service": "a service converges",
-    "node": "a node is ready",
-    "stack": "a stack converges or is removed",
-    "compose": "a compose project is up or done",
-    "registry_tag": "a tag lands in a registry",
-}
 # What each kind's helper names its target, so the result can carry it once as `target`.
 _WAIT_TARGET_KEYS = frozenset({"container", "service", "node", "stack", "project", "repository", "tag"})
 
@@ -914,11 +828,11 @@ def _wait_check_options(kind: str, until: str, given: dict[str, bool]) -> None:
         given: which kind-specific options the caller set, by name
 
     Raises:
-        ToolInputError: `kind` is not enabled, `until` is not one of its conditions, or an option
+        ToolInputError: `kind` is not one of the kinds, `until` is not one of its conditions, or an option
             given belongs to another kind or condition
     """
-    if kind not in _WAIT_ENABLED:
-        raise ToolInputError(f"system_wait cannot wait on kind={kind!r} here; enabled kinds: {list(_WAIT_ENABLED)}")
+    if kind not in _WAIT_KINDS:
+        raise ToolInputError(f"system_wait cannot wait on kind={kind!r}; kinds: {list(_WAIT_KINDS)}")
     untils = _WAIT_KINDS[kind][1]
     if until not in untils:
         raise ToolInputError(f"system_wait(kind={kind!r}) waits until one of {list(untils)}, not {until!r}")
@@ -938,61 +852,10 @@ def _wait_check_options(kind: str, until: str, given: dict[str, bool]) -> None:
         raise ToolInputError(f"system_wait(kind={kind!r}, until={until!r}) does not take {stray}")
 
 
-def _fit_to_enabled_kinds[F: Callable[..., Any]](func: F) -> F:
-    """Take a disabled kind out of the wait tool's description and schema, so neither offers it.
-
-    Drops the kind's bullet, the `Args:` entries and parameters only it uses, and rebuilds the summary
-    from the enabled kinds. Applied beneath `@tool` so it runs first: the registered description and
-    schema are the trimmed ones, while the source keeps every line for the linters that read it. With
-    every kind enabled it changes nothing.
-
-    Args:
-        func: the wait tool
-
-    Returns:
-        Callable: the same function, its `__doc__` and `__signature__` fitted to the enabled kinds
-    """
-    disabled = [kind for kind in _WAIT_KINDS if kind not in _WAIT_ENABLED]
-    if not disabled:
-        return func
-    dropped = {param for kind in disabled for param in _WAIT_KIND_PARAMS.get(kind, ())}
-    kept, skipping, item_indent, in_args = [], False, 0, False
-    for line in (func.__doc__ or "").splitlines(keepends=True):
-        stripped = line.strip()
-        indent = len(line) - len(line.lstrip())
-        if stripped.endswith(":") and " " not in stripped:
-            in_args = stripped == "Args:"
-        bullet = re.match(r"^(\s*)- (\w+):", line)
-        entry = re.match(r"^(\s*)(\w+): ", line) if in_args else None
-        if bullet:
-            item_indent = len(bullet.group(1))
-            skipping = bullet.group(2) in disabled
-        elif entry and entry.group(2) in func.__code__.co_varnames:
-            item_indent = len(entry.group(1))
-            skipping = entry.group(2) in dropped
-        elif not stripped or indent <= item_indent:
-            # A continuation is indented past its item. Measured relative to the item, because the compiler
-            # dedents docstrings (Python 3.13+), so absolute columns differ by context.
-            skipping = False
-        if not skipping:
-            kept.append(line)
-    clauses = [_WAIT_SUMMARY_CLAUSES[kind] for kind in _WAIT_ENABLED]
-    summary = clauses[0] if len(clauses) == 1 else ", ".join(clauses[:-1]) + " or " + clauses[-1]
-    body = "".join(kept).lstrip("\n").split("\n", 1)[1]
-    func.__doc__ = f"Wait until {summary}.\n{body}"
-    signature = inspect.signature(func)
-    func.__signature__ = signature.replace(  # pyright: ignore[reportFunctionMemberAccess]
-        parameters=[param for name, param in signature.parameters.items() if name not in dropped]
-    )
-    return func
-
-
-@tool()
-@_fit_to_enabled_kinds
 def system_wait(  # noqa: DOC101,DOC103,DOC501,DOC503
-    kind: WaitKind,  # pyright: ignore[reportInvalidTypeForm] - built from the enabled kinds at import
+    kind: WaitKind,
     target: str,
-    until: WaitUntil,  # pyright: ignore[reportInvalidTypeForm]
+    until: WaitUntil,
     timeout_seconds: float = 600.0,
     poll_interval: float | None = None,
     replicas: int | None = None,
@@ -1062,27 +925,27 @@ def system_wait(  # noqa: DOC101,DOC103,DOC501,DOC503
             )
     interval = poll_interval if poll_interval is not None else _WAIT_DEFAULT_POLL.get(kind, 2.0)
     if kind == "container":
-        from docker_mcp.tools.containers import _wait_container
+        from docker_mcp.backend.containers import _wait_container
 
         result = _wait_container(target, until, timeout_seconds, interval, pattern=pattern, regex=regex, host=host)
     elif kind == "service":
-        from docker_mcp.tools.services import _wait_service
+        from docker_mcp.backend.services import _wait_service
 
         result = _wait_service(target, until, timeout_seconds, interval, replicas=replicas, host=host)
     elif kind == "node":
-        from docker_mcp.tools.nodes import _wait_node
+        from docker_mcp.backend.nodes import _wait_node
 
         result = _wait_node(target, until, timeout_seconds, interval, host=host)
     elif kind == "stack":
-        from docker_mcp.tools.stack import _wait_stack
+        from docker_mcp.backend.stack import _wait_stack
 
         result = _wait_stack(target, until, timeout_seconds, interval, host=host)
     elif kind == "compose":
-        from docker_mcp.tools.compose import _wait_compose
+        from docker_mcp.backend.compose import _wait_compose
 
         result = _wait_compose(target, until, timeout_seconds, interval, services=services, host=host)
     else:  # "registry_tag"
-        from docker_mcp.tools.registry import _wait_registry_tag
+        from docker_mcp.backend.registry import _wait_registry_tag
 
         repository, tag = _wait_registry_target(target)
         result = _wait_registry_tag(
@@ -1100,7 +963,6 @@ def system_wait(  # noqa: DOC101,DOC103,DOC501,DOC503
     }
 
 
-@tool()
 def system_close(host: str | None = None) -> bool:  # noqa: DOC101,DOC103
     """
     Close and drop pooled Docker client connection(s); each is rebuilt lazily on next use.
@@ -1122,7 +984,6 @@ def system_close(host: str | None = None) -> bool:  # noqa: DOC101,DOC103
     return True
 
 
-@tool()
 def system_reconnect(host: str | None = None) -> dict:  # noqa: DOC101,DOC103,DOC501,DOC503
     """
     Rebuild a pooled Docker client from its configured endpoint, to recover a wedged connection.
@@ -1269,7 +1130,7 @@ def _connection_summary(client: docker.DockerClient, host: Host) -> str:
     return f"docker-mcp-server: connected to default host {host.label!r} - {os_name}{suffix}{note}.{roster}"
 
 
-def startup_preflight() -> None:
+def startup_preflight(warnings: Sequence[str] = ()) -> None:
     """Best-effort startup diagnostics, written only to stderr (stdout is the MCP stdio channel).
 
     Pings the default host; on failure prints OS-aware connection guidance and returns without raising,
@@ -1277,10 +1138,13 @@ def startup_preflight() -> None:
     pins this server's own container id + host for the self-termination guard (when containerized,
     detected against the self host - the local one, which may differ from the default) and prints a
     one-line confirmation plus a roster of the other configured hosts. Never raises.
+
+    Args:
+        warnings: problems with the server's own configuration, printed first
     """
     global _self_container_id, _self_host_label
     # Before the ping, so it is shown even when the daemon cannot be reached.
-    for warning in configuration_warnings():
+    for warning in warnings:
         print(f"docker-mcp-server: WARNING: {warning}", file=sys.stderr, flush=True)
     scrub_unresolved_env()
     default = _default_host()

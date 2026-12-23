@@ -6,8 +6,7 @@
 import httpx
 import pytest
 
-from docker_mcp.exceptions import RemoteFailureError
-from docker_mcp.tools.registry import (
+from docker_mcp.backend.registry import (
     hub_rate_limit,
     hub_repo_info,
     hub_tags,
@@ -15,7 +14,8 @@ from docker_mcp.tools.registry import (
     registry_manifest,
     registry_tags,
 )
-from docker_mcp.tools.system import system_wait
+from docker_mcp.backend.system import system_wait
+from docker_mcp.exceptions import RemoteFailureError
 
 
 @pytest.fixture(autouse=True, scope="module")

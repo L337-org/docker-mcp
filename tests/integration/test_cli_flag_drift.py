@@ -27,7 +27,7 @@ import subprocess
 
 import pytest
 
-from docker_mcp.tools._cli import has_plugin
+from docker_mcp.backend._cli import has_plugin
 from tests.integration.conftest import fail_unless_environmental
 
 # module -> (docker CLI name, plugin name or None when it is a core CLI command)
@@ -43,7 +43,7 @@ _CLI_MODULES = {
 # The count at the time of writing was 28.
 _MIN_FUNCTIONS_CHECKED = 20
 
-_SRC = pathlib.Path(__file__).resolve().parent.parent.parent / "docker_mcp" / "tools"
+_SRC = pathlib.Path(__file__).resolve().parent.parent.parent / "docker_mcp" / "backend"
 
 
 def _leading_subcommand(fn: ast.FunctionDef, cli: str) -> list[str] | None:

@@ -16,9 +16,8 @@ from urllib.parse import urlparse
 
 import httpx
 
+from docker_mcp.backend._utils import package_version, read_env
 from docker_mcp.exceptions import RemoteFailureError, ToolInputError, ToolRefusalError
-from docker_mcp.server import tool
-from docker_mcp.tools._utils import package_version, read_env
 
 _DEFAULT_TIMEOUT = 30.0
 _USER_AGENT = f"docker-mcp-server/{package_version()}"
@@ -565,7 +564,6 @@ def _next_link(link_header: str | None) -> str | None:
     return None
 
 
-@tool()
 def registry_tags(  # noqa: DOC501,DOC503
     repository: str,
     username: str | None = None,
@@ -683,7 +681,6 @@ def _wait_registry_tag(
         time.sleep(min(poll_interval, remaining))
 
 
-@tool()
 def registry_manifest(
     repository: str,
     reference: str = "latest",
@@ -727,7 +724,6 @@ def registry_manifest(
     }
 
 
-@tool()
 def registry_image_config(  # noqa: DOC501,DOC503
     repository: str,
     reference: str = "latest",
@@ -902,7 +898,6 @@ def _hub_normalize(repository: str) -> str:
     return repository
 
 
-@tool()
 def hub_tags(repository: str, limit: int = 100) -> dict:  # noqa: DOC501,DOC503
     """
     List tags on a Docker Hub repository with Hub-specific metadata.
@@ -956,7 +951,6 @@ def hub_tags(repository: str, limit: int = 100) -> dict:  # noqa: DOC501,DOC503
     return {"name": repo, "tags": tags, "truncated": truncated}
 
 
-@tool()
 def hub_repo_info(repository: str) -> dict:
     """
     Fetch Docker Hub metadata for a repository.
@@ -985,7 +979,6 @@ def hub_repo_info(repository: str) -> dict:
 _RATELIMIT_REPO = "ratelimitpreview/test"
 
 
-@tool()
 def hub_rate_limit(username: str | None = None, password: str | None = None) -> dict:
     """
     Report the caller's remaining Docker Hub pull-rate-limit budget.

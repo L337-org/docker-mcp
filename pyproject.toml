@@ -132,6 +132,9 @@ ignore-decorators = [
 # Tests legitimately use assert (S101), hardcoded fixture secrets (S105/S106),
 # and /tmp paths as plain string fixtures, not real file operations (S108).
 "tests/**" = ["S101", "S105", "S106", "S108", "D"]
+# The back-end functions a 2.x tool is registered from still carry its description as their docstring, which
+# follows the tool format. This goes when those tools do.
+"docker_mcp/backend/*.py" = ["D212", "D301", "D417"]
 
 # pydoclint checks the docstring against the signature; ruff's D417 only checks a section that
 # already exists, so a function documenting no parameters passes it. Run over `docker_mcp` only:

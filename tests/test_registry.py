@@ -4,8 +4,7 @@ from unittest.mock import patch
 import httpx
 import pytest
 
-from docker_mcp.exceptions import RemoteFailureError, ToolInputError, ToolRefusalError
-from docker_mcp.tools.registry import (
+from docker_mcp.backend.registry import (
     _env_credentials,
     _is_local_host,
     _next_link,
@@ -24,6 +23,7 @@ from docker_mcp.tools.registry import (
     registry_manifest,
     registry_tags,
 )
+from docker_mcp.exceptions import RemoteFailureError, ToolInputError, ToolRefusalError
 
 
 def wait_registry_tag(
@@ -225,7 +225,7 @@ def _mock_client(transport_handler):
         kwargs["transport"] = transport
         return real_client(*args, **kwargs)
 
-    return patch("docker_mcp.tools.registry.httpx.Client", side_effect=factory)
+    return patch("docker_mcp.backend.registry.httpx.Client", side_effect=factory)
 
 
 def test_registry_list_tags_single_page_anonymous():
@@ -694,10 +694,10 @@ def test_transient_retry_uses_default_backoff_when_no_retry_after():
             return httpx.Response(504)  # no Retry-After header
         return httpx.Response(200, json={"tags": ["v1"]})
 
-    with _mock_client(handler), patch("docker_mcp.tools.registry.time.sleep") as mock_sleep:
+    with _mock_client(handler), patch("docker_mcp.backend.registry.time.sleep") as mock_sleep:
         result = registry_tags("alpine")
 
-    from docker_mcp.tools.registry import _TRANSIENT_BACKOFF_SECONDS
+    from docker_mcp.backend.registry import _TRANSIENT_BACKOFF_SECONDS
 
     assert result["tags"] == ["v1"]
     mock_sleep.assert_called_once_with(_TRANSIENT_BACKOFF_SECONDS)
@@ -753,7 +753,7 @@ def test_bearer_token_fetch_retries_on_transient_5xx():
 
 
 def test_parse_retry_after_seconds():
-    from docker_mcp.tools.registry import _parse_retry_after
+    from docker_mcp.backend.registry import _parse_retry_after
 
     assert _parse_retry_after("0") == 0.0
     assert _parse_retry_after("30") == 30.0
@@ -761,7 +761,7 @@ def test_parse_retry_after_seconds():
 
 
 def test_parse_retry_after_http_date_in_future():
-    from docker_mcp.tools.registry import _parse_retry_after
+    from docker_mcp.backend.registry import _parse_retry_after
 
     # An HTTP date far in the future should produce a positive value (the absolute number
     # depends on the wall clock, so only assert ordering).
@@ -773,7 +773,7 @@ def test_parse_retry_after_http_date_in_future():
 def test_parse_retry_after_treats_naive_date_as_utc():
     """RFC 7231 says HTTP-dates are UTC. `-0000` parses to a naive datetime; we must
     treat it as UTC rather than letting `.timestamp()` re-interpret in local time."""
-    from docker_mcp.tools.registry import _parse_retry_after
+    from docker_mcp.backend.registry import _parse_retry_after
 
     # `-0000` is the only HTTP-date timezone notation that produces a naive datetime
     # out of email.utils.parsedate_to_datetime. The same wall-clock moment expressed
@@ -786,7 +786,7 @@ def test_parse_retry_after_treats_naive_date_as_utc():
 
 
 def test_parse_retry_after_invalid_returns_none():
-    from docker_mcp.tools.registry import _parse_retry_after
+    from docker_mcp.backend.registry import _parse_retry_after
 
     assert _parse_retry_after(None) is None
     assert _parse_retry_after("") is None
@@ -1076,7 +1076,7 @@ def test_hub_rate_limit_unlimited_when_no_headers():
 
 def test_registry_response_size_is_capped(monkeypatch):
     # An oversized (e.g. malicious) registry response is rejected, not buffered unbounded into memory.
-    monkeypatch.setattr("docker_mcp.tools.registry._MAX_RESPONSE_BYTES", 20)
+    monkeypatch.setattr("docker_mcp.backend.registry._MAX_RESPONSE_BYTES", 20)
 
     def handler(request: httpx.Request) -> httpx.Response:
         return httpx.Response(200, json={"tags": ["a", "b", "c", "d", "e", "f"]})  # > 20 bytes
@@ -1093,7 +1093,7 @@ def test_wait_registry_tag_already_present_returns_immediately():
     def handler(request: httpx.Request) -> httpx.Response:
         return httpx.Response(200, json={"tags": ["1.0", "1.1", "latest"]})
 
-    with _mock_client(handler), patch("docker_mcp.tools.registry.time.sleep") as sleep:
+    with _mock_client(handler), patch("docker_mcp.backend.registry.time.sleep") as sleep:
         result = wait_registry_tag("alpine", "latest", timeout_seconds=5)
     assert result["met"] is True
     assert result["timed_out"] is False
@@ -1101,7 +1101,7 @@ def test_wait_registry_tag_already_present_returns_immediately():
 
 
 def test_wait_registry_tag_forwards_limit_to_registry_tags():
-    with patch("docker_mcp.tools.registry.registry_tags") as mock_tags:
+    with patch("docker_mcp.backend.registry.registry_tags") as mock_tags:
         mock_tags.return_value = {"tags": ["1.0"]}
         wait_registry_tag("alpine", "9.9", limit=5, timeout_seconds=0.0)
     mock_tags.assert_called_once_with("alpine", username=None, password=None, limit=5)
@@ -1118,7 +1118,7 @@ def test_wait_registry_tag_polls_until_tag_appears():
     def handler(request: httpx.Request) -> httpx.Response:
         return next(responses)
 
-    with _mock_client(handler), patch("docker_mcp.tools.registry.time.sleep") as sleep:
+    with _mock_client(handler), patch("docker_mcp.backend.registry.time.sleep") as sleep:
         result = wait_registry_tag("alpine", "1.1", timeout_seconds=5, poll_interval=0.01)
     assert result["met"] is True
     sleep.assert_called_once()

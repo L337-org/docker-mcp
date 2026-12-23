@@ -7,11 +7,10 @@ import requests
 from docker.errors import ImageNotFound
 
 from docker_mcp._json_text import compact_json
-from docker_mcp.exceptions import RemoteFailureError, ToolInputError
-from docker_mcp.tools import _results
-from docker_mcp.tools._cli import CliResult
-from docker_mcp.tools._results import OUTPUT_PATH, PAGE_BUDGET_CHARS, FileCapture
-from docker_mcp.tools.scout import (
+from docker_mcp.backend import _results
+from docker_mcp.backend._cli import CliResult
+from docker_mcp.backend._results import OUTPUT_PATH, PAGE_BUDGET_CHARS, FileCapture
+from docker_mcp.backend.scout import (
     _cve_items,
     _purl_name,
     _sbom_contents,
@@ -21,11 +20,12 @@ from docker_mcp.tools.scout import (
     scout_recommendations,
     scout_sbom,
 )
+from docker_mcp.exceptions import RemoteFailureError, ToolInputError
 
 
 @pytest.fixture(autouse=True)
 def _stub_plugin_check():  # pyright: ignore[reportUnusedFunction]
-    with patch("docker_mcp.tools.scout.require_plugin"):
+    with patch("docker_mcp.backend.scout.require_plugin"):
         yield
     _results.RESULTS.clear()
 
@@ -40,7 +40,7 @@ def _report(document) -> FileCapture:
 
 def _reports(*documents):
     """Patch `run_docker_to_file` to return these reports in turn; the mock records each argv."""
-    return patch("docker_mcp.tools.scout.run_docker_to_file", side_effect=[_report(d) for d in documents])
+    return patch("docker_mcp.backend.scout.run_docker_to_file", side_effect=[_report(d) for d in documents])
 
 
 # ---------- fixtures: trimmed from real Scout v1.28.0 output ----------
@@ -184,7 +184,7 @@ def _images(**configs):
         return SimpleNamespace(attrs={"Config": configs[name]})
 
     client.images.get.side_effect = get
-    return patch("docker_mcp.tools.scout._get_client", return_value=client)
+    return patch("docker_mcp.backend.scout._get_client", return_value=client)
 
 
 # ---------- shared ----------
@@ -210,7 +210,7 @@ def test_purl_name(purl, name):
 def test_a_failed_scout_run_raises_with_its_stderr(call):
     failed = FileCapture(result=CliResult(1, "", "Log in with your Docker ID", False), content=None)
     with (
-        patch("docker_mcp.tools.scout.run_docker_to_file", return_value=failed),
+        patch("docker_mcp.backend.scout.run_docker_to_file", return_value=failed),
         pytest.raises(RemoteFailureError, match="Log in with your Docker ID"),
     ):
         call()
@@ -219,7 +219,7 @@ def test_a_failed_scout_run_raises_with_its_stderr(call):
 def test_a_report_that_is_not_json_raises():
     capture = FileCapture(result=_ok(), content=b"{cut off")
     with (
-        patch("docker_mcp.tools.scout.run_docker_to_file", return_value=capture),
+        patch("docker_mcp.backend.scout.run_docker_to_file", return_value=capture),
         pytest.raises(RemoteFailureError, match="not valid JSON"),
     ):
         scout_sbom("a")
@@ -228,7 +228,7 @@ def test_a_report_that_is_not_json_raises():
 def test_a_run_that_wrote_no_report_raises():
     capture = FileCapture(result=_ok(stderr="odd"), content=None)
     with (
-        patch("docker_mcp.tools.scout.run_docker_to_file", return_value=capture),
+        patch("docker_mcp.backend.scout.run_docker_to_file", return_value=capture),
         pytest.raises(RemoteFailureError, match="wrote no report"),
     ):
         scout_cves("a")
@@ -272,7 +272,7 @@ def test_a_cursor_from_one_image_is_refused_for_another():
 
 
 def test_scout_sbom_has_scout_write_its_own_json_to_a_file():
-    with _reports(_sbom()) as run, patch("docker_mcp.tools.scout.should_remote_exec", return_value=False):
+    with _reports(_sbom()) as run, patch("docker_mcp.backend.scout.should_remote_exec", return_value=False):
         scout_sbom("node:22", platform="linux/arm64", host="prod")
     args = run.call_args.args[0]
     assert args[:4] == ["scout", "sbom", "--format", "json"]
@@ -481,7 +481,7 @@ def test_scout_compare_says_why_config_changes_are_missing():
 def test_scout_compare_still_answers_when_the_daemon_cannot_be_read(failure):
     # Building the client fails with RemoteFailureError; a cached client whose daemon has gone fails with
     # requests' own error.  Either way the comparison has run and is returned.
-    with _reports(_comparison()), patch("docker_mcp.tools.scout._get_client", side_effect=failure):
+    with _reports(_comparison()), patch("docker_mcp.backend.scout._get_client", side_effect=failure):
         result = scout_compare("app:v2", to="app:v1")
     assert result["config_changes"] is None
     assert "could not be read" in result["config_changes_unavailable"]
@@ -505,7 +505,7 @@ def test_scout_compare_verbose_scores_vulnerabilities_still_in_the_image():
 def test_scout_compare_verbose_still_answers_when_the_second_scan_fails():
     failed = FileCapture(result=CliResult(1, "", "rate limited", False), content=None)
     with (
-        patch("docker_mcp.tools.scout.run_docker_to_file", side_effect=[_report(_comparison()), failed]),
+        patch("docker_mcp.backend.scout.run_docker_to_file", side_effect=[_report(_comparison()), failed]),
         _images(),
     ):
         result = scout_compare("app:v2", to="app:v1", verbose=True)
@@ -524,7 +524,7 @@ def test_scout_compare_filters_by_package_name():
 
 def test_scout_quickview_returns_scout_s_text():
     body = "Target  alpine:3.19\n  0C  2H"
-    with patch("docker_mcp.tools.scout.run_docker", return_value=_ok(body)) as run:
+    with patch("docker_mcp.backend.scout.run_docker", return_value=_ok(body)) as run:
         result = scout_quickview("alpine:3.19")
     assert "--format" not in run.call_args.args[0]
     assert result == {"result": body, "raw": {"returncode": 0, "stderr": "", "truncated": False}}
@@ -544,7 +544,7 @@ def test_the_document_formats_are_gone(tool):
 
 
 def test_scout_recommendations_passes_only_flags():
-    with patch("docker_mcp.tools.scout.run_docker", return_value=_ok("[]")) as run:
+    with patch("docker_mcp.backend.scout.run_docker", return_value=_ok("[]")) as run:
         scout_recommendations("alpine:3.19", only_refresh=True, only_update=True, tag="3.*")
     args = run.call_args.args[0]
     assert "--only-refresh" in args
@@ -559,10 +559,10 @@ def test_scout_runs_remotely_when_no_local_plugin_is_available():
     # The whole point of the fallback: no local scout plugin, an ssh:// target, so the subcommand
     # runs there instead of raising. The plugin probe must not gate the remote path.
     with (
-        patch("docker_mcp.tools.scout.should_remote_exec", return_value=True) as should,
-        patch("docker_mcp.tools.scout.remote_exec_cli", return_value=_ok("ok")) as remote,
-        patch("docker_mcp.tools.scout.run_docker") as run,
-        patch("docker_mcp.tools.scout.require_plugin") as require,
+        patch("docker_mcp.backend.scout.should_remote_exec", return_value=True) as should,
+        patch("docker_mcp.backend.scout.remote_exec_cli", return_value=_ok("ok")) as remote,
+        patch("docker_mcp.backend.scout.run_docker") as run,
+        patch("docker_mcp.backend.scout.require_plugin") as require,
     ):
         result = scout_quickview("alpine:3.19", host="prod")
     run.assert_not_called()
@@ -575,10 +575,10 @@ def test_scout_runs_remotely_when_no_local_plugin_is_available():
 
 def test_scout_uses_the_local_cli_when_it_can():
     with (
-        patch("docker_mcp.tools.scout.should_remote_exec", return_value=False),
-        patch("docker_mcp.tools.scout.remote_exec_cli") as remote,
-        patch("docker_mcp.tools.scout.run_docker", return_value=_ok("{}")) as run,
-        patch("docker_mcp.tools.scout.require_plugin") as require,
+        patch("docker_mcp.backend.scout.should_remote_exec", return_value=False),
+        patch("docker_mcp.backend.scout.remote_exec_cli") as remote,
+        patch("docker_mcp.backend.scout.run_docker", return_value=_ok("{}")) as run,
+        patch("docker_mcp.backend.scout.require_plugin") as require,
     ):
         scout_quickview("alpine:3.19", host="prod")
     remote.assert_not_called()
@@ -592,8 +592,8 @@ def test_scout_compare_refuses_a_local_path_target_on_the_remote_path(tmp_path):
     local_dir = tmp_path / "old-image"
     local_dir.mkdir()
     with (
-        patch("docker_mcp.tools.scout.should_remote_exec", return_value=True),
-        patch("docker_mcp.tools.scout.run_docker_to_file") as run,
+        patch("docker_mcp.backend.scout.should_remote_exec", return_value=True),
+        patch("docker_mcp.backend.scout.run_docker_to_file") as run,
     ):
         with pytest.raises(ToolInputError, match="names a path on the host running this MCP server"):
             scout_compare("org/app:v2", to=str(local_dir), host="prod")
@@ -603,7 +603,7 @@ def test_scout_compare_refuses_a_local_path_target_on_the_remote_path(tmp_path):
 def test_scout_compare_allows_an_image_ref_target_on_the_remote_path():
     # Only an existing local path is refused - an ordinary reference (even one with a '/') goes through.
     with (
-        patch("docker_mcp.tools.scout.should_remote_exec", return_value=True),
+        patch("docker_mcp.backend.scout.should_remote_exec", return_value=True),
         _reports(_comparison()) as run,
         _images(),
     ):
@@ -615,7 +615,7 @@ def test_scout_compare_allows_a_local_path_target_when_running_locally(tmp_path)
     local_dir = tmp_path / "old-image"
     local_dir.mkdir()
     with (
-        patch("docker_mcp.tools.scout.should_remote_exec", return_value=False),
+        patch("docker_mcp.backend.scout.should_remote_exec", return_value=False),
         _reports(_comparison()) as run,
         _images(),
     ):

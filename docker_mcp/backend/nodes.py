@@ -7,13 +7,11 @@ from typing import Literal, TypedDict
 
 from pydantic import ConfigDict, with_config
 
+from docker_mcp.backend._utils import drop_none
+from docker_mcp.backend.system import _get_client
 from docker_mcp.exceptions import ToolInputError
-from docker_mcp.server import tool
-from docker_mcp.tools._utils import drop_none
-from docker_mcp.tools.system import _get_client
 
 
-@tool()
 def node_inspect(id_or_name: str, host: str | None = None) -> dict:  # noqa: DOC101,DOC103
     """
     Get a swarm node's full inspect payload by id or name.
@@ -31,7 +29,6 @@ def node_inspect(id_or_name: str, host: str | None = None) -> dict:  # noqa: DOC
     return _get_client(host).nodes.get(id_or_name).attrs
 
 
-@tool()
 def node_list(filters: dict | None = None, host: str | None = None) -> list:  # noqa: DOC101,DOC103
     """
     List swarm nodes.
@@ -69,7 +66,6 @@ class NodeSpecUpdates(TypedDict, total=False):
     RemoveLabels: list[str]
 
 
-@tool()
 def node_update(  # noqa: DOC101,DOC103,DOC501,DOC503
     id_or_name: str, updates: NodeSpecUpdates, host: str | None = None
 ) -> bool:
@@ -111,7 +107,6 @@ def node_update(  # noqa: DOC101,DOC103,DOC501,DOC503
     return True
 
 
-@tool()
 def node_remove(id_or_name: str, force: bool = False, host: str | None = None) -> bool:  # noqa: DOC101,DOC103
     """
     Remove a node from the swarm.

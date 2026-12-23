@@ -8,13 +8,13 @@ import httpx
 
 import docker_mcp._hosts as _hosts
 from docker_mcp._json_text import compact_json
+from docker_mcp.backend._utils import package_version
+from docker_mcp.backend.containers import _read_log_tail, _read_stats_summary
+from docker_mcp.backend.services import _read_service_log_tail, _read_service_task_summary
 from docker_mcp.exceptions import CapabilityError, ToolInputError, ToolRefusalError
 from docker_mcp.redaction.wire import Scope
 from docker_mcp.server import is_domain_disabled, query_catalog, register_resource_domains, resource, tool, tool_catalog
-from docker_mcp.tools._utils import package_version
-from docker_mcp.tools.containers import _read_log_tail, _read_stats_summary
-from docker_mcp.tools.services import _read_service_log_tail, _read_service_task_summary
-from docker_mcp.tools.system import host_list
+from docker_mcp.tools.v2.system import host_list
 
 DOCKER_DOCS_BASE_URL = "https://docker-py.readthedocs.io/en/stable"
 

@@ -18,7 +18,7 @@ from typing import NoReturn
 import pytest
 from docker.errors import DockerException
 
-from docker_mcp.tools.system import system_info, system_ping
+from docker_mcp.backend.system import system_info, system_ping
 
 _INTEGRATION_DIR = Path(__file__).parent
 

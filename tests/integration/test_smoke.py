@@ -6,9 +6,9 @@ from contextlib import closing
 import pytest
 from packaging import version
 
-from docker_mcp.tools.containers import container_list
-from docker_mcp.tools.images import image_list
-from docker_mcp.tools.system import (
+from docker_mcp.backend.containers import container_list
+from docker_mcp.backend.images import image_list
+from docker_mcp.backend.system import (
     _from_env_no_context,
     _summarise_df,
     system_df,

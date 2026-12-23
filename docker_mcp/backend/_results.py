@@ -34,8 +34,7 @@ from typing import Any
 
 from docker_mcp import _hosts
 from docker_mcp._json_text import compact_json
-from docker_mcp.exceptions import ToolInputError, ToolRefusalError
-from docker_mcp.tools._cli import (
+from docker_mcp.backend._cli import (
     CliResult,
     remote_cli_session,
     require_plugin,
@@ -43,6 +42,7 @@ from docker_mcp.tools._cli import (
     run_in_session,
     should_remote_exec,
 )
+from docker_mcp.exceptions import ToolInputError, ToolRefusalError
 
 # Well under the largest text result a client shows inline rather than setting aside (Claude Code's limit
 # is a character count, which is why this is one), leaving room for redaction markers the wire may add.

@@ -40,8 +40,8 @@ from typing import IO, Protocol, cast
 import paramiko
 
 from docker_mcp._hosts import is_ssh_url
+from docker_mcp.backend._utils import assert_host_writable, stream_to_file
 from docker_mcp.exceptions import CapabilityError, RemoteFailureError, ToolInputError
-from docker_mcp.tools._utils import assert_host_writable, stream_to_file
 
 logger = logging.getLogger(__name__)
 

@@ -2,15 +2,15 @@ from unittest.mock import patch
 
 import pytest
 
-from docker_mcp.exceptions import RemoteFailureError, ToolInputError
-from docker_mcp.tools._cli import CliResult
-from docker_mcp.tools.context import (
+from docker_mcp.backend._cli import CliResult
+from docker_mcp.backend.context import (
     context_create,
     context_inspect,
     context_list,
     context_remove,
     context_use,
 )
+from docker_mcp.exceptions import RemoteFailureError, ToolInputError
 
 
 def _ok(stdout: str = "", stderr: str = "") -> CliResult:
@@ -27,7 +27,7 @@ def test_context_ls_parses_json_lines():
         '"DockerEndpoint":"unix:///var/run/docker.sock","Current":true}\n'
         '{"Name":"remote","Description":"prod","DockerEndpoint":"tcp://x:2376","Current":false}\n'
     )
-    with patch("docker_mcp.tools.context.run_docker", return_value=_ok(payload)) as run:
+    with patch("docker_mcp.backend.context.run_docker", return_value=_ok(payload)) as run:
         result = context_list()
     assert result == [
         {
@@ -43,20 +43,20 @@ def test_context_ls_parses_json_lines():
 
 def test_context_ls_skips_blank_lines():
     payload = '{"Name":"a"}\n\n{"Name":"b"}\n'
-    with patch("docker_mcp.tools.context.run_docker", return_value=_ok(payload)):
+    with patch("docker_mcp.backend.context.run_docker", return_value=_ok(payload)):
         result = context_list()
     assert result == [{"Name": "a"}, {"Name": "b"}]
 
 
 def test_context_ls_raises_on_failure():
-    with patch("docker_mcp.tools.context.run_docker", return_value=_fail("permission denied")):
+    with patch("docker_mcp.backend.context.run_docker", return_value=_fail("permission denied")):
         with pytest.raises(RemoteFailureError, match="permission denied"):
             context_list()
 
 
 def test_context_inspect_returns_first_array_entry():
     payload = '[{"Name":"remote","Metadata":{"Description":"prod"}}]'
-    with patch("docker_mcp.tools.context.run_docker", return_value=_ok(payload)) as run:
+    with patch("docker_mcp.backend.context.run_docker", return_value=_ok(payload)) as run:
         result = context_inspect("remote")
     assert result == {"Name": "remote", "Metadata": {"Description": "prod"}}
     run.assert_called_once_with(["context", "inspect", "remote"])
@@ -64,31 +64,31 @@ def test_context_inspect_returns_first_array_entry():
 
 def test_context_inspect_handles_bare_object_response():
     payload = '{"Name":"remote"}'
-    with patch("docker_mcp.tools.context.run_docker", return_value=_ok(payload)):
+    with patch("docker_mcp.backend.context.run_docker", return_value=_ok(payload)):
         assert context_inspect("remote") == {"Name": "remote"}
 
 
 def test_context_inspect_raises_on_empty_array():
-    with patch("docker_mcp.tools.context.run_docker", return_value=_ok("[]")):
+    with patch("docker_mcp.backend.context.run_docker", return_value=_ok("[]")):
         with pytest.raises(RemoteFailureError, match="returned no entries"):
             context_inspect("remote")
 
 
 def test_context_inspect_raises_on_failure():
-    with patch("docker_mcp.tools.context.run_docker", return_value=_fail("context not found")):
+    with patch("docker_mcp.backend.context.run_docker", return_value=_fail("context not found")):
         with pytest.raises(RemoteFailureError, match="context not found"):
             context_inspect("missing")
 
 
 def test_context_create_minimal():
-    with patch("docker_mcp.tools.context.run_docker", return_value=_ok("remote\n")) as run:
+    with patch("docker_mcp.backend.context.run_docker", return_value=_ok("remote\n")) as run:
         result = context_create("remote", docker_host="tcp://10.0.0.5:2376")
     run.assert_called_once_with(["context", "create", "remote", "--docker", "host=tcp://10.0.0.5:2376"])
     assert result == {"returncode": 0, "stdout": "remote\n", "stderr": "", "truncated": False}
 
 
 def test_context_create_with_tls_and_description():
-    with patch("docker_mcp.tools.context.run_docker", return_value=_ok()) as run:
+    with patch("docker_mcp.backend.context.run_docker", return_value=_ok()) as run:
         context_create(
             "remote",
             docker_host="tcp://10.0.0.5:2376",
@@ -110,7 +110,7 @@ def test_context_create_with_tls_and_description():
 
 
 def test_context_create_skip_tls_verify():
-    with patch("docker_mcp.tools.context.run_docker", return_value=_ok()) as run:
+    with patch("docker_mcp.backend.context.run_docker", return_value=_ok()) as run:
         context_create("remote", docker_host="tcp://10.0.0.5:2376", skip_tls_verify=True)
     args = run.call_args.args[0]
     assert "skip-tls-verify=true" in args[4]
@@ -124,7 +124,7 @@ def test_context_create_refuses_to_smuggle_skip_tls_verify_through_docker_host()
     rather than corrupting the value - turning TLS verification off while `skip_tls_verify` still
     reads False, which is exactly the visibility the explicit parameter exists to provide.
     """
-    with patch("docker_mcp.tools.context.run_docker", return_value=_ok()) as run:
+    with patch("docker_mcp.backend.context.run_docker", return_value=_ok()) as run:
         with pytest.raises(ToolInputError, match="contains ','"):
             context_create("remote", docker_host="tcp://10.0.0.5:2376,skip-tls-verify=true")
     run.assert_not_called()  # refused before the CLI ran at all
@@ -147,7 +147,7 @@ _HOST = "tcp://10.0.0.5:2376"
     ids=["tls_ca", "tls_cert", "tls_key"],
 )
 def test_context_create_refuses_a_comma_in_a_tls_path(call):
-    with patch("docker_mcp.tools.context.run_docker", return_value=_ok()) as run:
+    with patch("docker_mcp.backend.context.run_docker", return_value=_ok()) as run:
         with pytest.raises(ToolInputError, match="contains ','"):
             call()
     run.assert_not_called()
@@ -155,34 +155,34 @@ def test_context_create_refuses_a_comma_in_a_tls_path(call):
 
 def test_context_create_still_allows_an_equals_sign_in_a_value():
     """`=` cannot create a new key, and a real path may contain one, so it must not be rejected."""
-    with patch("docker_mcp.tools.context.run_docker", return_value=_ok()) as run:
+    with patch("docker_mcp.backend.context.run_docker", return_value=_ok()) as run:
         context_create("remote", docker_host="tcp://10.0.0.5:2376", tls_ca="/etc/docker/ca=1.pem")
     assert "ca=/etc/docker/ca=1.pem" in run.call_args.args[0][4]
 
 
 def test_context_create_returns_stderr_on_failure_without_raising():
     # Mutating ops return the CliResult dict so the agent can read stderr.
-    with patch("docker_mcp.tools.context.run_docker", return_value=_fail("context already exists")):
+    with patch("docker_mcp.backend.context.run_docker", return_value=_fail("context already exists")):
         result = context_create("remote", docker_host="tcp://x:2376")
     assert result["returncode"] == 1
     assert "already exists" in result["stderr"]
 
 
 def test_context_use_invokes_correct_args():
-    with patch("docker_mcp.tools.context.run_docker", return_value=_ok("Current context: remote\n")) as run:
+    with patch("docker_mcp.backend.context.run_docker", return_value=_ok("Current context: remote\n")) as run:
         result = context_use("remote")
     run.assert_called_once_with(["context", "use", "remote"])
     assert result["returncode"] == 0
 
 
 def test_context_rm_without_force():
-    with patch("docker_mcp.tools.context.run_docker", return_value=_ok("remote\n")) as run:
+    with patch("docker_mcp.backend.context.run_docker", return_value=_ok("remote\n")) as run:
         context_remove("remote")
     run.assert_called_once_with(["context", "rm", "remote"])
 
 
 def test_context_rm_with_force():
-    with patch("docker_mcp.tools.context.run_docker", return_value=_ok("remote\n")) as run:
+    with patch("docker_mcp.backend.context.run_docker", return_value=_ok("remote\n")) as run:
         context_remove("remote", force=True)
     run.assert_called_once_with(["context", "rm", "remote", "--force"])
 
@@ -206,7 +206,7 @@ def test_a_failing_docker_command_carries_its_stderr_to_the_caller(on_the_wire):
     `Error executing tool context_list` and keep the CLI's explanation in the server log."""
     from mcp.server.mcpserver.exceptions import ToolError, UnexpectedToolError
 
-    with patch("docker_mcp.tools.context.run_docker", return_value=_fail("permission denied")):
+    with patch("docker_mcp.backend.context.run_docker", return_value=_fail("permission denied")):
         with pytest.raises(ToolError) as excinfo:
             on_the_wire("context_list", {})
     assert not isinstance(excinfo.value, UnexpectedToolError)

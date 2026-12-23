@@ -7,7 +7,7 @@ import uuid
 
 import pytest
 
-from docker_mcp.tools.containers import (
+from docker_mcp.backend.containers import (
     container_exec,
     container_list,
     container_logs,
@@ -15,8 +15,8 @@ from docker_mcp.tools.containers import (
     container_run,
     container_stats,
 )
+from docker_mcp.backend.system import _get_client, system_wait
 from docker_mcp.tools.resources import get_container_logs_resource, get_container_stats_resource
-from docker_mcp.tools.system import _get_client, system_wait
 from tests.integration.conftest import fail_unless_environmental_error
 
 

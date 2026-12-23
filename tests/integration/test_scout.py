@@ -6,10 +6,10 @@
 import pytest
 
 from docker_mcp._json_text import compact_json
+from docker_mcp.backend._cli import has_plugin
+from docker_mcp.backend._results import PAGE_BUDGET_CHARS
+from docker_mcp.backend.scout import scout_compare, scout_cves, scout_quickview, scout_sbom
 from docker_mcp.exceptions import RemoteFailureError
-from docker_mcp.tools._cli import has_plugin
-from docker_mcp.tools._results import PAGE_BUDGET_CHARS
-from docker_mcp.tools.scout import scout_compare, scout_cves, scout_quickview, scout_sbom
 from tests.integration.conftest import fail_unless_environmental, fail_unless_environmental_error
 
 

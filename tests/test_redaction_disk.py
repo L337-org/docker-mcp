@@ -211,7 +211,7 @@ def test_the_byte_limit_counts_what_is_read_not_the_size_a_file_reports(tmp_path
 
 
 def test_the_search_limits_are_the_ssh_fallbacks_staging_limits():
-    from docker_mcp.tools import _ssh_proxy
+    from docker_mcp.backend import _ssh_proxy
 
     assert (disk.MAX_SEARCH_FILES, disk.MAX_SEARCH_BYTES) == (_ssh_proxy._MAX_STAGE_FILES, _ssh_proxy._MAX_STAGE_BYTES)
 

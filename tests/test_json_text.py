@@ -21,7 +21,7 @@ from docker_mcp.redaction import settings, wire
 from docker_mcp.redaction.redactor import Redactor
 from docker_mcp.redaction.settings import NameRules
 from docker_mcp.server import COMPACTS_RESULTS, mcp, query_catalog
-from docker_mcp.tools.system import host_list
+from docker_mcp.tools.v2.system import host_list
 from tests.conftest import repository_files
 
 _REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -152,14 +152,14 @@ def test_a_list_result_is_one_compact_array_and_its_structured_content_is_the_sd
 
 
 def test_an_empty_list_result_is_an_empty_array_rather_than_no_text_at_all():
-    with patch("docker_mcp.tools.containers._get_client") as client:
+    with patch("docker_mcp.backend.containers._get_client") as client:
         client.return_value.containers.list.return_value = []
         result = _call("container_list", {})
     assert _texts(result) == ["[]"]
 
 
 def test_a_bool_result_is_compact_json_with_its_structured_content():
-    with patch("docker_mcp.tools.system._get_client") as client:
+    with patch("docker_mcp.backend.system._get_client") as client:
         client.return_value.ping.return_value = True
         result = _call("system_ping", {})
     assert _texts(result) == ["true"]
@@ -188,7 +188,7 @@ def _redacted_prod(monkeypatch):
 def test_a_result_from_a_redacted_host_is_compact_and_redacted(_redacted_prod):
     secret = 'multi\nline "quoted" credential'
     _redacted_prod.remember(secret, "prod")
-    with patch("docker_mcp.tools.containers._get_client") as client:
+    with patch("docker_mcp.backend.containers._get_client") as client:
         client.return_value.containers.get.return_value.attrs = {"Config": {"Env": [f"PASSWORD={secret}"]}}
         result = _call("container_inspect", {"id_or_name": "web", "host": "prod"})
     [text] = _texts(result)

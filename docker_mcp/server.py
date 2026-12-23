@@ -272,7 +272,7 @@ def _parse_domains(value: str | None) -> frozenset[str]:
 
 # Domain switch, orthogonal to the category switches above:
 #   DOCKER_MCP_SERVER_DISABLE=swarm,plugins - skip every tool whose domain is listed, regardless of category.
-# A tool's domain is its defining module under docker_mcp.tools (e.g. containers, compose, scout), so a
+# A tool's domain is the module that defines its function (e.g. containers, compose, scout), so a
 # user who never touches swarm can drop the whole swarm/services/nodes/configs/secrets surface from the
 # tool list the client has to reason about. This filters *registration*, not classification - disabled
 # tools still appear in the tool-catalog resource so the choice is auditable.
@@ -381,7 +381,7 @@ _NO_DOMAIN_TOOLS: frozenset[str] = frozenset({"docs_lookup", "tool_list"})
 
 
 def _domain_for(func: Callable) -> str | None:
-    """Derive a tool's domain from its defining module: docker_mcp.tools.containers -> 'containers'.
+    """Derive a tool's domain from its defining module: docker_mcp.backend.containers -> 'containers'.
 
     Returns None for `_NO_DOMAIN_TOOLS` members, which then never get gated by
     DOCKER_MCP_SERVER_DISABLE (see `_domain_enabled`'s call sites).

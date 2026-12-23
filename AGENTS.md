@@ -124,8 +124,8 @@ uv run scripts/measure-redaction.py agents
 The package is `docker_mcp`: `__init__.py` defines `main()` and side-effect-imports `server` and
 `tools`, which is what registers every `@tool()`. `server.py` owns the `MCPServer` singleton, the
 central `TOOL_CATEGORIES` map, the domain derivation behind `DOCKER_MCP_SERVER_DISABLE`, the schema
-slimming, and the `instructions` router. `docker_mcp/tools/` holds one module per Docker feature area,
-each backed by docker-py, a `docker` CLI shell-out, or direct registry HTTPS.
+slimming, and the `instructions` router. `docker_mcp/backend/` holds one module per Docker feature area and knows
+nothing about MCP; `docker_mcp/tools/` registers what clients are offered from it. Each back-end module is backed by docker-py, a `docker` CLI shell-out, or direct registry HTTPS.
 
 That is the map, not the detail. **Before changing any of it, read the matching file from the table at
 the top** — [server.md](architecture/server.md) for registration, the tools package, resources and
@@ -145,7 +145,7 @@ Two things about that surface are load-bearing enough to state here:
 ## CLI shell-out policy
 
 Any tool wrapping a `docker` CLI feature (Compose, Stack, Buildx, Scout, Context) **MUST** go through
-`docker_mcp/tools/_cli.py:run_docker` — never call `subprocess.run` directly from a tool module. That
+`docker_mcp/backend/_cli.py:run_docker` — never call `subprocess.run` directly from a tool module. That
 helper is the single place holding binary resolution, `shell=False`, UTF-8 decoding, the output byte
 cap, Windows console suppression and the environment allow-list. Always pass an explicit `timeout=`.
 Never pass `shell=True`, never build paths by string concatenation, and never expand a glob or a
@@ -202,7 +202,7 @@ discovery layers. Four cleanup rounds have chased the same failure.
   resources: volumes, contexts, plugins, stacks, builders), `repository` (remote repo refs); durations are
   `timeout_seconds`. `tests/test_naming.py` enforces all of this (approved prefixes, banned short forms and
   1.x spellings, canonical shared-param descriptions) — a violating tool fails CI.
-- New Docker functionality goes in the matching `docker_mcp/tools/<domain>.py` file, not in a new file.
+- New Docker functionality goes in the matching `docker_mcp/backend/<domain>.py` file, not in a new file.
 - **Waiting is one tool, `system_wait`.** A new thing to wait for is a new `kind` or `until` in `_WAIT_KINDS`
   (`system.py`) with its helper in the owning domain's module, never a new `*_wait` tool and never a blocking
   option on an action tool: action tools return once their work is started. The exceptions are
@@ -215,7 +215,8 @@ discovery layers. Four cleanup rounds have chased the same failure.
   (`ALWAYS_ON_DOMAINS` in `server.py`); naming either in `DOCKER_MCP_SERVER_DISABLE` is reported as ignored,
   not silently dropped.
 - Every new `docker_mcp/tools/` file must be imported in `docker_mcp/tools/__init__.py` (private `_*.py` helpers excluded).
-- Every new `docker_mcp/tools/<module>.py` must have a matching `tests/test_<module>.py`.
+- The back end never imports `mcp`, `docker_mcp.server` or `docker_mcp.tools` (`tests/test_backend.py`).
+- Every new `docker_mcp/backend/<module>.py` must have a matching `tests/test_<module>.py`.
 - Tool functions are decorated with `@tool()` (imported from `docker_mcp.server`) and must have a `TOOL_CATEGORIES` entry in `docker_mcp/server.py`.
 - **Bound any externally-sourced bytes before buffering/parsing them, and parse safely.** CLI output is capped in `run_docker` (`MAX_CLI_OUTPUT_BYTES`); registry HTTP bodies are streamed and capped at `_MAX_RESPONSE_BYTES` (`registry.py`) since registries are agent-pointed/untrusted (the cap is on the *decoded* stream, so it also stops a decompression bomb). New code that reads an untrusted file or network body must apply a similar bound. Always `json.loads` (never `eval`); if YAML is ever parsed in Python use `yaml.safe_load` only — today no module parses YAML (Compose YAML is read by the `docker` CLI, not us).
 - **A URL taken from a response body is pinned to the origin it came from; a URL the caller named is not.** The distinction is who chose the destination. A registry host in a tool argument is the caller's choice and the whole point of the `registry_*`/`hub_*` tools, so it is not restricted. A `next`/`Link` URL is the *response's* choice, so `_validate_hub_next` requires Hub pagination to stay on `_HUB_API_BASE`'s scheme/host/port, and the OCI tag-list path keeps only the path from a `Link` header and re-applies the registry already being queried. A new paginating or link-following tool does the same. **Cross-host redirects are deliberately followed** and must not be "hardened" away: registries answer blob fetches with a redirect to a CDN on another host as normal operation (Docker Hub answers a config-blob GET with `307` to `production.cloudfront.docker.com`), so refusing them breaks `registry_image_config`; httpx strips `Authorization` on any cross-origin redirect, and a redirect reaches nothing a tool argument could not reach directly. Note the read-only/no-destructive switches are **not** egress controls (the registry tools are read-only); `DOCKER_MCP_SERVER_DISABLE=registry` is.
@@ -263,7 +264,7 @@ discovery layers. Four cleanup rounds have chased the same failure.
 
 ## Provenance labels
 
-Resources this server **creates** are stamped with `docker-mcp-server.*` provenance labels (`.managed=true`, `.version`, `.tool`, `.created`) via `docker_mcp/tools/_labels.py`, so the agent/operator can later enumerate that footprint — the `managed_only=True` arg on `container_list` / `network_list` / `volume_list` / `service_list`, or `--filter label=docker-mcp-server.managed=true`. The `prune_managed` prompt tears down only the managed footprint. Stamping is **on by default** and additive (a caller-supplied label always wins on a key collision); `DOCKER_MCP_SERVER_NO_LABELS=1` turns it off. The prefix is the bare project name (deliberately not reverse-DNS) and is a single constant in `_labels.py`.
+Resources this server **creates** are stamped with `docker-mcp-server.*` provenance labels (`.managed=true`, `.version`, `.tool`, `.created`) via `docker_mcp/backend/_labels.py`, so the agent/operator can later enumerate that footprint — the `managed_only=True` arg on `container_list` / `network_list` / `volume_list` / `service_list`, or `--filter label=docker-mcp-server.managed=true`. The `prune_managed` prompt tears down only the managed footprint. Stamping is **on by default** and additive (a caller-supplied label always wins on a key collision); `DOCKER_MCP_SERVER_NO_LABELS=1` turns it off. The prefix is the bare project name (deliberately not reverse-DNS) and is a single constant in `_labels.py`.
 
 When adding a new create tool that accepts a `labels` dict, route it through `_labels.py:with_provenance(labels, "<tool_name>")` (it accepts the dict/list/None shapes the SDK accepts and returns `None` — feed it through `drop_none` — when stamping is off and the caller passed nothing). The seven stamped creators today are `container_run`, `container_create`, `network_create`, `volume_create`, `service_create` (service-level `labels` only, not `container_labels`), `config_create`, `secret_create`. **Image builds are intentionally NOT stamped** — a build label changes the resulting image digest. Compose/stack containers (created via CLI shell-out) are also unstamped. The rule is conditional on the tool *accepting a `labels` dict*: a creator with nowhere to put a label is an expected exception, not an oversight, and should say so in its docstring. New `managed_only`-style label filters go through `_labels.py:managed_filter`.
 

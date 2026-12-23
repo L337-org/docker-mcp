@@ -5,9 +5,8 @@ from pathlib import Path
 import pytest
 from docker.errors import DockerException
 
-from docker_mcp.exceptions import ToolInputError
-from docker_mcp.tools import _utils
-from docker_mcp.tools._utils import (
+from docker_mcp.backend import _utils
+from docker_mcp.backend._utils import (
     MAX_PAYLOAD_BYTES,
     as_byte_chunks,
     assert_host_writable,
@@ -20,6 +19,7 @@ from docker_mcp.tools._utils import (
     join_bounded,
     stream_to_file,
 )
+from docker_mcp.exceptions import ToolInputError
 
 # ---------- close_stream_quietly ----------
 
@@ -466,7 +466,7 @@ def test_stream_to_file_refuses_a_destination_whose_parent_is_missing(tmp_path):
     `dest_path` is a caller-controlled argument, so the remedy - create the directory or choose
     another path - is theirs, and they can only act on it if the message survives.
     """
-    from docker_mcp.tools._utils import stream_to_file
+    from docker_mcp.backend._utils import stream_to_file
 
     missing = tmp_path / "no-such-dir" / "out.tar"
     with pytest.raises(ToolInputError, match="is not a directory"):
@@ -474,7 +474,7 @@ def test_stream_to_file_refuses_a_destination_whose_parent_is_missing(tmp_path):
 
 
 def test_stream_to_file_refuses_a_parent_that_is_a_file(tmp_path):
-    from docker_mcp.tools._utils import stream_to_file
+    from docker_mcp.backend._utils import stream_to_file
 
     a_file = tmp_path / "regular"
     a_file.write_bytes(b"")
@@ -491,7 +491,7 @@ def test_stream_to_file_refuses_a_parent_that_is_a_file(tmp_path):
 )
 def test_open_host_read_file_explains_what_cannot_be_read(tmp_path, make):
     """A missing file and a directory both raise builtin OSError subclasses from `open`."""
-    from docker_mcp.tools._utils import open_host_read_file
+    from docker_mcp.backend._utils import open_host_read_file
 
     with pytest.raises(ToolInputError, match="Cannot read"):
         open_host_read_file(str(make(tmp_path)))
@@ -499,7 +499,7 @@ def test_open_host_read_file_explains_what_cannot_be_read(tmp_path, make):
 
 def test_open_host_read_file_returns_a_usable_handle(tmp_path):
     """The guard must not break the case it exists to protect."""
-    from docker_mcp.tools._utils import open_host_read_file
+    from docker_mcp.backend._utils import open_host_read_file
 
     target = tmp_path / "payload.tar"
     target.write_bytes(b"contents")
@@ -514,7 +514,7 @@ def test_join_bounded_advice_matches_what_the_caller_can_actually_change():
     "raise max_bytes" - names a parameter those tools do not expose. Guidance a caller cannot act on
     is worse than none, because it reads as actionable and sends them looking for a knob.
     """
-    from docker_mcp.tools._utils import join_bounded
+    from docker_mcp.backend._utils import join_bounded
 
     with pytest.raises(ToolInputError, match="Raise max_bytes"):
         join_bounded([b"abc"], 1, "a payload")

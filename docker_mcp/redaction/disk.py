@@ -291,7 +291,7 @@ def _file_entries(item: _Input) -> Iterator[Path]:
         # same helpers the SSH fallback stages a context with, so what is searched is what is sent.
         from docker.utils.build import exclude_paths
 
-        from docker_mcp.tools._ssh_proxy import _read_dockerignore
+        from docker_mcp.backend._ssh_proxy import _read_dockerignore
 
         patterns = _read_dockerignore(item.path)
         for relative in sorted(exclude_paths(str(item.path), patterns, dockerfile=item.dockerfile)):

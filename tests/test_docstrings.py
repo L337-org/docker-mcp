@@ -19,7 +19,7 @@ import pathlib
 import re
 import tokenize
 
-from docker_mcp.server import _CLI_DOMAINS
+from docker_mcp.server import _CLI_DOMAINS, _tool_registry
 from tests.conftest import repository_files
 
 PACKAGE = pathlib.Path(__file__).resolve().parent.parent / "docker_mcp"
@@ -114,9 +114,9 @@ def _is_tool(node):
         node: the function or method
 
     Returns:
-        bool: True when a decorator is `tool`
+        bool: True when a decorator is `tool`, or it is a back-end function a tool is registered from
     """
-    return "tool" in _decorator_names(node)
+    return "tool" in _decorator_names(node) or node.name in _tool_registry
 
 
 def _is_advertised(node):
@@ -130,9 +130,9 @@ def _is_advertised(node):
         node: the function or method
 
     Returns:
-        bool: True when a decorator names `tool` or `resource`
+        bool: True for a registered tool, or when a decorator names `resource`
     """
-    return bool({"tool", "resource"} & _decorator_names(node))
+    return _is_tool(node) or "resource" in _decorator_names(node)
 
 
 def _has_undocumented_args(node):
@@ -163,7 +163,7 @@ def test_no_docstring_uses_a_lowercase_section_header():
     A lowercase header is invisible to every checker we run: ruff reads it as ordinary prose and
     pydoclint then reports the parameters as undocumented only if it is looking at the file at all.
     Note what this must *not* match - a parameter genuinely named `args` is documented as
-    `args: the argv to scan` inside a real `Args:` block, and `docker_mcp/tools/_cli.py` is full
+    `args: the argv to scan` inside a real `Args:` block, and `docker_mcp/backend/_cli.py` is full
     of those. `ast.get_docstring` dedents, so a header sits at column 0 and an entry at column 4;
     that anchor is the whole distinction, and both guards here depend on it.
     """

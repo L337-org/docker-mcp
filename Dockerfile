@@ -13,7 +13,7 @@
 # its plugins. `no-scout` not only omits the scout plugin but also sets DOCKER_MCP_SERVER_DISABLE=scout
 # so the scout *tools* never register - the agent isn't offered tools whose plugin is absent. `lite` omits the
 # CLI entirely; its CLI-backed tools report the plugin as unavailable (has_plugin / require_plugin in
-# tools/_cli.py) rather than failing hard.
+# backend/_cli.py) rather than failing hard.
 
 ARG PYTHON_VERSION=3.14
 # Pin the Debian release (bookworm) explicitly: the Docker apt repo publishes per-release dirs and

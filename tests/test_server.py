@@ -294,14 +294,14 @@ def test_wrap_enforces_non_destructive_guard(monkeypatch):
 
 
 def test_list_hosts_is_read_only_with_no_host_param():
-    from docker_mcp.tools.system import host_list
+    from docker_mcp.tools.v2.system import host_list
 
     assert TOOL_CATEGORIES["host_list"] is ToolCategory.READ_ONLY
     assert "host" not in inspect.signature(host_list).parameters
 
 
 def test_list_hosts_reports_registry(monkeypatch):
-    from docker_mcp.tools.system import host_list
+    from docker_mcp.tools.v2.system import host_list
 
     _set_multi_host(monkeypatch)
     rows = host_list()
@@ -311,7 +311,7 @@ def test_list_hosts_reports_registry(monkeypatch):
 
 
 def test_list_hosts_reports_non_destructive(monkeypatch):
-    from docker_mcp.tools.system import host_list
+    from docker_mcp.tools.v2.system import host_list
 
     _set_multi_host(monkeypatch, spec="local=auto, prod=ssh://h(nd)")
     rows = host_list()
@@ -320,7 +320,7 @@ def test_list_hosts_reports_non_destructive(monkeypatch):
 
 
 def test_list_hosts_reports_each_hosts_own_redact_option(monkeypatch):
-    from docker_mcp.tools.system import host_list
+    from docker_mcp.tools.v2.system import host_list
 
     _set_multi_host(monkeypatch, spec="local=auto, prod=ssh://h(ro,redact)")
     assert [r["redact"] for r in host_list()] == [False, True]
@@ -328,7 +328,7 @@ def test_list_hosts_reports_each_hosts_own_redact_option(monkeypatch):
 
 def test_list_hosts_reports_every_host_redacted_under_the_global_switch(monkeypatch):
     from docker_mcp.redaction import settings as redaction_settings
-    from docker_mcp.tools.system import host_list
+    from docker_mcp.tools.v2.system import host_list
 
     _set_multi_host(monkeypatch, spec="local=auto, prod=ssh://h(ro)")
     monkeypatch.setattr(redaction_settings, "_global", True)
@@ -373,7 +373,7 @@ def test_vars_is_offered_by_exactly_the_cli_tools_that_take_a_credential_and_nev
 
 
 def test_list_hosts_reports_redaction_notes_and_store_for_a_redacted_host_only(monkeypatch):
-    from docker_mcp.tools.system import host_list
+    from docker_mcp.tools.v2.system import host_list
 
     _set_multi_host(monkeypatch, spec="local=auto, prod=ssh://h(redact), safe=ssh://s(ro,redact)")
     local, prod, safe = host_list()
@@ -408,7 +408,7 @@ def test_list_hosts_reports_redaction_notes_and_store_for_a_redacted_host_only(m
 
 def test_list_hosts_names_only_the_tools_that_are_registered(monkeypatch):
     # Global redaction withdraws container_archive_get; DISABLE can withdraw any of them.
-    import docker_mcp.tools.system as system_module
+    import docker_mcp.tools.v2.system as system_module
 
     _set_multi_host(monkeypatch, spec="local=auto, prod=ssh://h(redact)")
     usable = system_module.tool_usable_on
@@ -436,7 +436,7 @@ def test_the_file_tools_are_exactly_the_registered_tools_that_write_to_dest_path
 
 
 def test_list_hosts_treats_every_host_as_read_only_under_readonly(monkeypatch):
-    import docker_mcp.tools.system as system_module
+    import docker_mcp.tools.v2.system as system_module
 
     _set_multi_host(monkeypatch, spec="local=auto, prod=ssh://h(redact)")
     monkeypatch.setattr(system_module, "READONLY", True)
@@ -771,7 +771,7 @@ def test_query_catalog_rows_carry_a_one_line_summary_not_the_full_description():
 
 def test_query_catalog_summary_matches_the_docstring_first_line():
     summary = {row["name"]: row["summary"] for row in query_catalog(domain="volumes")["tools"]}["volume_create"]
-    from docker_mcp.tools.volumes import volume_create
+    from docker_mcp.backend.volumes import volume_create
 
     assert summary == (volume_create.__doc__ or "").strip().splitlines()[0].strip()
 
@@ -1185,7 +1185,7 @@ def _tool_modules_calling(name: str) -> set[str]:
     """Leaf tool-module names whose source actually calls `name` (private `_*` helpers excluded)."""
     import pkgutil
 
-    import docker_mcp.tools as tools_package
+    import docker_mcp.backend as tools_package
 
     root = Path(tools_package.__path__[0])
     found = set()
@@ -1393,7 +1393,7 @@ def test_pyright_still_checks_arguments_at_tool_call_sites(tmp_path):
     # in `expected` below in step with this source.
     probe = tmp_path / "probe.py"
     probe.write_text(
-        "from docker_mcp.tools.stack import stack_deploy\n"
+        "from docker_mcp.backend.stack import stack_deploy\n"
         'stack_deploy("web", compose_files=["c.yml"], resolve_image="sometimes")\n'
         'stack_deploy(123, compose_files=["c.yml"])\n'
         'stack_deploy("web", compose_files=["c.yml"], no_such_kwarg=True)\n'
@@ -1663,7 +1663,7 @@ def test_single_read_only_host_refuses_write_end_to_end():
     # Proves the guard is actually wrapped onto write tools at import time for a single (ro) host.
     code = (
         "from docker_mcp.exceptions import HostGuardError\n"
-        "from docker_mcp.tools import containers\n"
+        "from docker_mcp.tools.v2 import containers\n"
         "try:\n"
         "    containers.container_stop('x')\n"
         "    print('NOGUARD')\n"
@@ -1681,7 +1681,7 @@ def test_single_non_destructive_host_refuses_destructive_write_end_to_end():
     # Proves the guard is actually wrapped onto destructive tools at import time for a single (nd) host.
     code = (
         "from docker_mcp.exceptions import HostGuardError\n"
-        "from docker_mcp.tools import containers\n"
+        "from docker_mcp.tools.v2 import containers\n"
         "try:\n"
         "    containers.container_remove('x')\n"
         "    print('NOGUARD')\n"
@@ -1715,7 +1715,7 @@ def test_multi_host_router_caveat_mentions_non_destructive_end_to_end():
 
 
 def test_sdk_tool_threads_host_to_get_client(monkeypatch):
-    from docker_mcp.tools import containers
+    from docker_mcp.backend import containers
 
     captured = {}
 
@@ -1731,8 +1731,8 @@ def test_sdk_tool_threads_host_to_get_client(monkeypatch):
 
 
 def test_cli_tool_threads_host_to_run_docker(monkeypatch):
-    from docker_mcp.tools import stack
-    from docker_mcp.tools._cli import CliResult
+    from docker_mcp.backend import stack
+    from docker_mcp.backend._cli import CliResult
 
     captured = {}
 
@@ -1816,7 +1816,7 @@ def test_a_bug_stays_a_crash_with_its_text_withheld(monkeypatch, on_the_wire):
     from mcp.server.mcpserver.exceptions import UnexpectedToolError
 
     monkeypatch.setattr(
-        "docker_mcp.tools.containers._get_client",
+        "docker_mcp.backend.containers._get_client",
         MagicMock(side_effect=AttributeError("'NoneType' object has no attribute 'containers'")),
     )
     with pytest.raises(UnexpectedToolError) as excinfo:
@@ -1849,31 +1849,31 @@ def test_every_registered_tool_translates_its_anticipated_failures():
 DELIBERATE_CRASHES = {
     # An internal guard, not an answer to a caller: the comment at the site reads "no consumer needs
     # it today", so reaching it means an internal caller passed something unforwardable.
-    ("tools/_cli.py", "_reject_stdin"): 1,
+    ("backend/_cli.py", "_reject_stdin"): 1,
     # The last guard before a variable is written into the remote script. Every tool validates its
     # `vars`, `env` and `build_args` first with a ToolInputError worded for the argument, so reaching
     # this means an internal caller skipped that.
-    ("tools/_ssh_proxy.py", "_validate_env_names"): 2,
+    ("backend/_ssh_proxy.py", "_validate_env_names"): 2,
     # The docker CLI emitted something this server cannot parse - our bug or a format change.
-    ("tools/_cli.py", "parse_ndjson"): 1,
+    ("backend/_cli.py", "parse_ndjson"): 1,
     # `docker buildx du` printed its table without the totals beneath it: a buildx format change.
-    ("tools/buildx.py", "_du_summary"): 1,
+    ("backend/buildx.py", "_du_summary"): 1,
     # Empty argv, negative max_output_bytes: internal misuse of the helper.
-    ("tools/_ssh_proxy.py", "_validate_exec_args"): 2,
+    ("backend/_ssh_proxy.py", "_validate_exec_args"): 2,
     # "SSH transport is not connected" in three places: a torn-down session or a missing connect.
     # Two: the transport check above, plus a `TimeoutError` when the probe never reports an exit
     # status. That one is caught two lines later by this function's own `except OSError` arm
     # (TimeoutError subclasses OSError) and falls through to WINDOWS, which is the documented
     # "no POSIX shell here" answer - it never leaves the function.
-    ("tools/_ssh_proxy.py", "detect_remote_dialect"): 2,
-    ("tools/_ssh_proxy.py", "exec_remote"): 1,
-    ("tools/_ssh_proxy.py", "factory"): 1,
+    ("backend/_ssh_proxy.py", "detect_remote_dialect"): 2,
+    ("backend/_ssh_proxy.py", "exec_remote"): 1,
+    ("backend/_ssh_proxy.py", "factory"): 1,
     # `_hosts` validated the URL at startup, so reaching these means a caller skipped `is_ssh_url`.
-    ("tools/_ssh_proxy.py", "parse_ssh_url"): 2,
+    ("backend/_ssh_proxy.py", "parse_ssh_url"): 2,
     # Negative max_bytes: internal misuse.
-    ("tools/_utils.py", "join_bounded"): 1,
+    ("backend/_utils.py", "join_bounded"): 1,
     # An argv without exactly one output-path placeholder: internal misuse of `run_docker_to_file`.
-    ("tools/_results.py", "_with_output_path"): 1,
+    ("backend/_results.py", "_with_output_path"): 1,
     # `SystemExit` on a malformed DOCKER_MCP_SERVER_HOSTS, raised at import before any tool is
     # registered. It ends the process rather than answering a caller; there is no client to tell.
     ("_hosts.py", "load"): 1,
@@ -1886,7 +1886,7 @@ DELIBERATE_CRASHES = {
     # Every resolved address failed to connect. `connect_ssh_client` catches OSError from this
     # helper and re-raises it as a RemoteFailureError carrying actionable guidance, so this text
     # never reaches a client on its own.
-    ("tools/_ssh_proxy.py", "connect_socket_with_family_fallback"): 1,
+    ("backend/_ssh_proxy.py", "connect_socket_with_family_fallback"): 1,
 }
 
 
@@ -2043,7 +2043,7 @@ def test_a_daemon_rejection_reaches_the_caller_with_its_own_text(monkeypatch, on
 
     client = MagicMock()
     client.containers.get.side_effect = docker.errors.NotFound("404 Client Error: No such container: nope")
-    monkeypatch.setattr("docker_mcp.tools.containers._get_client", MagicMock(return_value=client))
+    monkeypatch.setattr("docker_mcp.backend.containers._get_client", MagicMock(return_value=client))
 
     with pytest.raises(ToolError) as excinfo:
         on_the_wire("container_inspect", {"id_or_name": "nope"})
@@ -2055,7 +2055,7 @@ def test_a_missing_docker_binary_says_how_to_fix_it(monkeypatch, on_the_wire):
     """The most likely first-run failure there is, and it used to say nothing."""
     from mcp.server.mcpserver.exceptions import ToolError, UnexpectedToolError
 
-    monkeypatch.setattr("docker_mcp.tools._cli.shutil.which", lambda _binary: None)
+    monkeypatch.setattr("docker_mcp.backend._cli.shutil.which", lambda _binary: None)
     with pytest.raises(ToolError) as excinfo:
         on_the_wire("context_list", {})
     assert not isinstance(excinfo.value, UnexpectedToolError)

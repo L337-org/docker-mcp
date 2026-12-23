@@ -6,22 +6,22 @@ import time, so a module missing from here is a domain the server does not adver
 
 # library of MCP tools for managing docker
 
-from docker_mcp.tools.buildx import *
-from docker_mcp.tools.compose import *
-from docker_mcp.tools.configs import *
-from docker_mcp.tools.containers import *
-from docker_mcp.tools.context import *
-from docker_mcp.tools.images import *
-from docker_mcp.tools.networks import *
-from docker_mcp.tools.nodes import *
-from docker_mcp.tools.plugins import *
 from docker_mcp.tools.prompts import *
-from docker_mcp.tools.registry import *
 from docker_mcp.tools.resources import *
-from docker_mcp.tools.scout import *
-from docker_mcp.tools.secrets import *
-from docker_mcp.tools.services import *
-from docker_mcp.tools.stack import *
-from docker_mcp.tools.swarm import *
-from docker_mcp.tools.system import *
-from docker_mcp.tools.volumes import *
+from docker_mcp.tools.v2.buildx import *
+from docker_mcp.tools.v2.compose import *
+from docker_mcp.tools.v2.configs import *
+from docker_mcp.tools.v2.containers import *
+from docker_mcp.tools.v2.context import *
+from docker_mcp.tools.v2.images import *
+from docker_mcp.tools.v2.networks import *
+from docker_mcp.tools.v2.nodes import *
+from docker_mcp.tools.v2.plugins import *
+from docker_mcp.tools.v2.registry import *
+from docker_mcp.tools.v2.scout import *
+from docker_mcp.tools.v2.secrets import *
+from docker_mcp.tools.v2.services import *
+from docker_mcp.tools.v2.stack import *
+from docker_mcp.tools.v2.swarm import *
+from docker_mcp.tools.v2.system import *
+from docker_mcp.tools.v2.volumes import *
