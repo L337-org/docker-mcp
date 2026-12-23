@@ -53,6 +53,7 @@ from docker_mcp.backend._ssh_proxy import (
 from docker_mcp.backend._utils import classify_host_kernel, close_stream_quietly, env_flag, in_container
 from docker_mcp.exceptions import RemoteFailureError, ToolInputError, ToolRefusalError
 from docker_mcp.redaction import settings as redaction_settings
+from docker_mcp.redaction.logs import redacted
 
 # One lazily-built docker-py client per configured host label (the pool). FastMCP runs sync tools
 # concurrently in a worker threadpool, so building in `_get_client`, teardown in `close`, and the swap
@@ -1188,7 +1189,7 @@ def startup_preflight(warnings: Sequence[str]) -> None:
         client = _get_client()
         client.ping()
     except Exception as exc:  # noqa: BLE001 - startup diagnostics must never abort the server
-        print(_connection_help(exc, default), file=sys.stderr, flush=True)
+        print(redacted(_connection_help(exc, default)), file=sys.stderr, flush=True)
         return
     if in_container():
         self_host = _self_host()

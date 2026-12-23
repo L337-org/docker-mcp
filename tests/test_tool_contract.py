@@ -347,6 +347,14 @@ def test_reshaping_a_document_or_a_log_does_not_get_a_secret_past_redaction(daem
     assert lines[-1].endswith(" after")
 
 
+def test_a_quoted_password_in_a_command_does_not_hide_every_quote_mark_after_it(daemon, ask, redacted):  # noqa: F811
+    web = daemon.found["web"]
+    web.attrs |= {"Path": "sh", "Args": ["-c", "app --password 'hunter2'; sleep 1"]}
+    web.logs.side_effect = lambda **_: iter([b'he said " and left\n'])
+    assert "[REDACTED:" in ask("container", action="inspect", container="web").content[0].text
+    assert ask("container", action="logs", container="web").structured_content["lines"] == ['he said " and left']
+
+
 def test_an_empty_log_on_a_redacted_host_is_an_answer(daemon, ask, redacted):  # noqa: F811
     daemon.found["web"].logs.side_effect = lambda **_: iter([])
     assert ask("container", action="logs", container="web").structured_content == {"lines": []}

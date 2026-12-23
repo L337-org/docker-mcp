@@ -36,9 +36,11 @@ def main() -> None:
     from docker_mcp.backend.system import startup_preflight
 
     if _redaction_settings.any_redacted():
-        # A crash must not write the stored credentials to disk in a core file.
+        from docker_mcp.redaction.logs import redact_the_log
         from docker_mcp.redaction.wire import disable_core_dumps
 
+        redact_the_log()
+        # A crash must not write the stored credentials to disk in a core file.
         disable_core_dumps()
     startup_preflight([*configuration_warnings(), *_redaction_settings.unredacted_notice()])
     mcp.run(transport="stdio")

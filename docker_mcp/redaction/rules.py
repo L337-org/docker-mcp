@@ -323,6 +323,9 @@ _RULES: dict[str, Callable[[str], Iterator[Span]]] = {
 }
 
 
+_WORD = re.compile(r"[^\W_]")
+
+
 def find(text: str) -> list[Span]:
     """Every span any rule judges to be a credential, possibly overlapping.
 
@@ -335,6 +338,8 @@ def find(text: str) -> list[Span]:
     found = []
     for rule in _RULES.values():
         for span in rule(text):
-            if 0 < span.end - span.start <= MAX_DISCOVERED_MATCH_LENGTH:
+            # What is found is stored and replaced everywhere from then on, so punctuation alone, such as a quote mark
+            # out of a command quoted for a shell, must not count: it would then go from every answer.
+            if span.end - span.start <= MAX_DISCOVERED_MATCH_LENGTH and _WORD.search(text, span.start, span.end):
                 found.append(span)
     return found

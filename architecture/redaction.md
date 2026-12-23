@@ -140,6 +140,14 @@ For a call to a redacted host it then refuses (the budget; bytes in band), searc
 created during the call is covered.  A failure's message is redacted too, and raised without its cause, which holds
 the same text unredacted.  Anything that fails inside redaction fails the call rather than returning output.
 
+### The log
+
+`logs.py` redacts every log record as it is made, so a message or a traceback from this server, the MCP SDK or any
+other library is covered without the code that logs it doing anything.  A record does not say which host it is about, so
+all are redacted if any host is.  Text that cannot be redacted is withheld, and never fails the call.  The store's own
+messages are left alone, since they include the one saying nothing more can be redacted: they must hold no value.
+Text printed to stderr goes round this, so pass any that quotes an error through `redacted`.
+
 ## Measuring it
 
 `scripts/measure-redaction.py` regenerates the figures `REDACTION.md` quotes and checks the mode end to

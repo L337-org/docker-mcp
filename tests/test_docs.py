@@ -167,13 +167,12 @@ def test_the_enumeration_check_itself_flags_what_it_should(line, expected):
 
 
 # A tool docstring is not an internal comment: the server advertises it verbatim as the tool's
-# `description`, so it is product prose that a model reads when choosing between 164 tools. 163 em
-# dashes had accumulated in these docstrings before anyone noticed, so the rule is pinned here rather
-# than left to be remembered.
+# `description`, so it is product prose that a model reads when choosing between tools. The rule is
+# pinned here rather than left to be remembered.
 #
 # This is ASCII-only, not merely ASCII *punctuation*, and that is deliberate: the house style lets a
 # symbol carrying meaning survive elsewhere in shipped prose, but an allow-list is a thing to argue
-# over and none of the 164 descriptions has needed one. The three arrows and one ellipsis found during
+# over and no description has needed one. The three arrows and one ellipsis found during
 # the sweep all read better as words (`dict of str to str`). If a description ever genuinely needs a
 # symbol, widen this check deliberately rather than working around it - and update the rule in
 # AGENTS.md in the same change, since it promises exactly what this enforces.
@@ -208,8 +207,8 @@ def test_advertised_tool_descriptions_are_plain_ascii():
 def test_the_ascii_check_reads_distinct_real_descriptions():
     # Guards the check above rather than the code it checks. A first attempt at this measurement
     # walked `_tool_registry`, which held each tool's wrapper, so every tool reported the
-    # wrapper's own 95-character docstring: 164 tools, one string, and the check would have passed
-    # no matter what the tools actually said. Distinctness is what makes that failure visible.
+    # wrapper's own docstring: one string, and the check would have passed no matter what the tools
+    # actually said. Distinctness is what makes that failure visible.
     descriptions = [t.description or "" for t in asyncio.run(mcp.list_tools())]
     assert len(descriptions) > 100
     assert len(set(descriptions)) > 100

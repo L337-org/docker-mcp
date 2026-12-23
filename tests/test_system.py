@@ -531,6 +531,18 @@ def test_startup_preflight_unreachable_prints_help_and_does_not_raise(monkeypatc
     assert system_module._self_container_id is None
 
 
+def test_why_the_daemon_could_not_be_reached_is_redacted(monkeypatch, capsys):
+    monkeypatch.setattr(system_module.redaction_settings, "_global", True)
+
+    def fail(*_):
+        raise RuntimeError("tried https://me:hunter2xyz@h")
+
+    monkeypatch.setattr(system_module, "_get_client", fail)
+    system_module.startup_preflight([])
+    err = capsys.readouterr().err
+    assert "cannot reach the Docker daemon" in err and "hunter2xyz" not in err
+
+
 def test_startup_preflight_in_container_help_is_os_aware(monkeypatch, capsys):
     monkeypatch.setattr(system_module, "in_container", lambda: True)
     monkeypatch.setattr(system_module, "classify_host_kernel", lambda: "docker-desktop")

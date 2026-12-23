@@ -222,3 +222,10 @@ def test_an_excluded_flag_name_stops_the_flag_rule_taking_its_value(monkeypatch)
     assert _found("app --token-ttl 3600") == ["3600"]
     monkeypatch.setattr(settings, "_names", parse_names("!TOKEN_TTL"))
     assert _found("app --token-ttl 3600") == []
+
+
+def test_punctuation_alone_is_not_a_credential():
+    # How a shell quotes the quotes round a flag's value.
+    assert _found("sh -c 'app --password '\"'\"'[REDACTED:x]'\"'\"''") == []
+    assert _found("--password '***'") == []
+    assert _found("--password 'p*1'") == ["p*1"]

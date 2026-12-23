@@ -31,6 +31,9 @@ With `DOCKER_MCP_SERVER_REDACT=1` (also `true`, `yes` or `on`), every host is re
 options say.  With `0`, only the hosts marked `redact` are.  Any other value stops the server at startup
 rather than leave it to guess.  The startup log names each host that is not redacted.
 
+The server's own log is redacted too while any host is, whatever the message is about: an error can quote
+what Docker sent.
+
 The Claude Desktop extension and the Claude plugin have their own setting for this, on by default, and it
 covers every host: turn it off to redact only the hosts marked `redact`.
 

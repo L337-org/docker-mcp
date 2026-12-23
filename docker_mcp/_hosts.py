@@ -189,8 +189,12 @@ def resolve_auto() -> str | None:
 # --- parsing -------------------------------------------------------------------------------------
 
 
+# A URL's user and password.  Messages quote what was configured, and go to the log before redaction is set up.
+_URL_LOGIN = re.compile(r"(?<=://)[^\s'\"]*@")
+
+
 def _fail(message: str) -> NoReturn:
-    raise HostConfigError(message)
+    raise HostConfigError(_URL_LOGIN.sub("...@", message))
 
 
 def _split_top_level(text: str, *, labelled: bool) -> list[str]:

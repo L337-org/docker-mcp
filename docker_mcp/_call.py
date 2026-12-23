@@ -151,7 +151,7 @@ def _worded(doing: str, exc: Exception, not_found: str = "") -> str:
     """
     if isinstance(exc, ANTICIPATED):
         return f"{doing} failed: {explain(exc, not_found)}"
-    # Nobody anticipated it, so it is a fault here.  Its text stays in the log, with its traceback.
+    # Nobody anticipated it, so it is a fault here.  Its text stays in the log, redacted, with its traceback.
     logger.error("%s failed unexpectedly", doing, exc_info=exc)
     return (
         f"{doing} failed unexpectedly: {type(exc).__name__}. This may be a fault in docker-mcp-server: tell the user, "
