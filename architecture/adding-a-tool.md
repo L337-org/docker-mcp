@@ -70,7 +70,8 @@ of that works, change the shared module, once.
      `# noqa: DOC101,DOC103,DOC201`.
 
    With `rows`, a client can also give `match`, `regex`, `limit` and `cursor`, and with `in_time_order=True`,
-   `context`.  Rank rows with `largest_first=`, not in the function, which sees one host.  Take `match` only where the action itself does something different for a search.
+   `context`.  Take `match` only where the action itself does something different for a search.
+   Rank rows with `largest_first=`, not in the function, which sees one host.
    An action that covers every object when `target` is left out returns a union of two shapes, with the rows in the
    second; for one named object there are none, so these parameters are refused.
 6. **`register(Tool(...))`**: the name, what the tool is for, its actions, which parameter names the object
