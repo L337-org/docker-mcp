@@ -63,16 +63,16 @@ def test_compact_json_has_no_layout_whitespace_and_keeps_whitespace_inside_value
 
 
 def test_compact_json_renders_exactly_as_the_sdks_encoder_does():
-    """The docstring's claim, held: every value parses to the data the SDK's own rendering gave.
+    """The docstring's claim, held against the SDK's own rendering rather than a copy of it.
 
-    The SDK renders with `pydantic_core.to_json(result, fallback=str)`
-    (`mcp/server/mcpserver/utilities/func_metadata.py:_convert_to_content`, mcp 2.4.1).  pydantic's own
-    default would write NaN and Infinity as `null`, so the floats are what this guards.
+    pydantic's own default would write NaN and Infinity as `null`, which is what the floats are here for.
+    An SDK that lays its JSON out differently fails this, which is what guards the `mcp` floor in
+    pyproject.toml: a result the registration wrappers hand back to the SDK must look like the others.
     """
     import datetime
     import math
 
-    import pydantic_core
+    from mcp.server.mcpserver.utilities.func_metadata import _convert_to_content
 
     class Odd:
         def __str__(self) -> str:
@@ -88,7 +88,9 @@ def test_compact_json_renders_exactly_as_the_sdks_encoder_does():
         "odd": Odd(),
         "nested": [1, 2.5, None, True],
     }
-    assert compact_json(value) == pydantic_core.to_json(value, fallback=str).decode()
+    [block] = _convert_to_content(value)
+    assert isinstance(block, TextContent)
+    assert compact_json(value) == block.text
 
 
 def test_compact_json_writes_non_ascii_as_itself_and_unknown_types_as_their_str():
