@@ -120,6 +120,11 @@ uv run scripts/measure-redaction.py cost
 # Everyday requests to a headless Claude Code, read-only and writable, scored for leaks and outcome
 # (costs model usage; see architecture/redaction.md).
 uv run scripts/measure-redaction.py agents
+
+# Compare how an agent does the same Docker tasks with two versions of the server: right answers, calls,
+# turns, errors and tokens. Reports only; uses model time on your Claude login, and a throwaway
+# privileged dind daemon. --tool runs one tool's tasks; --server, --task, --runs and --model narrow it too.
+uv run scripts/measure-agents.py --tool container
 ```
 
 ## Architecture

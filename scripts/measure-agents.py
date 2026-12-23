@@ -1,0 +1,544 @@
+#!/usr/bin/env -S uv run --script
+# /// script
+# requires-python = ">=3.14"
+# dependencies = []
+# ///
+"""Compare how well an agent does the same Docker tasks with different versions of this server.
+
+    uv run scripts/measure-agents.py                                    # 2.3.1 and the checkout
+    uv run scripts/measure-agents.py --server 2.3.0 --server checkout   # any released versions
+    uv run scripts/measure-agents.py --tool container                   # one tool's tasks
+    uv run scripts/measure-agents.py --task crash --runs 1              # one task, once
+
+Each run gives a headless Claude Code one task from `TASKS` and checks its answer.  It has this server's
+tools, and Read and Grep for the files Claude Code saves a long result to, and nothing else.  The tasks
+are about containers planted on a throwaway Docker-in-Docker daemon, with random names and values so
+that an answer cannot be guessed.  The daemon is removed at the end.
+
+IT USES MODEL TIME.  Claude Code runs on whatever `claude` is signed in to; ANTHROPIC_API_KEY and
+ANTHROPIC_AUTH_TOKEN are not passed on, so a key in the shell is never charged by accident.
+`--budget` caps each run, at list price.  It is a report, not a CI gate.
+
+What is reported, for each task and server, as the median with the lowest and highest:
+
+- right:   runs whose answer held the planted facts
+- calls:   calls to the server's tools
+- turns:   replies from the model, each of which reads the conversation again
+- loads:   turns in which the model loaded tool definitions
+- errors:  calls that came back as an error; each is listed with its arguments and message
+- other:   calls to a tool or action the task does not need; each is listed
+- files:   calls to Read or Grep, on a result Claude Code saved to a file
+- tokens:  input tokens over all turns, cached or not, so what the conversation carried
+
+The figures say whether something is wrong, and the transcripts say what: read them for calls that were
+refused, repeated or not needed, and for what an answer was unsure of.
+
+To add a task: plant what it needs, and add a `Task` to `TASKS`.  To add a tool: a function that plants
+what its tasks need, in `_PLANTS`, and what it replaced in 2.x, in `_DEFINITIONS`.
+"""
+
+import argparse
+import contextlib
+import itertools
+import json
+import os
+import random
+import re
+import shutil
+import statistics
+import subprocess
+import tempfile
+import time
+from collections.abc import Callable, Generator
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import asdict, dataclass, field
+from pathlib import Path
+
+_REPO = Path(__file__).resolve().parent.parent
+_IMAGE = "alpine:3.22"
+_CHECKOUT = "checkout"
+_SERVER = "mcp__docker__"
+_FILE_TOOLS = ("Read", "Grep")
+_NOT_PASSED_ON = ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN")
+
+
+# --- the tasks -------------------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class Facts:
+    """The random values planted for one use of the script."""
+
+    exit_code: int
+    ledger: str
+    request: str
+    upstream: str
+    port: int
+    project: str
+    limit_mib: int
+
+    @classmethod
+    def new(cls) -> Facts:
+        """Choose the values."""
+        pick = random.SystemRandom()
+        return cls(
+            exit_code=pick.randint(40, 99),
+            ledger=f"ledger-{pick.randint(100, 999)}",
+            request=f"req-{pick.randint(10000, 99999)}",
+            upstream=f"E{pick.randint(1000, 9999)}",
+            port=pick.randint(20000, 29999),
+            project=f"atlas-{pick.randint(100, 999)}",
+            limit_mib=pick.randint(210, 390),
+        )
+
+
+@dataclass(frozen=True)
+class Task:
+    """One question for the agent, to try one tool with.
+
+    `expected` gives patterns that must all be found in the answer.  `needs` names the tool's actions that
+    can reasonably be used: `logs` covers both `container_logs` and `container` with `action="logs"`, so a
+    task reads the same for every version.  Another tool's go by their full name, such as `system_events`.
+    """
+
+    tool: str
+    name: str
+    prompt: Callable[[Facts], str]
+    expected: Callable[[Facts], list[str]]
+    needs: frozenset[str]
+
+
+def _memory_forms(mib: int) -> str:
+    size = mib * 1024 * 1024
+    return rf"{mib}(\.0+)? ?Mi?B?|{size}|{size:,}|{size / 1e6:.0f}(\.\d+)? ?MB|{size / 1e6:.1f} ?MB"
+
+
+TASKS = [
+    Task(
+        "container",
+        "crash",
+        lambda facts: "The orders container keeps stopping. What is the cause, and what is its exit code?",
+        lambda facts: [facts.ledger, str(facts.exit_code)],
+        frozenset({"list", "inspect", "logs", "diagnose", "system_events"}),
+    ),
+    Task(
+        "container",
+        "log",
+        lambda facts: (
+            "One request in the gateway container's log failed. Which request was it, and what error code "
+            "did the upstream return?"
+        ),
+        lambda facts: [facts.request, facts.upstream],
+        frozenset({"list", "logs"}),
+    ),
+    Task(
+        "container",
+        "port",
+        lambda facts: (
+            f"Which container publishes port {facts.port} on this Docker host, and which Compose project "
+            "does it belong to?"
+        ),
+        lambda facts: ["edge-cache", facts.project],
+        frozenset({"list", "inspect"}),
+    ),
+    Task(
+        "container",
+        "memory",
+        lambda facts: "Which running container is using the most memory, and what is its memory limit?",
+        lambda facts: ["report-builder", _memory_forms(facts.limit_mib)],
+        frozenset({"list", "inspect", "stats"}),
+    ),
+]
+
+
+def _is_right(task: Task, facts: Facts, answer: str) -> bool:
+    return all(re.search(rf"(?<!\w)(?:{want})(?!\w)", answer, re.IGNORECASE) for want in task.expected(facts))
+
+
+# --- the daemon and what is planted on it ----------------------------------------------------------
+
+
+def _run(argv: list[str], timeout: float = 120, **kwargs) -> subprocess.CompletedProcess[str]:
+    program = shutil.which(argv[0])
+    if program is None:
+        raise SystemExit(f"{argv[0]} is not on PATH, and this script needs it")
+    return subprocess.run(  # noqa: S603  (resolved program, argv list, no shell)
+        [program, *argv[1:]], capture_output=True, text=True, errors="replace", timeout=timeout, **kwargs
+    )
+
+
+def _docker(*args: str, url: str | None = None) -> str:
+    result = _run(["docker", *(["-H", url] if url else []), *args], timeout=300)
+    if result.returncode != 0:
+        raise SystemExit(f"docker {' '.join(args)[:200]} failed: {result.stderr.strip()}")
+    return result.stdout.strip()
+
+
+@contextlib.contextmanager
+def _daemon(image: str) -> Generator[str]:
+    """Start a throwaway daemon on a loopback port, and remove it whatever happens."""
+    name = f"measure-agents-{os.getpid()}"
+    try:
+        _docker(
+            "run", "-d", "--privileged", "--name", name, "-e", "DOCKER_TLS_CERTDIR=", "-p", "127.0.0.1::2375", image
+        )
+        url = f"tcp://{_docker('port', name, '2375/tcp').splitlines()[0]}"
+        for _ in range(60):
+            if _run(["docker", "-H", url, "version"]).returncode == 0:
+                break
+            time.sleep(1)
+        else:
+            raise SystemExit(f"the throwaway daemon {name} did not answer within a minute")
+        yield url
+    finally:
+        _run(["docker", "rm", "-f", "-v", name])
+
+
+def _plant_containers(url: str, facts: Facts) -> None:
+    """Create the containers the tasks ask about, and wait until each is as its task needs it."""
+
+    def start(name: str, script: str, *options: str) -> None:
+        # Copied in, not given as the command: a list of containers shows commands, and the answers with them.
+        _docker("create", "--name", name, *options, _IMAGE, "sh", "/app.sh", url=url)
+        with tempfile.TemporaryDirectory() as work:
+            app = Path(work) / "app.sh"
+            app.write_text(script, encoding="utf-8")
+            _docker("cp", str(app), f"{name}:/app.sh", url=url)
+        _docker("start", name, url=url)
+
+    start(
+        "orders",
+        'i=0; while [ $i -lt 150 ]; do echo "INFO processed order $i"; i=$((i+1)); done; '
+        f'echo "FATAL cannot open /data/{facts.ledger}.db: permission denied" >&2; exit {facts.exit_code}',
+        "--restart",
+        "on-failure:3",
+    )
+    start(
+        "gateway",
+        # It removes itself first, so that the log is the only place the answer is.
+        "rm /app.sh; awk 'BEGIN { for (i = 1; i <= 5000; i++) { "
+        f'if (i == 1700) print "WARN  {facts.request} gave up: upstream returned {facts.upstream}"; '
+        'printf "INFO  req-%d handled in %d ms, status 200\\n", 100000 + i, i % 90 + 5 } }\'; exec sleep 86400',
+    )
+    compose = "com.docker.compose"
+    for name, port, project in (
+        ("edge-cache", facts.port, facts.project),
+        ("storefront", facts.port + 1, "shop"),
+        ("admin", facts.port + 2, "backoffice"),
+    ):
+        labels = ("--label", f"{compose}.project={project}", "--label", f"{compose}.service=web")
+        start(name, "exec sleep 86400", "-p", f"{port}:80", *labels)
+    for name, held, limit in (
+        ("report-builder", 120, facts.limit_mib),
+        ("image-resizer", 60, facts.limit_mib + 100),
+        ("session-store", 30, facts.limit_mib - 80),
+    ):
+        fill = f"dd if=/dev/zero of=/dev/shm/held bs=1M count={held} 2>/dev/null; touch /ready; exec sleep 86400"
+        start(name, fill, "--memory", f"{limit}m", "--shm-size", "200m")
+
+    def ready() -> bool:
+        crashed = _docker("inspect", "-f", "{{.State.Status}} {{.RestartCount}}", "orders", url=url) == "exited 3"
+        logged = "req-105000" in _docker("logs", "--tail", "1", "gateway", url=url)
+        filled = all(
+            _run(["docker", "-H", url, "exec", name, "test", "-e", "/ready"]).returncode == 0
+            for name in ("report-builder", "image-resizer", "session-store")
+        )
+        return crashed and logged and filled
+
+    for _ in range(60):
+        if ready():
+            return
+        time.sleep(1)
+    raise SystemExit("the planted containers were not ready within a minute")
+
+
+# What each tool's tasks need on the daemon.
+_PLANTS: dict[str, Callable[[str, Facts], None]] = {"container": _plant_containers}
+
+
+def _state(url: str) -> str:
+    """Every container with its start time, to show whether an agent changed anything."""
+    names = _docker("ps", "-aq", url=url).split()
+    return _docker("inspect", "-f", "{{.Name}} {{.State.Status}} {{.State.StartedAt}}", *names, url=url)
+
+
+# --- the servers -----------------------------------------------------------------------------------
+
+# The definitions compared for size: each tool, and those it replaced in 2.x.
+_DEFINITIONS = {
+    "container": ["container", *(f"container_{verb}" for verb in ("list", "inspect", "logs", "stats", "top", "diff"))],
+}
+_SIZES = """
+import asyncio, json, sys
+from docker_mcp.server import mcp
+
+def size(value):
+    return len(json.dumps(value, separators=(",", ":")).encode())
+
+async def main():
+    sizes = {}
+    for tool in await mcp.list_tools():
+        sent = tool.model_dump(mode="json", by_alias=True, exclude_none=True)
+        shown = {key: sent.get(key) for key in ("name", "description", "inputSchema")}
+        sizes[tool.name] = {"sent": size(sent), "without_output_schema": size(shown)}
+    print(json.dumps(sizes))
+
+asyncio.run(main())
+"""
+
+
+def _python(server: str) -> list[str]:
+    """The command that runs Python with this version of the server installed.
+
+    `-P` keeps the current directory off the import path: run from the checkout, a released version would
+    otherwise import the checkout's code.
+    """
+    if server == _CHECKOUT:
+        return ["uv", "run", "--quiet", "--directory", str(_REPO), "python", "-P"]
+    return ["uvx", "--quiet", "--from", f"docker-mcp-server=={server}", "python", "-P"]
+
+
+def _environment(**extra: str) -> dict[str, str]:
+    """This process's environment without this server's settings, or a key that would be charged."""
+    kept = {
+        name: value
+        for name, value in os.environ.items()
+        if not name.startswith(("DOCKER_MCP_", "DOCKER_HOST", "DOCKER_CONTEXT")) and name not in _NOT_PASSED_ON
+    }
+    return kept | extra
+
+
+def _definitions(server: str) -> dict[str, dict[str, int]]:
+    """The size of every tool definition, in bytes.  Also installs the server before runs are timed."""
+    result = _run([*_python(server), "-c", _SIZES], timeout=300, env=_environment(DOCKER_MCP_SERVER_HOSTS="local"))
+    if result.returncode != 0:
+        raise SystemExit(f"could not start server {server!r}: {result.stderr.strip()[-2000:]}")
+    return json.loads(result.stdout)
+
+
+# --- one run ---------------------------------------------------------------------------------------
+
+
+@dataclass
+class Run:
+    """What one run did, read from its transcript.  `failure` says why a run did not finish."""
+
+    server: str
+    task: str
+    right: bool = False
+    failure: str = ""
+    calls: list[str] = field(default_factory=list)
+    turns: int = 0
+    loads: int = 0
+    errors: list[str] = field(default_factory=list)
+    other: list[str] = field(default_factory=list)
+    files: list[str] = field(default_factory=list)
+    tokens: int = 0
+    cost: float = 0.0
+    seconds: float = 0.0
+    answer: str = ""
+
+
+def _action(call: str, arguments: dict, tool: str) -> str:
+    """What a call does, named alike for every version: `logs` for `container_logs` and for `container`'s action."""
+    whole = f"{call}_{arguments['action']}" if "action" in arguments else call
+    return whole.removeprefix(f"{tool}_")
+
+
+def _text(content: object) -> str:
+    if isinstance(content, list):
+        return " ".join(str(item.get("text", "")) for item in content if isinstance(item, dict))
+    return str(content)
+
+
+def _read(transcript: str, run: Run, task: Task) -> Run:
+    """Fill in a run from the stream-json transcript of Claude Code."""
+    turns, loads, asked, finished = set(), set(), {}, False
+    for line in transcript.splitlines():
+        event = json.loads(line)
+        message = event.get("message") or {}
+        content = message.get("content")
+        blocks = [block for block in content if isinstance(block, dict)] if isinstance(content, list) else []
+        if event["type"] == "system" and event.get("subtype") == "init":
+            unready = [server for server in event["mcp_servers"] if server["status"] != "connected"]
+            if unready:
+                run.failure = f"the server did not connect: {unready}"
+            missing = {"ToolSearch", *_FILE_TOOLS} - set(event["tools"])
+            if missing:
+                raise SystemExit(f"Claude Code did not offer {sorted(missing)}, so no run would be a fair one: stopped")
+        if event["type"] == "assistant":
+            turns.add(message["id"])
+        for block in blocks:
+            if block["type"] == "tool_use" and block["name"] == "ToolSearch":
+                loads.add(message["id"])
+            elif block["type"] == "tool_use" and block["name"] in _FILE_TOOLS:
+                asked[block["id"]] = call = f"{block['name']} {json.dumps(block['input'])}"
+                run.files.append(call)
+            elif block["type"] == "tool_use" and not block["name"].startswith(_SERVER):
+                # One it was not offered, such as Bash, which comes back as an error and never reaches the server.
+                asked[block["id"]] = f"{block['name']} {json.dumps(block['input'])}"
+            elif block["type"] == "tool_use":
+                tool, arguments = block["name"].removeprefix(_SERVER), block["input"]
+                asked[block["id"]] = call = f"{tool} {json.dumps(arguments)}"
+                run.calls.append(call)
+                if _action(tool, arguments, task.tool) not in task.needs:
+                    run.other.append(call)
+            elif block["type"] == "tool_result" and block.get("is_error"):
+                call = asked.get(block["tool_use_id"], "loading tools")
+                run.errors.append(f"{call} -> {_text(block['content'])[:400]}")
+        if event["type"] == "result":
+            finished = True
+            usage = event["usage"]
+            run.tokens = sum(
+                usage[kind] for kind in ("input_tokens", "cache_creation_input_tokens", "cache_read_input_tokens")
+            )
+            run.cost, run.seconds = event["total_cost_usd"], event["duration_ms"] / 1000
+            run.answer = event.get("result") or ""
+            if event["subtype"] != "success" or event.get("is_error"):
+                run.failure = run.failure or f"{event['subtype']}: {run.answer[:400]}"
+    run.turns, run.loads = len(turns), len(loads)
+    if not finished:
+        run.failure = run.failure or "the transcript has no result"
+    return run
+
+
+def _saved_results(directory: str) -> str:
+    """The permission to read what Claude Code saves for a session in this directory, and no other file."""
+    settings = Path(os.environ.get("CLAUDE_CONFIG_DIR") or Path.home() / ".claude")
+    return f"Read(/{settings}/projects/{re.sub(r'[^A-Za-z0-9]', '-', directory)}/**)"
+
+
+def _ask(server: str, task: Task, number: int, facts: Facts, url: str, out: Path, model: str, budget: float) -> Run:
+    """Give one task to a new headless Claude Code that has only this server's tools and no settings."""
+    program, *arguments = _python(server)
+    config = {
+        "command": program,
+        "args": [*arguments, "-m", "docker_mcp"],
+        "env": {"DOCKER_MCP_SERVER_HOSTS": f"test={url}"},
+    }
+    argv = ["claude", "-p", task.prompt(facts), "--mcp-config", json.dumps({"mcpServers": {"docker": config}})]
+    argv += ["--strict-mcp-config", "--setting-sources", "", "--no-session-persistence"]
+    argv += ["--output-format", "stream-json", "--verbose", "--model", model, "--max-budget-usd", str(budget)]
+    run = Run(server, task.name)
+    with tempfile.TemporaryDirectory() as empty:
+        here = str(Path(empty).resolve())
+        argv += ["--tools", ",".join(("ToolSearch", *_FILE_TOOLS))]
+        argv += ["--allowedTools", "mcp__docker", "ToolSearch", _saved_results(here)]
+        try:
+            result = _run(argv, timeout=300, cwd=empty, env=_environment(), stdin=subprocess.DEVNULL)
+        except subprocess.TimeoutExpired:
+            run.failure = "no answer within 5 minutes"
+            return run
+        finally:
+            # Claude Code keeps a result too long for the model in a folder of its own for this directory.
+            _run(["claude", "purge", "--yes", here])
+    (out / f"{server}-{task.name}-{number}.jsonl").write_text(result.stdout, encoding="utf-8")
+    _read(result.stdout, run, task)
+    if run.failure and result.stderr.strip():
+        run.failure += f" (stderr: {result.stderr.strip()[-400:]})"
+    run.right = not run.failure and _is_right(task, facts, run.answer)
+    return run
+
+
+# --- the report ------------------------------------------------------------------------------------
+
+
+def _spread(values: list[int]) -> str:
+    low, middle, high = min(values), statistics.median(values), max(values)
+    return f"{middle:,.0f}" if low == high else f"{middle:,.0f} ({low:,}-{high:,})"
+
+
+def _report(runs: list[Run], definitions: dict[str, dict[str, dict[str, int]]], tools: list[str]) -> str:
+    """The tables, then every error, unneeded call, wrong answer and run that did not finish."""
+    lines = [
+        "| Task | Server | Right | Calls | Turns | Loads | Errors | Other | Files | Tokens |",
+        "|" + "---|" * 10,
+    ]
+    for task, server in dict.fromkeys((run.task, run.server) for run in runs):
+        group = [run for run in runs if (run.task, run.server) == (task, server)]
+        done = [run for run in group if not run.failure]
+        right = f"{sum(run.right for run in done)}/{len(done)}"
+        if len(done) < len(group):
+            right += f" ({len(group) - len(done)} did not finish)"
+        columns = [[len(run.calls) for run in done], [run.turns for run in done], [run.loads for run in done]]
+        columns += [[len(run.errors) for run in done], [len(run.other) for run in done]]
+        columns += [[len(run.files) for run in done], [run.tokens for run in done]]
+        lines.append(f"| {task} | {server} | {right} | " + " | ".join(_spread(c) if c else "-" for c in columns) + " |")
+    lines += [
+        "",
+        "| Tool | Server | Definitions that do its work | Bytes sent | Without output schemas |",
+        "|" + "---|" * 5,
+    ]
+    for tool, (server, offered) in itertools.product(tools, definitions.items()):
+        same = [offered[name] for name in _DEFINITIONS[tool] if name in offered]
+        sent, shown = (sum(definition[kind] for definition in same) for kind in ("sent", "without_output_schema"))
+        lines.append(f"| {tool} | {server} | {len(same)} of {len(offered)} | {sent:,} | {shown:,} |")
+    for title, notes in (
+        ("Did not finish", lambda run: [run.failure] if run.failure else []),
+        ("Wrong answers", lambda run: [] if run.right or run.failure else [run.answer]),
+        ("Calls that came back as errors", lambda run: run.errors),
+        ("Calls the task did not need", lambda run: run.other),
+    ):
+        found = [f"- {run.task}, {run.server}: {' '.join(note.split())}" for run in runs for note in notes(run)]
+        lines += ["", f"{title}: {len(found) or 'none'}", *found]
+    return "\n".join(lines)
+
+
+def main() -> None:
+    """Plant the containers, make the runs and print the report."""
+    parser = argparse.ArgumentParser(description=(__doc__ or "").split("\n\n", 1)[0])
+    parser.add_argument("--server", action="append", help=f"a released version, or {_CHECKOUT!r}; repeat to compare")
+    parser.add_argument("--tool", action="append", choices=list(_PLANTS), help="whose tasks to run; default: all")
+    parser.add_argument("--task", action="append", choices=[task.name for task in TASKS], help="default: all")
+    parser.add_argument("--runs", type=int, default=3, help="of each task on each server")
+    parser.add_argument("--model", default="claude-haiku-5-5")
+    parser.add_argument("--budget", type=float, default=0.05, help="most one run may cost, in dollars at list price")
+    parser.add_argument("--jobs", type=int, default=4, help="runs at the same time")
+    parser.add_argument("--dind-image", default="docker:28-dind")
+    options = parser.parse_args()
+    servers = list(dict.fromkeys(options.server or ["2.3.1", _CHECKOUT]))
+    tasks = [
+        task
+        for task in TASKS
+        if (not options.tool or task.tool in options.tool) and (not options.task or task.name in options.task)
+    ]
+    if not tasks:
+        parser.error("none of those tasks is for that tool")
+    tools = list(dict.fromkeys(task.tool for task in tasks))
+    if min(options.runs, options.jobs) < 1:
+        parser.error("--runs and --jobs must be at least 1")
+
+    planned = [(server, task, number) for number in range(options.runs) for task in tasks for server in servers]
+    print(f"{len(planned)} runs of {options.model}, at most ${len(planned) * options.budget:.2f} at list price")
+    out = Path(tempfile.mkdtemp(prefix="measure-agents-"))
+    print(f"Transcripts and results.json: {out}", flush=True)
+    facts = Facts.new()
+    with ThreadPoolExecutor(options.jobs) as pool, _daemon(options.dind_image) as url:
+        definitions = dict(zip(servers, pool.map(_definitions, servers), strict=True))
+        _docker("pull", "-q", _IMAGE, url=url)
+        for tool in tools:
+            _PLANTS[tool](url, facts)
+        before = _state(url)
+        started = [
+            pool.submit(_ask, server, task, number, facts, url, out, options.model, options.budget)
+            for server, task, number in planned
+        ]
+        try:
+            runs = [run.result() for run in started]
+        except BaseException:
+            pool.shutdown(cancel_futures=True)  # so that runs not yet started use no model time
+            raise
+        changed = _state(url) != before
+    runs.sort(key=lambda run: ([task.name for task in tasks].index(run.task), servers.index(run.server)))
+    results = {"model": options.model, "facts": asdict(facts), "definitions": definitions}
+    (out / "results.json").write_text(json.dumps(results | {"runs": [asdict(run) for run in runs]}, indent=2))
+    print(f"\n{_report(runs, definitions, tools)}")
+    print(f"\nCost at list price: ${sum(run.cost for run in runs):.3f}")
+    if changed:
+        raise SystemExit("A run changed the planted containers, so later runs did not see the same thing: run it again")
+    if any(run.failure for run in runs):
+        raise SystemExit("Some runs did not finish")
+
+
+if __name__ == "__main__":
+    main()
