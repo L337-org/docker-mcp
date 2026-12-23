@@ -13,7 +13,8 @@ from tests.integration.conftest import fail_unless_environmental_error
 
 _SSH_HOST = os.environ.get("DOCKER_MCP_TEST_SSH_HOST")
 # Written so the test's own source and the container's command line do not hold the line it logs.
-_SCRIPT = 'echo starting; printf "%s: no database\\n" ERROR >&2; touch /made; sleep 300'
+# The pause is because Docker times each stream apart, and so may swap lines written at the same moment.
+_SCRIPT = 'echo starting; sleep 0.2; printf "%s: no database\\n" ERROR >&2; touch /made; sleep 300'
 
 
 @pytest.fixture(params=["local", pytest.param("remote", marks=pytest.mark.skipif(not _SSH_HOST, reason="no SSH host"))])
@@ -76,11 +77,13 @@ def test_list_and_inspect_agree(read, running):
 
 
 def test_logs(read, running):
-    assert sorted(read("logs", container=running)["lines"]) == ["ERROR: no database", "starting"]
+    assert read("logs", container=running)["lines"] == ["starting", "stderr: ERROR: no database"]
     found = read("logs", container=running, match="error")
-    assert (found["lines"], found["searched"], found["matched"]) == (["ERROR: no database"], 2, 1)
+    assert (found["lines"], found["searched"], found["matched"]) == (["stderr: ERROR: no database"], 2, 1)
     assert read("logs", container=running, match="^error:", regex=True)["matched"] == 1
+    assert read("logs", container=running, match="stderr")["matched"] == 0
     assert read("logs", container=running, stream="stdout")["lines"] == ["starting"]
+    assert read("logs", container=running, stream="stderr")["lines"] == ["ERROR: no database"]
     assert read("logs", container=running, tail=1)["earlier_lines"] is True
 
 
@@ -98,7 +101,7 @@ def test_diagnose(read, running):
     assert found["container"]["health"] == "unhealthy"
     assert found["health_checks"][-1]["output"] == "refused"
     assert {"create", "start", "health_status: unhealthy"} <= {event["event"] for event in found["events"]}
-    assert {"error": "ERROR: no database"} in found["lines"]
+    assert {"error": "stderr: ERROR: no database"} in found["lines"]
     assert found["usage"]["processes"] >= 1
 
 

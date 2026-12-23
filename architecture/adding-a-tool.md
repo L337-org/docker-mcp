@@ -108,8 +108,8 @@ Look here before writing a helper in a tool.  What two tools need goes in one of
 |---|---|
 | `docker_mcp/_list.py` | For a `list`: the `label`, `project` and `filters` parameters, `engine_filters`, `count_by`, and `with_fields` for more of each row |
 | `docker_mcp/_fields.py` | The `fields` parameter, the names it accepts, and `select` |
-| `docker_mcp/_logs.py` | For log lines: the `Logs` shape, `shown`, `errors_marked` and `shortened` |
-| `docker_mcp/backend/_log_lines.py` | For the back end: a log split into lines, redacted, with whether there are earlier ones |
+| `docker_mcp/_logs.py` | For log lines: the `Logs` shape, `shown`, which marks those from stderr, `errors_marked` and `shortened` |
+| `docker_mcp/backend/_log_lines.py` | For the back end: a log split into lines, redacted, its streams put in order by time, with whether there are earlier ones |
 | `docker_mcp/_words.py` | Sizes, times, ages, short IDs, and what an object's labels say it belongs to |
 | `docker_mcp/_together.py` | Several calls to one host at the same time |
 

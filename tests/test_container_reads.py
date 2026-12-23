@@ -241,12 +241,12 @@ def test_a_row_has_only_the_fields_said_to_be_in_one(client):
 
 def test_logs_are_read_without_following_and_split_into_timed_lines(container):
     container.logs.return_value = iter([b"2026-01-02T03:04:05.123456789Z one\r\n2026-01-02T03:0", b"4:06Z \nplain\n"])
-    reading = containers.container_logs("web")
+    reading = containers.container_logs("web", stream="stdout")
     assert reading == {
         "lines": [
-            {"at": "2026-01-02T03:04:05Z", "text": "one"},
-            {"at": "2026-01-02T03:04:06Z", "text": ""},
-            {"text": "plain"},
+            {"at": "2026-01-02T03:04:05Z", "text": "one", "stream": "stdout"},
+            {"at": "2026-01-02T03:04:06Z", "text": "", "stream": "stdout"},
+            {"text": "plain", "stream": "stdout"},
         ],
         "earlier": False,
     }
@@ -254,7 +254,7 @@ def test_logs_are_read_without_following_and_split_into_timed_lines(container):
         "stream": True,
         "follow": False,
         "stdout": True,
-        "stderr": True,
+        "stderr": False,
         "timestamps": True,
         "tail": "all",
     }
@@ -268,9 +268,21 @@ def test_one_line_more_is_read_to_tell_whether_there_are_earlier_ones(container,
     assert (len(reading["lines"]), reading["earlier"]) == (min(written, 2), earlier)
 
 
+def test_both_streams_are_read_each_alone(container):
+    container.logs.side_effect = lambda **asked: iter([b"out\n" if asked["stdout"] else b"err\n"])
+    assert containers.container_logs("web")["lines"] == [
+        {"text": "out", "stream": "stdout"},
+        {"text": "err", "stream": "stderr"},
+    ]
+    asked = [(call.kwargs["stdout"], call.kwargs["stderr"]) for call in container.logs.call_args_list]
+    assert asked == [(True, False), (False, True)]
+
+
 def test_a_log_time_with_an_offset_is_given_in_utc(container):
     container.logs.return_value = iter([b"2026-07-02T12:00:00.123456789+01:00 hi\n"])
-    assert containers.container_logs("web")["lines"] == [{"at": "2026-07-02T11:00:00Z", "text": "hi"}]
+    assert containers.container_logs("web")["lines"] == [
+        {"at": "2026-07-02T11:00:00Z", "text": "hi", "stream": "stdout"}
+    ]
 
 
 @pytest.mark.parametrize("since", [0, "600000h"])
@@ -291,7 +303,7 @@ def test_one_stream_and_a_window_are_asked_of_docker(container):
 @pytest.mark.parametrize("payload", [bytearray(b"whole\n"), iter([bytearray(b"who"), "le\n"])])
 def test_a_log_in_any_form_docker_py_gives_is_text(container, payload):
     container.logs.return_value = payload
-    assert containers.container_logs("web")["lines"] == [{"text": "whole"}]
+    assert containers.container_logs("web", stream="stdout")["lines"] == [{"text": "whole", "stream": "stdout"}]
 
 
 def test_a_log_too_large_to_hold_is_refused_without_reading_it_all(container):

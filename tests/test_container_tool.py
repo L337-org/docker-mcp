@@ -12,6 +12,11 @@ from tests.conftest import docker_clients
 HOSTS = "dev=ssh://dev, prod=ssh://prod"
 
 
+def wrote(stdout=b"", stderr=b""):
+    """What `container.logs` does for a container that wrote these."""
+    return lambda **asked: iter([stdout if asked["stdout"] else b"", stderr if asked["stderr"] else b""])
+
+
 def made(name, status="running", text="Up 5 minutes", **config):
     """A container docker-py would give: its list entry and its inspect document."""
     full_id = name.encode().hex().ljust(64, "0")
@@ -27,7 +32,7 @@ def made(name, status="running", text="Up 5 minutes", **config):
     entry = {"Id": full_id, "Names": [f"/{name}"], "Image": "app:1", "State": status, "Status": text}
     container = MagicMock(entry=entry)
     container.attrs = document
-    container.logs.side_effect = lambda **_: iter([b"2026-01-02T03:04:05Z ready\n2026-01-02T03:04:06Z Error: boom\n"])
+    container.logs.side_effect = wrote(b"2026-01-02T03:04:05Z ready\n", b"2026-01-02T03:04:06Z Error: boom\n")
     container.stats.return_value = {"memory_stats": {"usage": 2048, "limit": 4096}}
     container.top.return_value = {"Titles": ["PID"], "Processes": [["1"]]}
     container.diff.return_value = [{"Kind": 1, "Path": "/new"}]
@@ -147,7 +152,7 @@ def test_two_containers_to_list_from_are_refused_and_one_given_twice_is_not(daem
 
 
 def test_a_regular_expression_that_never_ends_is_stopped(daemon, read, refused, monkeypatch):
-    daemon.found["web"].logs.side_effect = lambda **_: iter([b"a" * 40 + b"!\n"])
+    daemon.found["web"].logs.side_effect = wrote(b"a" * 40 + b"!\n")
     monkeypatch.setattr(_rows, "_MATCH_SECONDS", 1.0)
     assert "was stopped after 1 seconds" in refused("logs", container="web", match="(a+)+$", regex=True)
     assert read("logs", container="web", match="^A+!$", regex=True)["matched"] == 1
@@ -260,7 +265,7 @@ def test_a_missing_container_says_how_to_find_one(daemon, refused):
 
 def test_logs_give_the_last_lines_and_say_when_there_are_more(daemon, read):
     assert read("logs", container="web") == {
-        "lines": ["ready", "Error: boom"],
+        "lines": ["ready", "stderr: Error: boom"],
         "first_at": "2026-01-02T03:04:05Z",
         "last_at": "2026-01-02T03:04:06Z",
     }
@@ -271,15 +276,28 @@ def test_logs_give_the_last_lines_and_say_when_there_are_more(daemon, read):
 
 def test_a_search_reads_the_whole_log_unless_told_how_much(daemon, read):
     found = read("logs", container="web", match="ERROR")
-    assert (found["lines"], found["searched"], found["matched"]) == (["Error: boom"], 2, 1)
+    assert (found["lines"], found["searched"], found["matched"]) == (["stderr: Error: boom"], 2, 1)
     assert daemon.found["web"].logs.call_args.kwargs["tail"] == "all"
     read("logs", container="web", match="ERROR", tail=5)
     assert daemon.found["web"].logs.call_args.kwargs["tail"] == 6
 
 
+def test_a_search_looks_in_what_was_written_and_not_in_the_mark(daemon, read):
+    for match, regex, matched in (("stderr", False, 0), ("^error", True, 1), ("^ready", True, 1)):
+        assert read("logs", container="web", match=match, regex=regex)["matched"] == matched
+    timed = read("logs", container="web", match="stderr", timestamps=True)
+    assert timed["matched"] == 0
+    assert read("logs", container="web", timestamps=True)["lines"][1] == "2026-01-02T03:04:06Z stderr: Error: boom"
+
+
+def test_one_stream_alone_is_not_marked(daemon, read):
+    assert read("logs", container="web", stream="stderr")["lines"] == ["Error: boom"]
+    assert read("logs", container="web", stream="stdout")["lines"] == ["ready"]
+
+
 def test_context_shows_the_neighbours_and_marks_the_gaps(daemon, read):
     web = daemon.found["web"]
-    web.logs.side_effect = lambda **_: iter(["\n".join(f"n{n}" for n in range(10)).encode()])
+    web.logs.side_effect = wrote("\n".join(f"n{n}" for n in range(10)).encode())
     assert read("logs", container="web", match="n[28]", regex=True, context=1)["lines"] == [
         *("n1", "n2", "n3", "--", "n7", "n8", "n9")
     ]
@@ -287,7 +305,7 @@ def test_context_shows_the_neighbours_and_marks_the_gaps(daemon, read):
 
 def test_a_log_is_paged_from_its_end(daemon, read):
     web = daemon.found["web"]
-    web.logs.side_effect = lambda **_: iter([b"a\nb\nc\nd\ne\n"])
+    web.logs.side_effect = wrote(b"a\nb\nc\nd\ne\n")
     first = read("logs", container="web", limit=2)
     assert (first["lines"], first["total"]) == (["d", "e"], 5)
     second = read("logs", container="web", limit=2, cursor=first["next_cursor"])
@@ -315,7 +333,7 @@ def test_diagnose_brings_everything_together(daemon, read):
     assert found["container"] == read("inspect", container="web")["container"]
     assert [check["output"] for check in found["health_checks"]] == ["check 2", "check 3", "check 4"]
     assert [event["event"] for event in found["events"]] == ["create", "start", "start"]
-    assert found["lines"] == ["ready", {"error": "Error: boom"}]
+    assert found["lines"] == ["ready", {"error": "stderr: Error: boom"}]
     assert found["usage"]["memory_percent"] == 50.0
     assert not {"unavailable", "earlier_events", "earlier_lines"} & set(found)
 
@@ -351,13 +369,13 @@ def test_events_that_could_not_be_read_are_not_also_called_incomplete(daemon, re
 
 
 def test_diagnose_says_when_the_log_has_more(daemon, read):
-    daemon.found["web"].logs.side_effect = lambda **_: iter([b"x\n" * 31])
+    daemon.found["web"].logs.side_effect = wrote(b"x\n" * 31)
     found = read("diagnose", container="web")
     assert (len(found["lines"]), found["earlier_lines"]) == (30, True)
 
 
 def test_diagnose_shortens_a_long_line_and_says_by_how_much(daemon, read):
-    daemon.found["web"].logs.side_effect = lambda **_: iter([b"x" * 600])
+    daemon.found["web"].logs.side_effect = wrote(b"x" * 600)
     assert read("diagnose", container="web")["lines"] == ["x" * 500 + "... (100 more characters)"]
 
 
@@ -395,7 +413,7 @@ def test_a_host_that_cannot_be_read_does_not_lose_the_others(daemons, read):
 def test_several_hosts_share_what_one_page_may_hold(daemons, read):
     line = b"x" * 1000 + b"\n"
     for client in daemons.values():
-        client.found["web"].logs.side_effect = lambda **_: iter([line * 100])
+        client.found["web"].logs.side_effect = wrote(line * 100)
     results = read("logs", container="web", host="*")["results"]
     alone = read("logs", container="web", host="dev")
     assert len(results[0]["lines"]) <= len(alone["lines"]) // 2

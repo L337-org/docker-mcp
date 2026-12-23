@@ -18,7 +18,7 @@ import requests.exceptions
 import urllib3.exceptions
 
 from docker_mcp.backend._labels import with_provenance
-from docker_mcp.backend._log_lines import LogReading, read_lines, to_ask_for
+from docker_mcp.backend._log_lines import LogReading, Stream, read_lines, to_ask_for
 from docker_mcp.backend._utils import (
     MAX_PAYLOAD_BYTES,
     as_byte_chunks,
@@ -471,7 +471,7 @@ def container_logs(
     tail: int | None = None,
     since: str | float | None = None,
     until: str | float | None = None,
-    stream: Literal["stdout", "stderr"] | None = None,
+    stream: Stream | None = None,
     host: str | None = None,
 ) -> LogReading:
     """Read a container's log.
@@ -494,16 +494,20 @@ def container_logs(
         until=None if until is None else _event_time(until, "until"),
     )
     container = _get_client(host).containers.get(id_or_name)
-    text = _read_bounded_container_logs(
-        container,
-        f"logs of container {id_or_name}",
-        stdout=stream != "stderr",
-        stderr=stream != "stdout",
-        timestamps=True,
-        tail=to_ask_for(tail),
-        **window,
-    )
-    return read_lines(text, tail, host)
+    streams: tuple[Stream, ...] = (stream,) if stream else ("stdout", "stderr")
+    texts: dict[Stream, str] = {
+        each: _read_bounded_container_logs(
+            container,
+            f"logs of container {id_or_name}",
+            stdout=each == "stdout",
+            stderr=each == "stderr",
+            timestamps=True,
+            tail=to_ask_for(tail),
+            **window,
+        )
+        for each in streams
+    }
+    return read_lines(texts, tail, host)
 
 
 def container_stats(id_or_name: str, host: str | None = None) -> dict[str, Any] | None:

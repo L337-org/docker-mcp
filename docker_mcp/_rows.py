@@ -9,6 +9,7 @@ from collections.abc import Mapping
 from typing import Any
 
 from docker_mcp._actions import CONTEXT, Action
+from docker_mcp._logs import as_written
 from docker_mcp.backend._cli import run_python
 from docker_mcp.backend._results import PAGE_BUDGET_CHARS, first_rows
 from docker_mcp.exceptions import ToolInputError
@@ -74,7 +75,7 @@ def _search(rows: list[Any], match: str, regex: bool, context: int) -> tuple[lis
     Returns:
         tuple: the rows to return, and how many matched
     """
-    hits = _hits([_text_of(row) for row in rows], match, regex)
+    hits = _hits([as_written(row) if isinstance(row, str) else _text_of(row) for row in rows], match, regex)
     if not context:
         return [rows[index] for index in hits], len(hits)
     keep = sorted({near for hit in hits for near in range(max(hit - context, 0), min(hit + context + 1, len(rows)))})

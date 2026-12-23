@@ -27,7 +27,7 @@ from docker_mcp.exceptions import RemoteFailureError
 from docker_mcp.redaction import settings, wire
 from tests.conftest import _REPO_ROOT, docker_clients, repository_files
 from tests.stand_in import TOOLS as STAND_INS
-from tests.test_container_tool import Docker, daemon, daemons, made  # noqa: F401 - fixtures
+from tests.test_container_tool import Docker, daemon, daemons, made, wrote  # noqa: F401 - fixtures
 
 OFFERED: dict[str, Tool] = {
     name: record.tool for name, record in server._tool_registry.items() if record.registered and name not in STAND_INS
@@ -274,7 +274,7 @@ def test_why_a_host_could_not_be_read_is_redacted_again_on_a_later_page(daemons,
 
 def test_a_secret_is_hidden_everywhere_and_a_search_cannot_find_it(daemon, ask, redacted):  # noqa: F811
     web = made("web", Env=[f"DB_PASSWORD={redacted}"])
-    web.logs.side_effect = lambda **_: iter([f"using {redacted}\nother\n".encode()])
+    web.logs.side_effect = wrote(f"using {redacted}\nother\n".encode())
     daemon.found["web"] = web
     for action, arguments in EXAMPLES["container"].items():
         assert redacted not in ask("container", action=action, **arguments).content[0].text
@@ -315,7 +315,9 @@ def _what_docker_sends_the_container_tool(docker_client, monkeypatch):
     events = [{"time": 1767323045, "Action": "die", "Actor": {"ID": web.attrs["Id"], "Attributes": attributes}}]
     monkeypatch.setattr("docker_mcp.backend.containers.system_events", lambda **_: events)
     log = ["ready", "Error: boom"]
-    web.logs.side_effect = lambda **_: iter(["".join(f"2026-01-02T03:04:05Z {line}\n" for line in log).encode()])
+    web.logs.side_effect = lambda **asked: iter(
+        [f"2026-01-02T03:04:05Z {line}\n".encode() for line in (log[:1] if asked["stdout"] else log[1:])]
+    )
     return [web.attrs, web.entry, web.stats.return_value, web.top.return_value, web.diff.return_value, events, log]
 
 
@@ -385,7 +387,7 @@ def test_reshaping_a_document_or_a_log_does_not_get_a_secret_past_redaction(daem
     web.attrs["State"]["Health"]["Log"] = [{"ExitCode": 1, "Output": "x" * 490 + redacted}]
     stamp = "2026-01-02T03:04:0{}Z "
     log = ["before", "x" * 490 + redacted, *several.split("\n"), "after"]
-    web.logs.side_effect = lambda **_: iter(["\n".join(stamp.format(n) + line for n, line in enumerate(log)).encode()])
+    web.logs.side_effect = wrote("\n".join(stamp.format(n) + line for n, line in enumerate(log)).encode())
     calls = [("inspect", {}), ("inspect", {"fields": ["command", "Args.3", "Args.5"]}), ("logs", {}), ("diagnose", {})]
     for action, more in calls:
         text = ask("container", action=action, container="web", **more).content[0].text
@@ -400,13 +402,13 @@ def test_reshaping_a_document_or_a_log_does_not_get_a_secret_past_redaction(daem
 def test_a_quoted_password_in_a_command_does_not_hide_every_quote_mark_after_it(daemon, ask, redacted):  # noqa: F811
     web = daemon.found["web"]
     web.attrs |= {"Path": "sh", "Args": ["-c", "app --password 'hunter2'; sleep 1"]}
-    web.logs.side_effect = lambda **_: iter([b'he said " and left\n'])
+    web.logs.side_effect = wrote(b'he said " and left\n')
     assert "[REDACTED:" in ask("container", action="inspect", container="web").content[0].text
     assert ask("container", action="logs", container="web").structured_content["lines"] == ['he said " and left']
 
 
 def test_an_empty_log_on_a_redacted_host_is_an_answer(daemon, ask, redacted):  # noqa: F811
-    daemon.found["web"].logs.side_effect = lambda **_: iter([])
+    daemon.found["web"].logs.side_effect = wrote()
     assert ask("container", action="logs", container="web").structured_content == {"lines": []}
 
 
@@ -419,7 +421,7 @@ def test_a_failures_text_is_redacted(ask, redacted, tool, action, arguments):
 
 def test_a_value_learnt_after_a_page_was_kept_is_hidden_on_the_next(daemon, ask, redacted):  # noqa: F811
     later = "l4ter-" + "w8Xp2" * 3
-    daemon.found["web"].logs.side_effect = lambda **_: iter([f"old {later}\nnew\n".encode()])
+    daemon.found["web"].logs.side_effect = wrote(f"old {later}\nnew\n".encode())
     first = ask("container", action="logs", container="web", limit=1).structured_content
     wire.REDACTOR.remember(later, "default")
     second = ask("container", action="logs", container="web", limit=1, cursor=first["next_cursor"])
@@ -437,7 +439,7 @@ def test_each_of_several_hosts_is_redacted_by_its_own_setting(
     configure_hosts("dev=ssh://dev, prod=ssh://prod(redact)")
     monkeypatch.setattr(settings, "_global", False)
     for client in daemons.values():
-        client.found["web"].logs.side_effect = lambda **_: iter([f"using {redacted}\n".encode()])
+        client.found["web"].logs.side_effect = wrote(f"using {redacted}\n".encode())
     dev, prod = ask("container", action="logs", container="web", host="*").structured_content["results"]
     assert dev["lines"] == [f"using {redacted}"]
     assert redacted not in prod["lines"][0]

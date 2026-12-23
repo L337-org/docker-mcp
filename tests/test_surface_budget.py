@@ -174,7 +174,9 @@ def _busy_container(number: int):
     lines = [
         f"2026-01-02T03:04:05.000000000Z INFO request {line:04} handled in 12 ms, status 200" for line in range(400)
     ]
-    container.logs.side_effect = lambda **asked: iter(["\n".join(lines[-asked["tail"] :]).encode()])
+    container.logs.side_effect = lambda **asked: iter(
+        ["\n".join(lines[-asked["tail"] :]).encode()] if asked["stdout"] else []
+    )
     container.top.return_value = {
         "Titles": ["UID", "PID", "PPID", "C", "STIME", "TTY", "TIME", "CMD"],
         "Processes": [["root", str(pid), "1", "0", "10:00", "?", "00:00:01", "server --port 8080"] for pid in range(5)],

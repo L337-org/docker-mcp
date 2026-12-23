@@ -1,10 +1,14 @@
 """Splitting a log Docker sends into its lines, common to everything that has one."""
 
+import heapq
 import re
-from typing import NotRequired, TypedDict
+from collections.abc import Mapping
+from typing import Literal, NotRequired, TypedDict
 
 from docker_mcp._words import moment, written
 from docker_mcp.redaction.wire import redact_arriving_lines
+
+Stream = Literal["stdout", "stderr"]
 
 
 class LogLine(TypedDict):  # noqa: DOC601,DOC603
@@ -12,6 +16,7 @@ class LogLine(TypedDict):  # noqa: DOC601,DOC603
 
     at: NotRequired[str]
     text: str
+    stream: Stream
 
 
 class LogReading(TypedDict):  # noqa: DOC601,DOC603
@@ -21,22 +26,26 @@ class LogReading(TypedDict):  # noqa: DOC601,DOC603
     earlier: bool
 
 
-_LINE_TIME = re.compile(r"(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d)(?:\.\d+)?(Z|[+-]\d\d:\d\d) ")
+_LINE_TIME = re.compile(r"(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d)(?:\.(\d+))?(Z|[+-]\d\d:\d\d) ")
+# When a line was written: the second, and the digits after it, which as text are in order already.
+type _Moment = tuple[float, str]
+_NO_TIME: _Moment = (0.0, "")
 
 
-def _timed(line: str) -> tuple[str | None, str]:
+def _timed(line: str) -> tuple[_Moment, str | None, str]:
     """Split the time Docker puts before a log line from the line.
 
     Args:
         line: the line as Docker sent it
 
     Returns:
-        tuple: the time in UTC, or None without one, and the line itself
+        tuple: the time to order it by, the time in UTC or None without one, and the line itself
     """
     stamp = _LINE_TIME.match(line)
-    if stamp is None:
-        return None, line
-    return written(moment(stamp[1] + stamp[2])), line[stamp.end() :]
+    time = moment(stamp[1] + stamp[3]) if stamp else None
+    if stamp is None or time is None:
+        return _NO_TIME, None, line
+    return (time.timestamp(), stamp[2] or ""), written(time), line[stamp.end() :]
 
 
 def to_ask_for(tail: int | None) -> int | str:
@@ -51,25 +60,37 @@ def to_ask_for(tail: int | None) -> int | str:
     return "all" if tail is None else tail + 1
 
 
-def read_lines(text: str, tail: int | None, host: str | None) -> LogReading:
+def read_lines(texts: Mapping[Stream, str], tail: int | None, host: str | None) -> LogReading:
     """The lines of a log read with its times, redacted.
 
+    Docker does not promise the order of lines from different streams in one read, and docker-py does not say which
+    stream a line of it came from.  So each is read alone, and they are put in order here by their times.
+    Docker times each stream apart too, so lines written within microseconds of each other may still be swapped.
+
     Args:
-        text: the log as Docker sent it, asked for with `timestamps` and with `to_ask_for(tail)` lines
-        tail: how many are wanted from the end, or None for all
-        host: the host label it came from, or None for the default
+        texts: each stream's log as Docker sent it, asked for with `timestamps` and with `to_ask_for(tail)` lines
+        tail: how many lines are wanted from the end of them all, or None for all
+        host: the host label they came from, or None for the default
 
     Returns:
         LogReading: the lines wanted
     """
-    read = [_timed(line.removesuffix("\r")) for line in text.removesuffix("\n").split("\n")] if text else []
-    earlier = tail is not None and len(read) > tail
-    # Redacted together, without the times between them, so a credential written over several lines is found.  The
-    # extra line is left in for that, and taken off after.
+    times: dict[Stream, list[str | None]] = {}
+    kept: dict[Stream, dict[int, str]] = {}
+    orders: list[list[tuple[_Moment, Stream, int]]] = []
+    for stream, text in texts.items():
+        read = [_timed(line.removesuffix("\r")) for line in text.removesuffix("\n").split("\n")] if text else []
+        times[stream] = [at for _, at, _ in read]
+        # Redacted together, without the times between them, so a credential written over several lines is found.
+        # Those not wanted are left in for that, and taken off after.
+        kept[stream] = dict(redact_arriving_lines([line for _, _, line in read], host))
+        orders.append([(when, stream, position) for position, (when, _, _) in enumerate(read)])
+    # A merge and not a sort keeps the order within a stream, where a clock was put back or a line has no time.
+    merged = list(heapq.merge(*orders, key=lambda entry: entry[0]))
+    wanted = merged if tail is None else merged[-tail:]
     lines: list[LogLine] = []
-    for position, line in redact_arriving_lines([line for _, line in read], host):
-        if earlier and tail is not None and position < len(read) - tail:
-            continue
-        at = read[position][0]
-        lines.append({"at": at, "text": line} if at else {"text": line})
-    return {"lines": lines, "earlier": earlier}
+    for _, stream, position in wanted:
+        if position in kept[stream]:
+            line: LogLine = {"text": kept[stream][position], "stream": stream}
+            lines.append({"at": at, **line} if (at := times[stream][position]) else line)
+    return {"lines": lines, "earlier": len(wanted) < len(merged)}

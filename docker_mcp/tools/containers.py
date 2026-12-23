@@ -2,7 +2,7 @@
 
 import functools
 import re
-from typing import Annotated, Any, Literal, NotRequired
+from typing import Annotated, Any, NotRequired
 
 from pydantic import Field
 
@@ -14,6 +14,7 @@ from docker_mcp._logs import ErrorLine, Logs, errors_marked, shortened, shown
 from docker_mcp._output import Result, Rows
 from docker_mcp._together import on_host
 from docker_mcp.backend import containers as backend
+from docker_mcp.backend._log_lines import Stream
 from docker_mcp.backend._utils import drop_none
 from docker_mcp.objects import containers as model
 from docker_mcp.objects.containers import Container, ContainerEvent, ContainerState, HealthCheck, Usage
@@ -168,15 +169,16 @@ def _logs(  # noqa: DOC101,DOC103,DOC201
     ] = None,
     since: str | float | None = None,
     until: str | float | None = None,
-    stream: Literal["stdout", "stderr"] | None = None,
+    stream: Stream | None = None,
     timestamps: Annotated[bool, Field(description="Start each line with its time")] = False,
     match: Match = None,
 ) -> Logs:
-    """its last lines, both streams, oldest first."""
+    """its last lines, both streams, oldest first; each from stderr starts `stderr: `."""
     # A search is for lines wherever they are, so it reads the whole log unless told how much.
     if tail is None and match is None:
         tail = _LOG_LINES
-    return shown(backend.container_logs(container, tail, since, until, stream, host=host), timestamps)
+    reading = backend.container_logs(container, tail, since, until, stream, host=host)
+    return shown(reading, timestamps, mark_stderr=stream is None)
 
 
 @action()
@@ -239,7 +241,7 @@ def _diagnose(host: str | None, container: _Name) -> Diagnosis:  # noqa: DOC101,
             health_checks=checks or None,
             events=events[-_DIAGNOSE_EVENTS:] or None,
             earlier_events=True if "events" in parts and not whole else None,
-            lines=errors_marked((line["text"] for line in logs["lines"]), _DIAGNOSE_CHARS) or None,
+            lines=errors_marked(logs["lines"], _DIAGNOSE_CHARS) or None,
             earlier_lines=logs["earlier"] or None,
             usage=model.usage(sample) if sample else None,
             unavailable={part: explain(exc) for part, exc in failures.items()} or None,
