@@ -10,7 +10,6 @@ from docker.errors import DockerException
 
 import docker_mcp._hosts as _hosts_mod
 import docker_mcp.backend.system as system_module
-import docker_mcp.tools.v2.system as system_tools
 from docker_mcp._hosts import Host, parse_registry
 from docker_mcp.backend.system import (
     _get_client,
@@ -1098,12 +1097,6 @@ def test_system_wait_has_no_ceiling_short_of_what_a_socket_can_hold():
     assert helper.call_args.args[2] == system_module._MAX_WAIT_SECONDS
 
 
-def test_system_wait_refuses_a_kind_whose_domain_is_disabled(monkeypatch):
-    monkeypatch.setattr(system_tools, "_WAIT_ENABLED", ("container",))
-    with pytest.raises(ToolInputError, match="enabled kinds: \\['container'\\]"):
-        system_tools._fit_to_enabled_kinds(system_module.system_wait)(kind="stack", target="shop", until="removed")
-
-
 def test_system_wait_bad_until_is_refused_on_the_wire(on_the_wire):
     from mcp.server.mcpserver.exceptions import ToolError
 
@@ -1111,74 +1104,18 @@ def test_system_wait_bad_until_is_refused_on_the_wire(on_the_wire):
         on_the_wire("system_wait", {"kind": "node", "target": "n1", "until": "healthy"})
 
 
-def _fitted(monkeypatch, enabled, stub):
-    monkeypatch.setattr(system_tools, "_WAIT_ENABLED", enabled)
-    return system_tools._fit_to_enabled_kinds(stub)
-
-
-def test_fit_to_enabled_kinds_drops_a_disabled_kinds_lines_args_and_parameters(monkeypatch):
-    def stub(kind, pattern=None, regex=False, username=None, password=None, limit=1000, poll_interval=None):
-        """
-        Hand-tuned summary.
-
-        Lead.
-
-        - container: one
-          continued
-        - registry_tag: two
-          continued
-        Not a continuation: it is not indented past the bullet.
-
-        Args:
-            poll_interval: shared
-            pattern: container only
-                continued
-            username: registry only
-            limit: registry only
-                continued
-
-        Returns:
-            dict: the result
-        """
-
-    fitted = _fitted(monkeypatch, ("container",), stub)
-    lines = [line.strip() for line in (fitted.__doc__ or "").splitlines() if line.strip()]
-    assert lines == [
-        "Wait until a container exits or is healthy.",
-        "Lead.",
-        "- container: one",
-        "continued",
-        "Not a continuation: it is not indented past the bullet.",
-        "Args:",
-        "poll_interval: shared",
-        "pattern: container only",
-        "continued",
-        "Returns:",
-        "dict: the result",
-    ]
-    assert list(inspect.signature(fitted).parameters) == ["kind", "pattern", "regex", "poll_interval"]
-
-
-def test_fit_to_enabled_kinds_changes_nothing_with_every_kind_enabled(monkeypatch):
-    def stub(kind, username=None):
-        """Hand-tuned summary.
-
-        - registry_tag: kept
-        """
-
-    before = stub.__doc__
-    fitted = _fitted(monkeypatch, tuple(system_module._WAIT_KINDS), stub)
-    assert fitted.__doc__ == before
-    assert list(inspect.signature(fitted).parameters) == ["kind", "username"]
-
-
 def test_system_wait_description_fits_what_claude_code_shows():
-    import asyncio
+    # Held while no tool advertises it, because the 3.0 tool starts from this text.
+    description = inspect.cleandoc(system_module.system_wait.__doc__ or "")
+    assert description and len(description.encode("utf-16-le")) // 2 <= 2048
 
-    from docker_mcp.server import mcp
 
-    tool = next(t for t in asyncio.run(mcp.list_tools()) if t.name == "system_wait")
-    assert len((tool.description or "").encode("utf-16-le")) // 2 <= 2048
+def test_the_wait_types_spell_out_exactly_what_the_wait_table_holds():
+    from typing import get_args
+
+    table = system_module._WAIT_KINDS
+    assert set(get_args(system_module.WaitKind)) == set(table)
+    assert set(get_args(system_module.WaitUntil)) == {until for _, untils in table.values() for until in untils}
 
 
 def test_startup_preflight_prints_each_configuration_warning_even_when_the_daemon_is_down(capsys):
@@ -1195,23 +1132,23 @@ def test_startup_preflight_prints_no_warning_for_a_sound_configuration(capsys):
     assert "WARNING" not in capsys.readouterr().err
 
 
-# Tools allowed a parameter that makes them wait, each with its reason. Anything else that grows one fails.
+# Operations allowed a parameter that makes them wait, each with its reason. Anything else that grows one fails.
 _BLOCKING_OPTION_EXCEPTIONS: dict[str, set[str]] = {}
 
 
-def test_no_registered_tool_keeps_an_option_that_makes_it_wait():
-    # Waiting is system_wait's job alone: an action tool returns once its work is started. Derived from the
-    # registry rather than a list, so a new tool that grows `detach=`, `wait=` or `remove=` fails here too.
+def test_no_operation_keeps_an_option_that_makes_it_wait():
+    # Waiting is system_wait's job alone: an action returns once its work is started. Derived from the
+    # back end rather than a list, so a new operation that grows `detach=`, `wait=` or `remove=` fails here too.
     # `rm` is not checked: image_build's `rm` removes intermediate build containers and waits for nothing.
-    from docker_mcp.server import _tool_registry
+    from tests.stand_in import operations
 
     offenders = {
-        record.name: blocking
-        for record in _tool_registry.values()
-        if record.name != "system_wait"
+        name: blocking
+        for name, operation in operations().items()
+        if name != "system_wait"
         and (
             blocking := {"detach", "wait", "remove"}
-            & set(record.params) - _BLOCKING_OPTION_EXCEPTIONS.get(record.name, set())
+            & set(inspect.signature(operation).parameters) - _BLOCKING_OPTION_EXCEPTIONS.get(name, set())
         )
     }
     assert offenders == {}

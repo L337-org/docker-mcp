@@ -15,7 +15,6 @@ from pathlib import Path
 
 import pytest
 
-import docker_mcp.tools  # noqa: F401  - importing registers every tool on the server singleton
 from docker_mcp.server import _CLI_DOMAINS, _REMOTE_EXEC_DOMAINS, ALWAYS_ON_DOMAINS, _tool_registry, mcp
 from tests.conftest import repository_files
 

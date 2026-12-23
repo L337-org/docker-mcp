@@ -44,6 +44,9 @@ for _tunable in (
 # could otherwise abort collection or skew the default single-host assumption the unit suite makes.
 os.environ.pop("DOCKER_MCP_SERVER_HOSTS", None)
 
+# After the clearing above, which it depends on: importing it imports `docker_mcp`.
+import tests.stand_in  # noqa: E402, F401 - registers the back end's operations as tools
+
 
 @pytest.fixture(autouse=True)
 def _force_host_install(monkeypatch):

@@ -67,7 +67,7 @@ legacy docstrings are cleaned opportunistically, not churned):
    carry:
    - at least one *discriminator* naming the sibling tool(s) an agent could reach for instead and
      when to prefer which (`container_stop` vs `container_kill` vs `container_restart`;
-     `service_ps` vs `stack_ps` vs the `service-tasks://` resource);
+     `service_ps` vs `stack_ps`);
    - preconditions in prose (swarm manager only, plugin required, container must be
      running/paused);
    - side effects and destructive/irreversible behaviour in prose - the scorer explicitly discounts

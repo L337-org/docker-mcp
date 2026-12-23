@@ -19,8 +19,7 @@ from docker_mcp.backend._utils import (
 from docker_mcp.backend.system import _get_client
 from docker_mcp.exceptions import CapabilityError, RemoteFailureError, ToolInputError
 
-# --- shared read helpers, also used by the service-logs:// / service-tasks:// resources in
-# resources.py, and by the service and stack waits behind system_wait ---
+# --- shared read helpers, also used by the service and stack waits behind system_wait ---
 
 _FAILING_TASK_STATES = frozenset({"failed", "rejected"})
 # `UpdateStatus.State` values after which a rolling update is over, and those where it stopped on a failure
@@ -86,6 +85,8 @@ def _global_node_counts(service: docker.models.services.Service, client: docker.
 
 def _read_service_log_tail(id_or_name: str, tail: int = 200, host: str | None = None) -> str:
     """Return a bounded, non-streaming tail of a swarm service's combined stdout/stderr logs.
+
+    Nothing calls this until a 3.0 tool does.
 
     Args:
         id_or_name: the service to read
@@ -709,8 +710,8 @@ def _wait_service(
 ) -> dict:
     """Wait for a swarm service to converge; `system_wait(kind="service")` is the tool that calls this.
 
-    Never raises on timeout. Both modes count only tasks made from the current spec (`current_tasks` in
-    `service-tasks://{id_or_name}`): straight after an update is requested swarm clears `UpdateStatus`
+    Never raises on timeout. Both modes count only tasks made from the current spec:
+    straight after an update is requested swarm clears `UpdateStatus`
     and only later sets it to `updating`, while the old tasks still run, so counting every running task
     would report a rollout that has not started as finished. "running" polls until current-spec tasks
     reach the desired count, or run on every node a global service wants once it has any.

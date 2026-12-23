@@ -2,6 +2,7 @@ import ast
 import asyncio
 import inspect
 import json
+import os
 import re
 import shutil
 import subprocess
@@ -14,7 +15,6 @@ import httpx
 import paramiko
 import pytest
 
-import docker_mcp  # noqa: F401 — imported for its side effect of registering every tool
 import docker_mcp._hosts as _hosts
 from docker_mcp._hosts import parse_registry
 from docker_mcp.exceptions import HostGuardError
@@ -41,8 +41,6 @@ from docker_mcp.server import (
     _wrap_with_host_guard,
     build_instructions,
     mcp,
-    query_catalog,
-    tool_catalog,
 )
 
 
@@ -290,57 +288,12 @@ def test_wrap_enforces_non_destructive_guard(monkeypatch):
     assert wrapped(container_id="abc", host="local") == "removed abc on local"
 
 
-# ---------- host_list ----------
-
-
-def test_list_hosts_is_read_only_with_no_host_param():
-    from docker_mcp.tools.v2.system import host_list
-
-    assert TOOL_CATEGORIES["host_list"] is ToolCategory.READ_ONLY
-    assert "host" not in inspect.signature(host_list).parameters
-
-
-def test_list_hosts_reports_registry(monkeypatch):
-    from docker_mcp.tools.v2.system import host_list
-
-    _set_multi_host(monkeypatch)
-    rows = host_list()
-    assert [r["name"] for r in rows] == ["local", "prod"]
-    assert rows[0]["default"] is True and rows[1]["default"] is False
-    assert rows[1]["read_only"] is True
-
-
-def test_list_hosts_reports_non_destructive(monkeypatch):
-    from docker_mcp.tools.v2.system import host_list
-
-    _set_multi_host(monkeypatch, spec="local=auto, prod=ssh://h(nd)")
-    rows = host_list()
-    assert rows[1]["non_destructive"] is True
-    assert rows[0]["non_destructive"] is False
-
-
-def test_list_hosts_reports_each_hosts_own_redact_option(monkeypatch):
-    from docker_mcp.tools.v2.system import host_list
-
-    _set_multi_host(monkeypatch, spec="local=auto, prod=ssh://h(ro,redact)")
-    assert [r["redact"] for r in host_list()] == [False, True]
-
-
-def test_list_hosts_reports_every_host_redacted_under_the_global_switch(monkeypatch):
-    from docker_mcp.redaction import settings as redaction_settings
-    from docker_mcp.tools.v2.system import host_list
-
-    _set_multi_host(monkeypatch, spec="local=auto, prod=ssh://h(ro)")
-    monkeypatch.setattr(redaction_settings, "_global", True)
-    assert [r["redact"] for r in host_list()] == [True, True]
-
-
 _VARS_TOOLS = {"compose_up", "compose_run", "compose_build", "stack_deploy", "buildx_build", "buildx_bake"}
 
 
 def _tools_taking_vars_in_child(env_vars: list[str]) -> set[str]:
     code = (
-        "import asyncio, docker_mcp; from docker_mcp.server import mcp; "
+        "import asyncio, docker_mcp, tests.stand_in; from docker_mcp.server import mcp; "
         "print(','.join(t.name for t in asyncio.run(mcp.list_tools())"
         " if 'vars' in t.input_schema.get('properties', {})))"
     )
@@ -372,58 +325,6 @@ def test_vars_is_offered_by_exactly_the_cli_tools_that_take_a_credential_and_nev
     assert _tools_taking_vars_in_child(["DOCKER_MCP_SERVER_READONLY=1"]) == set()
 
 
-def test_list_hosts_reports_redaction_notes_and_store_for_a_redacted_host_only(monkeypatch):
-    from docker_mcp.tools.v2.system import host_list
-
-    _set_multi_host(monkeypatch, spec="local=auto, prod=ssh://h(redact), safe=ssh://s(ro,redact)")
-    local, prod, safe = host_list()
-    assert local["redaction"] is None
-    assert set(prod["redaction"]["store"]) == {
-        "harvested_values",
-        "harvested_bytes",
-        "discovered_values",
-        "discovered_bytes",
-        "budget_reached",
-    }
-    assert any("[REDACTED:...]" in note for note in prod["redaction"]["notes"])
-    # A host that accepts writes swaps markers back in them, and refuses a file holding one.
-    assert any("Pass a marker where a write to this host needs its credential" in n for n in prod["redaction"]["notes"])
-    assert (
-        "Never write a marker to a file: a call reading a file or archive that holds one is refused."
-        in (prod["redaction"]["notes"])
-    )
-    assert not any("not swapped back" in note for note in prod["redaction"]["notes"])
-    assert "Bytes in band are refused here: container_archive_get." in prod["redaction"]["notes"]
-    assert (
-        "Files written to disk by container_archive_get_to_file, container_export, image_save are not redacted."
-        in prod["redaction"]["notes"]
-    )
-    # The file-writing tools are writes, so a read-only host refuses them and naming them would mislead.
-    assert "Bytes in band are refused here: container_archive_get." in safe["redaction"]["notes"]
-    assert not any("not redacted" in note for note in safe["redaction"]["notes"])
-    # A read-only host never swaps a marker back, so it is told so and nothing about swapping or files.
-    assert any("it is not swapped back" in note for note in safe["redaction"]["notes"])
-    assert not any("Pass a marker" in note or "is refused." in note for note in safe["redaction"]["notes"])
-
-
-def test_list_hosts_names_only_the_tools_that_are_registered(monkeypatch):
-    # Global redaction withdraws container_archive_get; DISABLE can withdraw any of them.
-    import docker_mcp.tools.v2.system as system_module
-
-    _set_multi_host(monkeypatch, spec="local=auto, prod=ssh://h(redact)")
-    usable = system_module.tool_usable_on
-    monkeypatch.setattr(
-        system_module,
-        "tool_usable_on",
-        lambda name, read_only: (
-            name not in {"container_archive_get", "image_save"} and usable(name, read_only=read_only)
-        ),
-    )
-    notes = system_module.host_list()[1]["redaction"]["notes"]
-    assert not any(note.startswith("Bytes in band") for note in notes)
-    assert "Files written to disk by container_archive_get_to_file, container_export are not redacted." in notes
-
-
 def test_the_file_tools_are_exactly_the_registered_tools_that_write_to_dest_path():
     from docker_mcp.redaction import wire
 
@@ -433,15 +334,6 @@ def test_the_file_tools_are_exactly_the_registered_tools_that_write_to_dest_path
         if "dest_path" in (registered.parameters.get("properties") or {})
     }
     assert set(wire.FILE_TOOLS) == taking_dest_path
-
-
-def test_list_hosts_treats_every_host_as_read_only_under_readonly(monkeypatch):
-    import docker_mcp.tools.v2.system as system_module
-
-    _set_multi_host(monkeypatch, spec="local=auto, prod=ssh://h(redact)")
-    monkeypatch.setattr(system_module, "READONLY", True)
-    prod = system_module.host_list()[1]
-    assert not any("not redacted" in note for note in prod["redaction"]["notes"])
 
 
 def _registered_tools() -> dict:
@@ -456,9 +348,57 @@ def _registered_prompts() -> dict:
 
 
 def test_every_registered_tool_is_classified():
-    # Decorating a tool records its name in _seen_tool_names regardless of registration, so this
-    # catches both a new tool missing from TOOL_CATEGORIES and a stale entry for a removed tool.
+    # Decorating a tool records its name in _seen_tool_names regardless of registration.  The stand-in
+    # registers only what the table names, so a stale entry fails here and an unclassified operation in
+    # the test below.
     assert _seen_tool_names == set(TOOL_CATEGORIES)
+
+
+# Public functions of the back end that are not an operation on Docker a tool would offer, each with what it is.
+_NOT_OPERATIONS = {
+    "docs.fetch_section": "fetches a documentation page; no tool offers it yet",
+    "docs.section_url": "a lookup `fetch_section` uses",
+    "system.guard_not_self": "a check other operations make",
+    "system.startup_preflight": "run once, by `main()`",
+}
+
+
+def test_every_back_end_operation_is_classified():
+    """What an operation does to Docker decides who may call it, so none may be missing from the table."""
+    import importlib
+    import pkgutil
+
+    import docker_mcp.backend as backend
+
+    public = set()
+    for info in pkgutil.iter_modules(backend.__path__):
+        if info.name.startswith("_"):
+            continue
+        module = importlib.import_module(f"docker_mcp.backend.{info.name}")
+        public |= {
+            f"{info.name}.{name}"
+            for name, value in vars(module).items()
+            if inspect.isfunction(value) and value.__module__ == module.__name__ and not name.startswith("_")
+        }
+    unclassified = {entry for entry in public if entry.split(".")[1] not in TOOL_CATEGORIES}
+    assert unclassified == set(_NOT_OPERATIONS)
+
+
+def test_the_server_itself_offers_nothing_until_a_tool_is_added():
+    """In a child without the stand-in, so this is the surface a client gets."""
+    code = (
+        "import asyncio, docker_mcp; from docker_mcp.server import mcp\n"
+        "for kind in (mcp.list_tools, mcp.list_prompts, mcp.list_resources, mcp.list_resource_templates):\n"
+        "    print(len(asyncio.run(kind())))\n"
+        "print(mcp.instructions)"
+    )
+    result = subprocess.run(  # noqa: S603 - fixed argv, sys.executable, no shell; trusted test input
+        [sys.executable, "-c", code], capture_output=True, text=True, env=_env_with([]), check=True
+    )
+    assert result.stdout.splitlines() == [
+        *("0" for _ in range(4)),
+        "docker-mcp-server: Docker through docker-py and the docker CLI.",
+    ]
 
 
 def test_all_classified_tools_are_registered_by_default():
@@ -570,9 +510,8 @@ def test_domain_enabled_respects_disabled_set():
 
 
 def test_every_registered_tool_has_a_domain():
-    # The registry records a domain for every tool, derived from its defining module — except the
-    # handful of intentionally domain-less _NO_DOMAIN_TOOLS (e.g. docs_lookup), which never gate on
-    # DOCKER_MCP_SERVER_DISABLE at all.
+    # The registry records a domain for every tool, derived from its defining module, except any in
+    # _NO_DOMAIN_TOOLS, which never gate on DOCKER_MCP_SERVER_DISABLE at all.
     assert set(_tool_registry) == set(TOOL_CATEGORIES)
     assert all(rec.domain or rec.name in _NO_DOMAIN_TOOLS for rec in _tool_registry.values())
     # Sanity-check a couple of known module -> domain mappings.
@@ -580,208 +519,12 @@ def test_every_registered_tool_has_a_domain():
     assert _tool_registry["compose_up"].domain == "compose"
 
 
-def test_no_domain_tools_have_no_domain_and_always_register():
-    for name in _NO_DOMAIN_TOOLS:
-        assert _tool_registry[name].domain is None
-        assert _tool_registry[name].registered is True
-
-
-# ---------- tool catalog ----------
-
-
-def test_tool_catalog_lists_every_tool_with_taxonomy():
-    catalog = tool_catalog()
-    names = {t["name"] for t in catalog["tools"]}
-    assert names == set(TOOL_CATEGORIES)
-    for entry in catalog["tools"]:
-        assert entry["category"] == TOOL_CATEGORIES[entry["name"]].value
-        assert entry["domain"] or entry["name"] in _NO_DOMAIN_TOOLS
-        # No switches set in the test environment, so every tool registered.
-        assert entry["registered"] is True
-
-
-def test_tool_catalog_reports_switch_state_and_domain_counts():
-    catalog = tool_catalog()
-    assert set(catalog["switches"]) == {
-        "DOCKER_MCP_SERVER_READONLY",
-        "DOCKER_MCP_SERVER_NO_DESTRUCTIVE",
-        "DOCKER_MCP_SERVER_DISABLE",
-        "DOCKER_MCP_SERVER_REDACT",
-        "DOCKER_MCP_SERVER_REDACT_NAMES",
-        "redacted_hosts",
-    }
-    # Per-domain counts sum to the full tool surface, and by default registered == total.
-    assert sum(d["total"] for d in catalog["domains"]) == len(TOOL_CATEGORIES)
-    assert all(d["registered"] == d["total"] for d in catalog["domains"])
-    assert catalog["unknown_disabled_domains"] == []
-
-
-# ---------- catalog queries (query_catalog) ----------
-
-
-def test_query_catalog_filters_by_domain():
-    result = query_catalog(domain="scout")
-    assert result["matched"] == len(result["tools"]) > 0
-    assert {row["domain"] for row in result["tools"]} == {"scout"}
-    assert result["filters"]["domain"] == "scout"
-
-
-def test_query_catalog_filters_by_category():
-    result = query_catalog(category="destructive")
-    assert result["matched"] > 0
-    assert {row["category"] for row in result["tools"]} == {"destructive"}
-    # Cross-checked against the central map, so this cannot pass by echoing its own filter back.
-    expected = {name for name, cat in TOOL_CATEGORIES.items() if cat is ToolCategory.DESTRUCTIVE}
-    assert {row["name"] for row in result["tools"]} == expected
-
-
-def test_query_catalog_keyword_matches_a_tool_name():
-    assert "container_prune" in {row["name"] for row in query_catalog(keyword="prune")["tools"]}
-
-
-def test_query_catalog_keyword_matches_a_parameter_name():
-    # `host` is a parameter on most tools and appears in no tool name, so a match proves the
-    # parameter names are searched rather than the name alone.
-    matched = {row["name"] for row in query_catalog(keyword="host")["tools"]}
-    assert "container_list" in matched
-    assert "host" not in "container_list"
-
-
-def test_query_catalog_keyword_matches_summary_text():
-    # "vulnerabilit" appears in one summary (scout_cves) and in no tool name or parameter name, so a
-    # match can only have come from the summary. Anchored on a term with that property rather than
-    # one that also occurs in a name, or the assertion would pass without the summary being searched.
-    assert not any("vulnerabilit" in row["name"] for row in query_catalog()["tools"])
-    matched = {row["name"] for row in query_catalog(keyword="vulnerabilit")["tools"]}
-    assert matched == {"scout_cves"}
-
-
-def test_query_catalog_keyword_is_case_insensitive():
-    assert query_catalog(keyword="PRUNE")["matched"] == query_catalog(keyword="prune")["matched"] > 0
-
-
-def test_query_catalog_keyword_returns_a_tool_matching_any_of_several_words():
-    # An agent's words for a job rarely all appear in the summary of the tool that does it, so a
-    # multi-word keyword is a list of alternatives, not a phrase: each word alone finds its tools.
-    together = {row["name"] for row in query_catalog(keyword="vulnerabilit rollback")["tools"]}
-    assert {"scout_cves", "service_rollback"} <= together
-    assert together == (
-        {row["name"] for row in query_catalog(keyword="vulnerabilit")["tools"]}
-        | {row["name"] for row in query_catalog(keyword="rollback")["tools"]}
-    )
-
-
-def test_query_catalog_keyword_ranks_tools_matching_more_words_first():
-    result = query_catalog(keyword="logs task")
-    ranks = [
-        sum(word in (row["name"] + " " + row["summary"]).lower() for word in ("log", "task")) for row in result["tools"]
-    ]
-    # `service_logs` matches both words, so it outranks every tool matching only one of them.
-    names = [row["name"] for row in result["tools"]]
-    assert names.index("service_logs") < names.index("container_logs")
-    assert ranks[0] == 2
-
-
-@pytest.mark.parametrize(
-    "phrase",
-    [
-        "wait for image tag in registry",
-        "wait until tag pushed",
-        "wait for tag to appear",
-        "wait until healthy",
-        "wait for stack to converge",
-        "block until container exits",
-        "wait for node ready",
-        "wait for compose project healthy",
-    ],
-)
-def test_plain_words_for_waiting_find_system_wait_first(phrase):
-    # system_wait's summary is worded for this ranking; a rewording that loses one of these words drops it.
-    assert query_catalog(keyword=phrase)["tools"][0]["name"] == "system_wait"
-
-
-def test_query_catalog_keyword_trims_common_endings():
-    # "failing" finds a summary that only says "fail..."; "tasks" finds one that says "task".
-    assert query_catalog(keyword="tasks")["matched"] == query_catalog(keyword="task")["matched"] > 0
-    # "pruning" is trimmed to "prun", a substring of every match for "prune", so nothing is lost.
-    assert query_catalog(keyword="pruning")["matched"] >= query_catalog(keyword="prune")["matched"] > 0
-    # The example the router and the description give: "failing" also finds "fail" and "failed".
-    assert query_catalog(keyword="failing")["filters"]["keyword_terms"] == ["failing"]
-    assert query_catalog(keyword="failing")["matched"] == query_catalog(keyword="fail")["matched"] > 0
-
-
-def test_query_catalog_keyword_of_only_filler_matches_nothing_rather_than_everything():
-    # A substring match on "a" or "the" hits nearly every tool, which would bury the real result -
-    # and a keyword made of nothing else has said nothing about which tool is wanted.
-    for keyword in ("a", "the", "all of the", "is it in"):
-        result = query_catalog(keyword=keyword)
-        assert result["matched"] == 0, keyword
-        assert result["filters"]["keyword_terms"] == []
-    # Filler alongside a real word is simply dropped.
-    assert query_catalog(keyword="show me the logs")["filters"]["keyword_terms"] == ["show", "logs"]
-
-
-def test_query_catalog_keyword_keeps_two_letter_docker_words():
-    # The CLI's own vocabulary is full of them, so they are search terms, not noise.
-    assert "service_ps" in {row["name"] for row in query_catalog(keyword="ps")["tools"]}
-    assert "compose_up" in {row["name"] for row in query_catalog(keyword="up")["tools"]}
-
-
-def test_query_catalog_without_a_keyword_reports_no_terms():
-    assert query_catalog()["filters"]["keyword_terms"] is None
-
-
-def test_query_catalog_combines_filters():
-    result = query_catalog(domain="containers", category="destructive")
-    assert result["matched"] > 0
-    assert all(r["domain"] == "containers" and r["category"] == "destructive" for r in result["tools"])
-
-
-def test_query_catalog_domain_keys_are_all_usable_as_filters():
-    # Every advertised domain has to be a value `domain=` accepts, returning exactly that count.
-    # Domain-less tools are counted separately rather than under "", which would look selectable and
-    # match nothing, costing a caller a wasted call to find out.
-    catalog = query_catalog()
-    assert "" not in catalog["domains"]
-    for name, count in catalog["domains"].items():
-        assert query_catalog(domain=name)["matched"] == count, f"domain {name!r} is not a usable filter"
-    assert catalog["no_domain"] == len(_NO_DOMAIN_TOOLS)
-    assert catalog["matched"] == sum(catalog["domains"].values()) + catalog["no_domain"]
-
-
-def test_query_catalog_returns_an_explicit_empty_result_rather_than_raising():
-    # A definitive negative is the point: "nothing matches" has to be distinguishable from a failure,
-    # which is what a client's fuzzy description search can never assert.
-    result = query_catalog(keyword="zzz-no-such-capability")
-    assert result["matched"] == 0
-    assert result["tools"] == []
-    # Still tells the caller what does exist, so an empty result is recoverable without a second guess.
-    assert result["domains"]
-
-
-def test_query_catalog_rows_carry_a_one_line_summary_not_the_full_description():
-    rows = query_catalog(domain="volumes")["tools"]
-    assert rows
-    for row in rows:
-        assert row["summary"], f"{row['name']} has no summary"
-        assert "\n" not in row["summary"]
-        # The docstring's first line, not the whole thing: a full definition would be far longer.
-        assert len(row["summary"]) < 200
-
-
-def test_query_catalog_summary_matches_the_docstring_first_line():
-    summary = {row["name"]: row["summary"] for row in query_catalog(domain="volumes")["tools"]}["volume_create"]
-    from docker_mcp.backend.volumes import volume_create
-
-    assert summary == (volume_create.__doc__ or "").strip().splitlines()[0].strip()
-
-
 # ---------- end-to-end registration under the env switches (separate processes) ----------
 
 
 def _registered_names(env_vars: list[str]) -> set[str]:
     """Import the package in a child process with the given env assignments; return the tool names."""
-    code = "import docker_mcp; from docker_mcp.server import mcp; print('\\n'.join(mcp._tool_manager._tools))"
+    code = "import tests.stand_in; from docker_mcp.server import mcp; print('\\n'.join(mcp._tool_manager._tools))"
     result = subprocess.run(  # noqa: S603 — fixed argv, sys.executable, no shell; trusted test input
         [sys.executable, "-c", code],
         capture_output=True,
@@ -805,121 +548,13 @@ def _env_with(assignments: list[str]) -> dict:
     return env
 
 
-def _catalog_in_child(env_vars: list[str]) -> dict:
-    """Run query_catalog() in a child process under the given env switches."""
-    code = "import json, docker_mcp; from docker_mcp.server import query_catalog; print(json.dumps(query_catalog()))"
-    result = subprocess.run(  # noqa: S603 — fixed argv, sys.executable, no shell; trusted test input
-        [sys.executable, "-c", code],
-        capture_output=True,
-        text=True,
-        env=_env_with(env_vars),
-        check=True,
-    )
-    return json.loads(result.stdout)
-
-
-def test_catalog_never_lists_a_tool_the_configuration_dropped():
-    # The catalog reports what registered, so a disabled domain's tools are absent rather than
-    # listed-and-flagged. Advertising a capability the server will refuse leaks its existence.
-    catalog = _catalog_in_child(["DOCKER_MCP_SERVER_DISABLE=scout,swarm"])
-    assert "scout" not in catalog["domains"] and "swarm" not in catalog["domains"]
-    assert not [row for row in catalog["tools"] if row["domain"] in {"scout", "swarm"}]
-    # But the configuration stays auditable in aggregate: the counts say how many are hidden.
-    assert catalog["hidden_by_configuration"]["scout"] > 0
-    assert catalog["hidden_by_configuration"]["swarm"] > 0
-
-
-def test_catalog_excludes_tools_dropped_by_the_read_only_switch():
-    catalog = _catalog_in_child(["DOCKER_MCP_SERVER_READONLY=1"])
-    assert {row["category"] for row in catalog["tools"]} == {"read_only"}
-    assert catalog["switches"]["DOCKER_MCP_SERVER_READONLY"] is True
-
-
-def test_tool_list_survives_every_domain_being_disabled():
-    # It is in _NO_DOMAIN_TOOLS precisely so a client can still ask what is left; a catalog that
-    # disappears exactly when the surface is most reduced would be useless.
-    every_domain = ",".join(sorted({r.domain for r in _tool_registry.values() if r.domain}))
-    names = _registered_names([f"DOCKER_MCP_SERVER_DISABLE={every_domain}"])
-    assert "tool_list" in names
-    # The always-on domains cannot be disabled, so their tools stay too, system_wait included: its
-    # container kind belongs to one of them.
-    always_on = {r.name for r in _tool_registry.values() if r.domain in ALWAYS_ON_DOMAINS}
-    assert names == set(_NO_DOMAIN_TOOLS) | always_on
-
-
-def _in_child(code: str, env_vars: list[str]) -> str:
-    """Run `code` after importing the package, in a child process under the given env switches."""
-    result = subprocess.run(  # noqa: S603 — fixed argv, sys.executable, no shell; trusted test input
-        [sys.executable, "-c", "import json, docker_mcp\n" + code],
-        capture_output=True,
-        text=True,
-        env=_env_with(env_vars),
-        check=True,
-    )
-    return result.stdout
-
-
-def test_system_and_containers_cannot_be_disabled_and_the_catalog_says_they_were_ignored():
+def test_system_and_containers_cannot_be_disabled_and_the_instructions_say_something_is_wrong():
     assert {"system", "containers"} == ALWAYS_ON_DOMAINS
-    always_on = {r.name for r in _tool_registry.values() if r.domain in ALWAYS_ON_DOMAINS}
-    assert {"system_wait", "container_run", "container_logs"} <= always_on
-    assert always_on <= _registered_names(["DOCKER_MCP_SERVER_DISABLE=System,Containers,scout"])
-    catalog = json.loads(
-        _in_child(
-            "from docker_mcp.server import tool_catalog; print(json.dumps(tool_catalog()))",
-            ["DOCKER_MCP_SERVER_DISABLE=System,Containers,scout"],
-        )
-    )
-    assert catalog["ignored_disabled_domains"] == ["containers", "system"]
-    # The effective switch no longer lists it, and it is not mistaken for a typo.
-    assert catalog["switches"]["DOCKER_MCP_SERVER_DISABLE"] == ["scout"]
-    assert catalog["unknown_disabled_domains"] == []
-
-
-def _wait_schema(env_vars: list[str]) -> dict | None:
-    code = (
-        "import asyncio; from docker_mcp.server import mcp\n"
-        "t = {t.name: t for t in asyncio.run(mcp.list_tools())}.get('system_wait')\n"
-        "print(json.dumps(t.input_schema['properties'] if t else None))"
-    )
-    return json.loads(_in_child(code, env_vars))
-
-
-def test_system_wait_offers_only_the_kinds_whose_domain_is_enabled():
-    props = _wait_schema(["DOCKER_MCP_SERVER_DISABLE=stack,registry,nodes"])
-    assert props is not None
-    assert props["kind"]["enum"] == ["container", "service", "compose"]
-    # Conditions that only a disabled kind has are not offered either.
-    for gone in ("converged", "present", "ready", "disconnected"):
-        assert gone not in props["until"]["enum"]
-    assert {"healthy", "log-match", "update-converged", "exited", "removed"} <= set(props["until"]["enum"])
-
-
-def test_system_wait_advertises_nothing_of_a_disabled_kind():
-    code = (
-        "import asyncio; from docker_mcp.server import mcp\n"
-        "t = {t.name: t for t in asyncio.run(mcp.list_tools())}['system_wait']\n"
-        "print(json.dumps({'description': t.description, 'params': list(t.input_schema['properties'])}))"
-    )
-    advertised = json.loads(_in_child(code, ["DOCKER_MCP_SERVER_DISABLE=registry,stack"]))
-    description = advertised["description"]
-    for gone in ("registry_tag", "username", "password", "limit", "REGISTRY"):
-        assert gone not in description, gone
-    # Checked by kind, not by a literal line: a kind's line can be reworded, and must still go with its kind.
-    lines = description.splitlines()
-    assert not [line for line in lines if re.match(r"\s*- (stack|registry_tag)\b", line)]
-    summary = lines[0]
-    assert summary.startswith("Wait until a container exits or is healthy")
-    assert "stack" not in summary and "registry" not in summary
-    assert not {"username", "password", "limit"} & set(advertised["params"])
-    assert {"pattern", "regex", "replicas", "services"} <= set(advertised["params"])
-
-
-def test_system_wait_keeps_the_container_kind_whatever_else_is_disabled():
-    # `containers` cannot be disabled, so the wait always has the kind a compose or stack container needs.
-    props = _wait_schema(["DOCKER_MCP_SERVER_DISABLE=containers,services,nodes,stack,compose,registry"])
-    assert props is not None
-    assert props["kind"].get("const", props["kind"].get("enum")) in ("container", ["container"])
+    env = ["DOCKER_MCP_SERVER_DISABLE=System,Containers,scout"]
+    names = _registered_names(env)
+    assert _names_by_domain("system", "containers") <= names
+    assert not _names_by_domain("scout") & names
+    assert "configuration has warnings" in _live_instructions(env)
 
 
 def _names_by_category(*categories: ToolCategory) -> set[str]:
@@ -964,14 +599,6 @@ def test_disable_env_drops_whole_domains_end_to_end():
     assert names == set(TOOL_CATEGORIES) - dropped
 
 
-def test_disable_env_cannot_drop_a_no_domain_tool_end_to_end():
-    # docs_lookup has no domain at all — not even an (obviously wrong) attempt to disable it by
-    # its own name, or every real domain at once, removes it.
-    assert "docs_lookup" in _registered_names(["DOCKER_MCP_SERVER_DISABLE=docs"])
-    all_domains = ",".join(sorted({rec.domain for rec in _tool_registry.values() if rec.domain is not None}))
-    assert "docs_lookup" in _registered_names([f"DOCKER_MCP_SERVER_DISABLE={all_domains}"])
-
-
 def test_disable_env_normalizes_whitespace_and_case_end_to_end():
     names = _registered_names(["DOCKER_MCP_SERVER_DISABLE= Compose , SCOUT "])
     assert names == set(TOOL_CATEGORIES) - _names_by_domain("compose", "scout")
@@ -985,7 +612,7 @@ def test_disable_env_combines_with_readonly_end_to_end():
 
 
 def test_unknown_disabled_domain_is_a_no_op_end_to_end():
-    # A typo'd domain disables nothing (and is surfaced via the catalog's unknown_disabled_domains).
+    # A typo'd domain disables nothing; disable_switch_warnings() reports it.
     assert _registered_names(["DOCKER_MCP_SERVER_DISABLE=swrm"]) == set(TOOL_CATEGORIES)
 
 
@@ -1010,78 +637,22 @@ def test_instructions_drop_cli_and_swarm_guidance_when_those_domains_are_absent(
     # so it appears exactly where a domain that needs it registered — and nowhere else.
     swarm = build_instructions(registered_domains={"secrets", "containers"})
     assert "manager node only" in swarm
-    # Any wording, not just the one that was removed: the requirement belongs on each domain's blurb,
-    # and a caveat repeating it is a sixth copy of what five lines already say.
-    lines = swarm.splitlines()
-    caveats = [line for line in lines[lines.index("Picking the right tool:") + 1 :] if line.startswith("- ")]
-    assert not [line for line in caveats if "manager node" in line], (
-        f"the manager-node requirement is restated as a caveat: {caveats}"
-    )
+    assert "Picking the right tool:" not in swarm, "a caveat would repeat what the domain's own line says"
     # The caveat no longer re-lists the CLI domains: each one is already marked in its own blurb.
     text = build_instructions(registered_domains={"compose", "buildx"})
     assert "CLI-backed domains (marked above)" in text
     assert "scout" not in text
 
 
-def test_every_tool_named_in_the_router_is_registered():
-    """A backticked tool name in the always-resident router resolves to a tool that exists.
-
-    The router is the only description of this server a lazy-loading client sees by default, so a
-    name that went stale there sends every such client after something uncallable - and unlike a
-    docstring, nothing else in the surface repeats the claim where a reader might notice the
-    mismatch. A rename is the way this breaks: the tool moves, the router does not.
-
-    Parameter names are backticked here too and are not tools, so they are named explicitly rather
-    than pattern-matched away. The second assertion keeps that list honest: if one of them ever
-    becomes a real tool name, the exemption stops being silent.
-    """
-    not_tools = {"dest_path", "extra_kwargs"}  # parameters the router names, not tools
-    named = {
-        token
-        for token in re.findall(r"`([a-z][a-z0-9_]*)`", build_instructions())
-        if "_" in token and token not in not_tools
-    }
-
-    assert named, "no tool names found in the router - the extraction pattern has probably rotted"
-    # The router writes one shorthand that is not a tool: `list_*(managed_only=True)`. It is excluded
-    # because the pattern requires a closing backtick straight after the identifier, which a wildcard
-    # does not give it - implicit enough to be worth pinning, so loosening the pattern fails here
-    # rather than turning the shorthand into a phantom tool name.
-    assert "list_" not in named and "list" not in named
-    missing = sorted(name for name in named if name not in TOOL_CATEGORIES)
-    assert not missing, f"the router names tools that are not registered: {missing}"
-    overlap = sorted(name for name in not_tools if name in TOOL_CATEGORIES)
-    assert not overlap, f"these are exempted as parameters but are now registered tools: {overlap}"
-
-
-def test_the_router_names_the_two_domainless_entry_points():
-    """`tool_list` and `docs_lookup` are reachable from the router, by the occasion that needs them.
-
-    Both exist for clients that cannot read resources, and both belong to no domain, so nothing in
-    the domain list points at them. If the router omits them a lazy client never learns they exist -
-    which is what happened to `docs_lookup`, present but framed as a fallback "if your client can't
-    read resources", telling a client that could read them to skip it.
-    """
-    text = build_instructions()
-    for tool in ("tool_list", "docs_lookup"):
-        assert f"`{tool}`" in text, f"{tool} is unreachable from the router"
-    # Named by the occasion that should trigger them, not by the reason they were added.
-    assert "if your client can't read resources" not in text
-    assert "if that misses, call `tool_list`" in text
-    assert "`docs_lookup` before guessing" in text
-
-
-def test_instructions_put_finding_a_tool_first_and_the_caveats_last():
+def test_instructions_put_the_domains_first_and_the_caveats_last():
     """Ordered by what is worst to lose, because a client may cut the text short without saying so.
 
-    How to find a tool when the client's search misses is the one thing an agent cannot work out for
-    itself, so it leads; the domain words come next, and the caveats last.
+    The domain words are what a tool search needs, so they lead, and the caveats come last.
     """
     text = build_instructions()
-    finder = text.index("if that misses, call `tool_list`")
     domains = text.index("Domains (and the words that find them):")
     caveats = text.index("Picking the right tool:")
-    assert finder < domains < caveats
+    assert domains < caveats
 
 
 def test_multi_host_caveat_leads_the_caveats_end_to_end():
@@ -1111,7 +682,7 @@ def test_instructions_fit_claude_codes_cut_off_at_their_longest_end_to_end():
     ).rstrip("\n")
     assert "Multiple hosts are configured" in text, "the longest rendering must include the host caveat"
     assert "[REDACTED:...]" in text, "the longest rendering must include the redaction caveat"
-    assert "Server configuration warnings" in text, "the longest rendering must include the warning"
+    assert "configuration has warnings" in text, "the longest rendering must include the warning"
     units = len(text.encode("utf-16-le")) // 2
     assert units <= INSTRUCTIONS_CHAR_LIMIT, f"instructions are {units} UTF-16 units, over {INSTRUCTIONS_CHAR_LIMIT}"
 
@@ -1243,7 +814,7 @@ def test_instructions_default_to_the_live_registered_surface():
 def _live_instructions(env_vars: list[str]) -> str:
     """Import the package in a child process with the given env and return the server's `instructions`
     string the client would actually receive (built by finalize_instructions() at import)."""
-    code = "import docker_mcp; print(docker_mcp.mcp.instructions)"
+    code = "import docker_mcp, tests.stand_in; print(docker_mcp.mcp.instructions)"
     result = subprocess.run(  # noqa: S603 — fixed argv, sys.executable, no shell; trusted test input
         [sys.executable, "-c", code],
         capture_output=True,
@@ -1542,27 +1113,8 @@ def test_every_prompt_recorded_in_registry():
     assert any(r.multi_host and not r.registered for r in _prompt_registry.values())  # the gate works
 
 
-def test_scout_prompts_are_tagged_scout():
-    scout = {name for name, r in _prompt_registry.items() if r.domain == "scout"}
-    assert {"audit_image_cves", "compare_image_versions", "recommend_base_image"} <= scout
-
-
-def test_general_prompts_have_no_domain():
-    # Cross-domain / advisory prompts are domain=None so they always register.
-    assert _prompt_registry["lookup_docker_docs"].domain is None
-    assert _prompt_registry["investigate_disk_usage"].domain is None
-
-
-def test_tool_catalog_includes_prompts_and_doc_sections():
-    catalog = tool_catalog()
-    assert {p["name"] for p in catalog["prompts"]} == set(_prompt_registry)
-    # No switches in this process, so everything registers except the multi-host-gated prompts.
-    assert all(p["registered"] for p in catalog["prompts"] if not p["multi_host"])
-    assert catalog["disabled_doc_sections"] == []
-
-
 def _registered_prompt_names(env_vars: list[str]) -> set[str]:
-    code = "import docker_mcp; from docker_mcp.server import mcp; print('\\n'.join(mcp._prompt_manager._prompts))"
+    code = "import tests.stand_in; from docker_mcp.server import mcp; print('\\n'.join(mcp._prompt_manager._prompts))"
     result = subprocess.run(  # noqa: S603 — fixed argv, sys.executable, no shell; trusted test input
         [sys.executable, "-c", code],
         capture_output=True,
@@ -1595,25 +1147,7 @@ def test_disable_env_drops_matching_prompts_end_to_end():
 def test_disable_env_keeps_general_prompts_end_to_end():
     # General (domain=None) prompts survive even when several domains are disabled.
     names = _registered_prompt_names(["DOCKER_MCP_SERVER_DISABLE=scout,buildx,compose,swarm"])
-    assert "lookup_docker_docs" in names
-    assert "investigate_disk_usage" in names
-
-
-def test_disable_env_reports_hidden_doc_sections_in_catalog_end_to_end():
-    code = (
-        "import json, docker_mcp; from docker_mcp.server import tool_catalog; "
-        "print(json.dumps(tool_catalog()['disabled_doc_sections']))"
-    )
-    result = subprocess.run(  # noqa: S603 — fixed argv, sys.executable, no shell; trusted test input
-        [sys.executable, "-c", code],
-        capture_output=True,
-        text=True,
-        env=_env_with(["DOCKER_MCP_SERVER_DISABLE=scout"]),
-        check=True,
-    )
-    import json
-
-    assert json.loads(result.stdout) == ["scout", "scout-cli"]
+    assert "stand_in_general" in names
 
 
 # ---------- slice 4: host threaded through tools; end-to-end schema + routing ----------
@@ -1622,7 +1156,7 @@ def test_disable_env_reports_hidden_doc_sections_in_catalog_end_to_end():
 def _tool_schema_in(env_vars: list[str], tool_name: str) -> dict:
     """Import the package in a child process with the given env; return one tool's advertised schema."""
     code = (
-        "import json, docker_mcp; from docker_mcp.server import mcp; "
+        "import json, docker_mcp, tests.stand_in; from docker_mcp.server import mcp; "
         f"print(json.dumps(mcp._tool_manager.get_tool({tool_name!r}).parameters))"
     )
     result = subprocess.run(  # noqa: S603 — fixed argv, sys.executable, no shell; trusted test input
@@ -1663,9 +1197,9 @@ def test_single_read_only_host_refuses_write_end_to_end():
     # Proves the guard is actually wrapped onto write tools at import time for a single (ro) host.
     code = (
         "from docker_mcp.exceptions import HostGuardError\n"
-        "from docker_mcp.tools.v2 import containers\n"
+        "from tests.stand_in import TOOLS\n"
         "try:\n"
-        "    containers.container_stop('x')\n"
+        "    TOOLS['container_stop']('x')\n"
         "    print('NOGUARD')\n"
         "except HostGuardError as e:\n"
         "    print('REFUSED' if 'read-only' in str(e) else 'OTHER')\n"
@@ -1681,9 +1215,9 @@ def test_single_non_destructive_host_refuses_destructive_write_end_to_end():
     # Proves the guard is actually wrapped onto destructive tools at import time for a single (nd) host.
     code = (
         "from docker_mcp.exceptions import HostGuardError\n"
-        "from docker_mcp.tools.v2 import containers\n"
+        "from tests.stand_in import TOOLS\n"
         "try:\n"
-        "    containers.container_remove('x')\n"
+        "    TOOLS['container_remove']('x')\n"
         "    print('NOGUARD')\n"
         "except HostGuardError as e:\n"
         "    print('REFUSED' if 'non-destructive' in str(e) else 'OTHER')\n"
@@ -1696,7 +1230,7 @@ def test_single_non_destructive_host_refuses_destructive_write_end_to_end():
 
 
 def test_multi_host_router_caveat_present_end_to_end():
-    code = "import docker_mcp; print(docker_mcp.mcp.instructions)"
+    code = "import docker_mcp, tests.stand_in; print(docker_mcp.mcp.instructions)"
     env = _env_with(["DOCKER_MCP_SERVER_HOSTS=local=ssh://a, prod=ssh://b(ro)"])
     out = subprocess.run(  # noqa: S603
         [sys.executable, "-c", code], capture_output=True, text=True, env=env, check=True
@@ -1706,7 +1240,7 @@ def test_multi_host_router_caveat_present_end_to_end():
 
 
 def test_multi_host_router_caveat_mentions_non_destructive_end_to_end():
-    code = "import docker_mcp; print(docker_mcp.mcp.instructions)"
+    code = "import docker_mcp, tests.stand_in; print(docker_mcp.mcp.instructions)"
     env = _env_with(["DOCKER_MCP_SERVER_HOSTS=local=ssh://a, prod=ssh://b(nd)"])
     out = subprocess.run(  # noqa: S603
         [sys.executable, "-c", code], capture_output=True, text=True, env=env, check=True
@@ -1765,7 +1299,7 @@ def _call_tool_in_child(hosts: str, tool: str, arguments: dict) -> str:
     code = (
         "import anyio, json\n"
         "from docker_mcp.server import mcp\n"
-        "import docker_mcp\n"
+        "import docker_mcp, tests.stand_in\n"
         "try:\n"
         f"    anyio.run(mcp.call_tool, {tool!r}, {arguments!r})\n"
         "    print('NORAISE|')\n"
@@ -2122,13 +1656,13 @@ def test_every_registered_tool_and_resource_is_classified_for_redaction():
         assert scope is not None, f"resource {uri} is not wrapped for redaction"
         if "{host}" in uri:
             assert scope is wire.Scope.HOST_ARGUMENT, uri
-        elif uri.startswith(("docker-logs:", "docker-stats:", "service-logs:", "service-tasks:")):
-            assert scope is wire.Scope.DEFAULT_HOST, uri
+        else:
+            assert scope in (wire.Scope.DEFAULT_HOST, wire.Scope.NO_DAEMON), uri
 
 
 def test_under_global_redaction_the_byte_tools_are_not_offered():
     code = (
-        "import asyncio, docker_mcp; from docker_mcp.server import mcp; "
+        "import asyncio, docker_mcp, tests.stand_in; from docker_mcp.server import mcp; "
         "print('container_archive_get' in {t.name for t in asyncio.run(mcp.list_tools())})"
     )
 
@@ -2145,7 +1679,7 @@ def test_under_global_redaction_the_byte_tools_are_not_offered():
 def test_the_resource_guard_is_reading_a_full_surface():
     """As above: "no bad entries found" is also what an empty registry says."""
     registry = mcp._resource_manager
-    assert len(registry._resources) >= 3, f"enumerated only {len(registry._resources)} static resources"
+    assert len(registry._resources) >= 1, f"enumerated only {len(registry._resources)} static resources"
     assert len(registry._templates) >= 1, f"enumerated only {len(registry._templates)} templates"
     assert all(callable(getattr(r, "fn", None)) for r in registry._resources.values()), "Resource.fn moved"
     assert all(callable(getattr(t, "fn", None)) for t in registry._templates.values()), "ResourceTemplate.fn moved"
@@ -2184,9 +1718,8 @@ def test_the_docstring_exemption_names_the_decorators_in_use() -> None:
 
     pyproject.toml exempts by fully-qualified decorator path, and a path goes stale silently:
     move or rename `tool` and every advertised description falls under D417 with nothing saying
-    so. Asserts both directions, plus a floor so a scan finding nothing cannot pass.
+    so.
     """
-    import ast
     import tomllib
 
     root = Path(__file__).resolve().parent.parent
@@ -2195,23 +1728,7 @@ def test_the_docstring_exemption_names_the_decorators_in_use() -> None:
     # ruff matches the fully-qualified path; the call site uses the bare name it imported.
     bare = {path.rsplit(".", 1)[-1] for path in exempt}
 
-    used: set[str] = set()
-    # The whole package, not just tools/. A registration added anywhere else would otherwise
-    # drift out of the exemption with nothing saying so - which is the failure this test is for.
-    for module in sorted((root / "docker_mcp").rglob("*.py")):
-        tree = ast.parse(module.read_text(encoding="utf-8"))
-        for node in ast.walk(tree):
-            if not isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef):
-                continue
-            for decorator in node.decorator_list:
-                source = ast.unparse(decorator)
-                name = source.split("(")[0].split(".")[-1].lstrip("@")
-                if name in {"tool", "prompt", "resource"}:
-                    used.add(name)
-
-    assert len(used) >= 3, f"only found {sorted(used)} in use, so this check is not seeing the surface"
-    schema_carrying = {"tool"} & used
-    missing = sorted(schema_carrying - bare)
+    missing = sorted({"tool"} - bare)
     assert not missing, (
         f"pyproject.toml's ignore-decorators does not cover {missing}, so those advertised "
         f"docstrings would fall under the docstring convention. It names {sorted(bare)}."
@@ -2258,21 +1775,27 @@ def test_disable_switch_warnings_are_empty_for_a_sound_switch(monkeypatch):
     assert _warnings(monkeypatch, {"scout", "swarm"}) == []
 
 
+def test_the_server_does_not_call_a_domain_without_tools_a_typo():
+    # In a child without the stand-in, where a domain may have no tool yet.  The no-scout image sets this switch.
+    code = "import docker_mcp; from docker_mcp.server import configuration_warnings as w; print(w())"
+    env = {k: v for k, v in os.environ.items() if not k.startswith("DOCKER_MCP_SERVER_")}
+    for value, expected in (("scout", False), ("swram", True)):
+        child = subprocess.run(  # noqa: S603 - our own interpreter and a fixed script
+            [sys.executable, "-c", code],
+            capture_output=True,
+            text=True,
+            timeout=60,
+            env={**env, "DOCKER_MCP_SERVER_DISABLE": value},
+        )
+        assert child.returncode == 0, child.stderr
+        assert ("matches no domain" in child.stdout) is expected, (value, child.stdout)
+
+
 def test_disable_switch_warnings_name_an_unknown_domain(monkeypatch):
     assert _warnings(monkeypatch, {"swram", "scout"}) == [
         "DOCKER_MCP_SERVER_DISABLE names 'swram', which matches no domain, so nothing was disabled for it "
-        "(a typo?); the README and `tool_list` list the domains."
+        "(a typo?); the README lists the domains."
     ]
-
-
-def test_the_catalog_and_the_warnings_agree_on_what_is_unknown(monkeypatch):
-    # One derivation feeds both, so a name the catalog calls unknown is one the warning names, and no other.
-    import docker_mcp.server as server
-
-    monkeypatch.setattr(server, "DISABLED_DOMAINS", frozenset({"swram", "scout", "plugns"}))
-    assert server.tool_catalog()["unknown_disabled_domains"] == ["plugns", "swram"]
-    [warning] = server.disable_switch_warnings()
-    assert warning.startswith("DOCKER_MCP_SERVER_DISABLE names 'plugns', 'swram', which match no domain")
 
 
 def test_disable_switch_warnings_agree_in_number_and_cap_what_they_quote(monkeypatch):
@@ -2301,9 +1824,9 @@ def test_disable_switch_warnings_name_an_always_on_domain_and_the_alternative(mo
 def test_instructions_point_the_agent_at_a_misconfigured_switch_first(monkeypatch):
     monkeypatch.setattr("docker_mcp.server.configuration_warnings", lambda: ["anything"])
     lines = build_instructions().splitlines()
-    assert lines[2] == "Server configuration warnings: see `tool_list`, tell the user."
+    assert lines[2] == "The server's configuration has warnings, in its startup log: tell the user."
     monkeypatch.setattr("docker_mcp.server.configuration_warnings", lambda: [])
-    assert "configuration warnings" not in build_instructions()
+    assert "configuration has warnings" not in build_instructions()
 
 
 def test_configuration_warnings_carry_the_disable_switch_then_redaction_judged_against_readonly(monkeypatch):
@@ -2319,29 +1842,11 @@ def test_configuration_warnings_carry_the_disable_switch_then_redaction_judged_a
     assert judged == [True]
 
 
-def test_tool_list_and_the_instructions_carry_the_redaction_warnings_end_to_end():
-    catalog = _catalog_in_child(["DOCKER_MCP_SERVER_HOSTS=dev=local, prod=ssh://ops@prod.invalid(redact)"])
-    assert [w.split(":", 1)[0] for w in catalog["configuration_warnings"]] == [
-        "host 'prod' is redacted without ro or DOCKER_MCP_SERVER_READONLY",
-    ]
-    text = _live_instructions(["DOCKER_MCP_SERVER_HOSTS=dev=local, prod=ssh://ops@prod.invalid(redact)"])
-    assert "Server configuration warnings: see `tool_list`, tell the user." in text
-
-
-def test_the_instructions_point_to_host_list_for_redaction_only_while_it_is_on():
+def test_the_instructions_explain_markers_only_while_redaction_is_on():
     redacted = _live_instructions(["DOCKER_MCP_SERVER_HOSTS=dev=local, prod=ssh://ops@prod.invalid(ro,redact)"])
-    assert "Credentials show as `[REDACTED:...]`; see `host_list`." in redacted
-    assert "Server configuration warnings" not in redacted
+    assert "Credentials show as `[REDACTED:...]`." in redacted
+    assert "configuration has warnings" not in redacted
     assert "[REDACTED:" not in _live_instructions([])
-
-
-def test_tool_list_carries_the_disable_switch_warnings_end_to_end():
-    catalog = _catalog_in_child(["DOCKER_MCP_SERVER_DISABLE=swram,system"])
-    assert [w.split(",", 1)[0] for w in catalog["configuration_warnings"]] == [
-        "DOCKER_MCP_SERVER_DISABLE names 'swram'",
-        "DOCKER_MCP_SERVER_DISABLE names 'system'",
-    ]
-    assert _catalog_in_child([])["configuration_warnings"] == []
 
 
 def test_a_connection_control_tool_still_works_on_a_redacted_host_whose_harvest_would_fail(monkeypatch):

@@ -192,7 +192,7 @@ def container_run(  # noqa: DOC101,DOC103,DOC501,DOC503
             )
     # Stamped after extra_kwargs, matching container_create/service_create. Stamping before the
     # update let extra_kwargs={"labels": ...} replace the whole dict and drop the managed labels,
-    # which silently hid the container from managed_only listings and prune_managed. A caller still
+    # which silently hid the container from managed_only listings. A caller still
     # wins on an individual key collision, which is the documented behaviour of with_provenance.
     provenance = with_provenance(kwargs.get("labels"), "container_run")
     if provenance is not None:
@@ -786,9 +786,9 @@ def container_stats(id_or_name: str, one_shot: bool = False, host: str | None = 
     return cast(dict, container.stats(stream=False, **extra))
 
 
-# --- shared read helpers, also used by the docker-logs:// / docker-stats:// resources in resources.py ---
+# --- bounded reads for a caller that wants a summary; nothing calls these two until a 3.0 tool does ---
 
-# Default line cap for a one-shot log read so a resource read can't flood the agent's context.
+# Default line cap for a one-shot log read so it can't flood the agent's context.
 _LOG_TAIL_LINES = 200
 
 
@@ -882,8 +882,7 @@ def _read_stats_summary(id_or_name: str, host: str | None = None) -> dict:
     """Return a computed resource-usage summary for a running container.
 
     Raises ToolInputError if the container isn't running - there is no live cgroup to sample on a
-    stopped container, so the `docker-stats://` resource surfaces a clean message instead of a raw
-    daemon error.
+    stopped container, so the caller gets a clean message instead of a raw daemon error.
 
     Args:
         id_or_name: the container to sample

@@ -760,9 +760,10 @@ def system_events(  # noqa: DOC101,DOC103
 # --- system_wait: one wait for everything worth waiting for ---------------------------------------
 #
 # Each kind is answered by a helper in the module of the domain it belongs to, imported when called:
-# those modules import `_get_client` from here, so importing them at the top would be circular. A kind
-# is offered only while its domain is enabled, so `kind` and `until` are built from the enabled set at
-# import: a disabled domain's waits are never advertised, rather than advertised and refused (SU.8.1).
+# those modules import `_get_client` from here, so importing them at the top would be circular. `WaitKind`
+# and `WaitUntil` spell out what `_WAIT_KINDS` holds, since a type cannot be built from it; a test keeps them
+# equal. The domain beside each kind is for the tool that offers these waits: it must leave out the kinds of a
+# disabled domain, rather than advertise and refuse them.
 WaitKind = Literal["container", "service", "node", "stack", "compose", "registry_tag"]
 WaitUntil = Literal[
     "not-running",

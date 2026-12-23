@@ -12,7 +12,7 @@ import tomllib
 from pathlib import Path
 from urllib.parse import urlparse
 
-from docker_mcp.tools.resources import DOCKER_DOCS_BASE_URL, EXTERNAL_SECTIONS
+from docker_mcp.backend.docs import DOCKER_DOCS_BASE_URL, EXTERNAL_SECTIONS
 from tests.conftest import repository_files
 
 _ROOT = Path(__file__).resolve().parent.parent

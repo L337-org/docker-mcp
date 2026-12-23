@@ -108,7 +108,7 @@ def _decorator_names(node):
 
 
 def _is_tool(node):
-    """Whether a definition is a registered MCP tool.
+    """Whether a definition is a registered MCP tool, or a back-end operation one can be made from.
 
     Args:
         node: the function or method

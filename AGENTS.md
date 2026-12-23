@@ -30,6 +30,7 @@ Read the linked file before judging a substantive change to that area.
 
 | Area | Read | Watch for |
 |---|---|---|
+| `docker_mcp/backend/` | [architecture/server.md](architecture/server.md) | an import of `docker_mcp.server`, `docker_mcp.tools` or `mcp`; an operation with no `TOOL_CATEGORIES` entry |
 | `server.py`, `docker_mcp/tools/` | [architecture/server.md](architecture/server.md) | `_slim_schema` or `_apply_host_schema` changing validation rather than display; a disabled capability registered-then-refusing instead of absent |
 | `_hosts.py`, host selection | [architecture/hosts.md](architecture/hosts.md) | `use_context=False` dropped; `system_reconnect` gaining the ability to retarget an arbitrary URL; a write path that no longer requires an explicit `host` in multi-host mode |
 | `docker_mcp/redaction/`, the `redact` host option | [architecture/redaction.md](architecture/redaction.md) | `Host.redact` read directly instead of `settings.redacts` / `settings.host_redacted` (misses the global switch); a malformed setting accepted rather than failing at startup; a setting's error message repeating the value it was given |
@@ -108,6 +109,7 @@ uv run pre-commit install
 # structured form). Self-contained: pins its own tiktoken, installs the working tree editable.
 # --work also measures what each task's calls return, which the per-task table and summary ratios
 # need; it starts and removes a throwaway privileged dind daemon, so it needs Docker.
+# Run it from the 2.3.1 tag: the document describes 2.x, and this script needs that version's tools.
 uv run scripts/measure-comparison-figures.py --work
 
 # Regenerate the measured figures REDACTION.md quotes: what redaction catches and misses (sweep) and
@@ -208,8 +210,7 @@ discovery layers. Four cleanup rounds have chased the same failure.
   option on an action tool: action tools return once their work is started. The exceptions are
   `container_exec` and `container_run(timeout_seconds=...)`: both serve running something quick and getting
   the answer straight back, which would otherwise take several calls. Both are bounded; see
-  [architecture/server.md](architecture/server.md#waiting). `kind`/`until` are built from the
-  enabled domains at import, so a disabled domain's waits are not offered. Its `target` parameter is a
+  [architecture/server.md](architecture/server.md#waiting). Its `target` parameter is a
   deliberate exception to the identifier spellings above, because one argument names a container, service,
   node, stack, compose project or `repository:tag`. `system` and `containers` cannot be disabled
   (`ALWAYS_ON_DOMAINS` in `server.py`); naming either in `DOCKER_MCP_SERVER_DISABLE` is reported as ignored,
@@ -264,7 +265,7 @@ discovery layers. Four cleanup rounds have chased the same failure.
 
 ## Provenance labels
 
-Resources this server **creates** are stamped with `docker-mcp-server.*` provenance labels (`.managed=true`, `.version`, `.tool`, `.created`) via `docker_mcp/backend/_labels.py`, so the agent/operator can later enumerate that footprint — the `managed_only=True` arg on `container_list` / `network_list` / `volume_list` / `service_list`, or `--filter label=docker-mcp-server.managed=true`. The `prune_managed` prompt tears down only the managed footprint. Stamping is **on by default** and additive (a caller-supplied label always wins on a key collision); `DOCKER_MCP_SERVER_NO_LABELS=1` turns it off. The prefix is the bare project name (deliberately not reverse-DNS) and is a single constant in `_labels.py`.
+Resources this server **creates** are stamped with `docker-mcp-server.*` provenance labels (`.managed=true`, `.version`, `.tool`, `.created`) via `docker_mcp/backend/_labels.py`, so the agent/operator can later enumerate that footprint — the `managed_only=True` arg on `container_list` / `network_list` / `volume_list` / `service_list`, or `--filter label=docker-mcp-server.managed=true`. Stamping is **on by default** and additive (a caller-supplied label always wins on a key collision); `DOCKER_MCP_SERVER_NO_LABELS=1` turns it off. The prefix is the bare project name (deliberately not reverse-DNS) and is a single constant in `_labels.py`.
 
 When adding a new create tool that accepts a `labels` dict, route it through `_labels.py:with_provenance(labels, "<tool_name>")` (it accepts the dict/list/None shapes the SDK accepts and returns `None` — feed it through `drop_none` — when stamping is off and the caller passed nothing). The seven stamped creators today are `container_run`, `container_create`, `network_create`, `volume_create`, `service_create` (service-level `labels` only, not `container_labels`), `config_create`, `secret_create`. **Image builds are intentionally NOT stamped** — a build label changes the resulting image digest. Compose/stack containers (created via CLI shell-out) are also unstamped. The rule is conditional on the tool *accepting a `labels` dict*: a creator with nowhere to put a label is an expected exception, not an oversight, and should say so in its docstring. New `managed_only`-style label filters go through `_labels.py:managed_filter`.
 
@@ -322,8 +323,7 @@ and no obvious symptom.
   re-propose it.
 - **A new create tool that accepts a `labels` dict must route it through
   `_labels.py:with_provenance(labels, "<tool_name>")`.** Missing it makes the resource invisible to
-  `managed_only=True` and to the `prune_managed` teardown, which then reports a clean daemon while
-  resources remain. A creator with nowhere to put a label is an expected exception and should say so
+  `managed_only=True`, which then reports a clean daemon while resources remain. A creator with nowhere to put a label is an expected exception and should say so
   in its docstring.
 - **The agent skill's provenance label is `l337-docker-skill.*`, lowercase, and never the server's
   `docker-mcp-server.*`.** Docker label keys are case-sensitive, so a mixed-case key published in one
@@ -449,9 +449,8 @@ re-proposes these; it has no memory of last time.
   - **"Behavioral Transparency"** in `architecture/tool-descriptions.md` - one of Glama's own rubric
     dimension names, quoted verbatim. Renaming an external rubric's dimension misnames it. Labelled
     at the line.
-  - **"catalog"** wherever it names the `tool_catalog()` function, the `docker-mcp://tool-catalog`
-    resource, or the OCI `_catalog` endpoint. Spelling the prose "catalogue" would disagree with the
-    identifier it refers to.
+  - **"catalog"** wherever it names the OCI `_catalog` endpoint. Spelling the prose "catalogue" would
+    disagree with the identifier it refers to.
   - **"dialog"** for a UI dialog box, which is the standard technical term in British usage too.
 
 ## Docstrings
@@ -477,9 +476,8 @@ moves. If a resource trips a `DOC` code, mark the definition rather than answeri
 docstring: a `Raises:` block added to one put the surface 109 bytes over
 `tests/test_surface_budget.py`.
 
-**`ignore-decorators` matches decorator syntax only.** `docker_mcp/tools/resources.py` registers
-several resources as `resource(...)(fn)`, which is invisible to it and to the test - so a tool or
-prompt registered that way would silently lose its exemption.
+**`ignore-decorators` matches decorator syntax only.** A tool registered as `tool()(fn)` is invisible to
+it, so back-end functions that hold a tool's description are exempted by path in `pyproject.toml`.
 
 DOC501/DOC502/DOC503 markers are a decision, not a backlog. Where a marker sits on an advertised
 docstring the omission is deliberate, because a `Raises:` section is wire cost every client pays -

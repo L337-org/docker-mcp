@@ -188,7 +188,7 @@ def redact_for_host(value: Any, host: str | None) -> Any:
     Returns:
         Any: a copy with credentials replaced by markers on a redacted host, else the value itself
     """
-    # Imported here: docker_mcp.redaction.wire imports the tools package through the server.
+    # Imported here: docker_mcp.redaction imports the back end, so at the top this could be circular.
     from docker_mcp.redaction import settings
     from docker_mcp.redaction.wire import REDACTOR
 

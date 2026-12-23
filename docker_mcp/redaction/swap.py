@@ -224,7 +224,7 @@ ENVIRONMENT_ARGUMENTS = frozenset({"env", "vars"})
 
 def _env_name_travels_by_environment(name: Any) -> bool:
     # The same test `_cli.values_by_name` applies when it decides between `--env NAME` and `--env NAME=VALUE`.
-    # Imported here: docker_mcp.tools imports docker_mcp.server, which imports this package.
+    # Imported here: the back end imports this package, so at the top this could be circular.
     from docker_mcp.backend._cli import is_reserved_env_name
     from docker_mcp.backend._ssh_proxy import is_shell_assignable
 

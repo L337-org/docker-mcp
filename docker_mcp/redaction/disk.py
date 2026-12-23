@@ -287,7 +287,7 @@ def _file_entries(item: _Input) -> Iterator[Path]:
         yield item.path
         return
     if item.build_context:
-        # Imported here: docker_mcp.tools imports docker_mcp.server, which imports this package.  The
+        # Imported here: the back end imports this package, so at the top this could be circular.  The
         # same helpers the SSH fallback stages a context with, so what is searched is what is sent.
         from docker.utils.build import exclude_paths
 

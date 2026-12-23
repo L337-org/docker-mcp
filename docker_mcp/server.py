@@ -1,4 +1,4 @@
-"""The MCP server itself: the registration decorators, the tool catalog and the shared plumbing.
+"""The MCP server itself: the registration decorators and the shared plumbing.
 
 `tool`, `prompt` and `resource` here are what every module in `tools/` decorates with, and what
 `pyproject.toml`'s ruff `ignore-decorators` names - an advertised docstring is governed by the
@@ -53,10 +53,10 @@ class ToolCategory(Enum):
     DESTRUCTIVE = "destructive"  # removes/destroys data, kills a process, or prunes
 
 
-# Central classification of every @tool. Auditable in one place and consumed by both the
-# read-only env switches (what to register) and the ToolAnnotations we attach. Adding a tool
-# without an entry here makes `tests/test_server.py::test_every_registered_tool_is_classified`
-# fail, so the taxonomy can't silently drift.
+# What every back-end operation does to state, by function name.  Auditable in one place, and consumed by
+# the read-only env switches (what to register), the host guard and the ToolAnnotations a tool is given.
+# tests/test_server.py holds it to the back end in both directions, so an operation cannot be added
+# unclassified or leave a stale entry behind, and fails any registered tool with no entry.
 TOOL_CATEGORIES: dict[str, ToolCategory] = {
     # system
     "system_ping": ToolCategory.READ_ONLY,
@@ -65,7 +65,6 @@ TOOL_CATEGORIES: dict[str, ToolCategory] = {
     "system_df": ToolCategory.READ_ONLY,
     "system_events": ToolCategory.READ_ONLY,
     "system_wait": ToolCategory.READ_ONLY,
-    "host_list": ToolCategory.READ_ONLY,
     "system_login": ToolCategory.MUTATING,
     "system_logout": ToolCategory.MUTATING,
     "system_close": ToolCategory.MUTATING,
@@ -227,9 +226,6 @@ TOOL_CATEGORIES: dict[str, ToolCategory] = {
     "hub_tags": ToolCategory.READ_ONLY,
     "hub_repo_info": ToolCategory.READ_ONLY,
     "hub_rate_limit": ToolCategory.READ_ONLY,
-    # docs and catalog (no domain - always registered, see _NO_DOMAIN_TOOLS)
-    "docs_lookup": ToolCategory.READ_ONLY,
-    "tool_list": ToolCategory.READ_ONLY,
 }
 
 # Destructive tools whose effect is idempotent - re-running has no additional effect (the targets
@@ -274,8 +270,7 @@ def _parse_domains(value: str | None) -> frozenset[str]:
 #   DOCKER_MCP_SERVER_DISABLE=swarm,plugins - skip every tool whose domain is listed, regardless of category.
 # A tool's domain is the module that defines its function (e.g. containers, compose, scout), so a
 # user who never touches swarm can drop the whole swarm/services/nodes/configs/secrets surface from the
-# tool list the client has to reason about. This filters *registration*, not classification - disabled
-# tools still appear in the tool-catalog resource so the choice is auditable.
+# tool list the client has to reason about. This filters *registration*, not classification.
 #
 # `system` and `containers` cannot be disabled. `system` holds what an agent needs to orient itself and
 # recover, and the one wait tool every other domain's waits go through. `containers` is what a Docker
@@ -286,7 +281,7 @@ def _parse_domains(value: str | None) -> frozenset[str]:
 # wherever that function's warnings go.
 ALWAYS_ON_DOMAINS: frozenset[str] = frozenset({"system", "containers"})
 _REQUESTED_DISABLED_DOMAINS = _parse_domains(read_env("DOCKER_MCP_SERVER_DISABLE"))
-# What the switch asked for and was refused; disable_switch_warnings() and the catalog report it.
+# What the switch asked for and was refused; disable_switch_warnings() reports it.
 IGNORED_DISABLED_DOMAINS: frozenset[str] = _REQUESTED_DISABLED_DOMAINS & ALWAYS_ON_DOMAINS
 # The effective set every gate reads, so an always-on domain needs no special case anywhere else.
 DISABLED_DOMAINS = _REQUESTED_DISABLED_DOMAINS - ALWAYS_ON_DOMAINS
@@ -301,24 +296,17 @@ class ToolRecord:
         domain: the module it came from, or None.
         category: its ToolCategory.
         registered: whether the switches actually registered it.
-        summary: the first line of its docstring.
-        params: its parameter names.
     """
 
     name: str
     domain: str | None
     category: ToolCategory
     registered: bool
-    # Captured at registration so a catalog query needs no reach-in to MCPServer's tool manager:
-    # `summary` is the docstring's first line (the one-liner a briefing shows instead of a full
-    # definition), `params` the declared parameter names (so "which tools take a host?" is answerable).
-    summary: str = ""
-    params: tuple[str, ...] = ()
 
 
 # Every tool the `@tool()` decorator has processed this run, whether or not it was registered (the
 # restrictive modes and domain switch skip registration). `_seen_tool_names` keeps the drift test's
-# simple set comparison; `_tool_registry` carries the richer per-tool record the catalog resource renders.
+# simple set comparison; `_tool_registry` carries the domain, category and outcome of each.
 _seen_tool_names: set[str] = set()
 _tool_registry: dict[str, ToolRecord] = {}
 
@@ -343,41 +331,14 @@ class PromptRecord:
     multi_host: bool = False
 
 
-# Prompts processed by `@prompt()` this run (registered or skipped by DOCKER_MCP_SERVER_DISABLE), plus the
-# doc-resource section -> domain map that resources.py registers at import. Both let tool_catalog()
-# report the prompts and doc sections a domain switch hides, so the non-tool surface is auditable too.
+# Prompts processed by `@prompt()` this run, registered or skipped by DOCKER_MCP_SERVER_DISABLE.
 _prompt_registry: dict[str, PromptRecord] = {}
-_resource_domains: dict[str, str] = {}
-
-
-def register_resource_domains(section_to_domain: dict[str, str]) -> None:
-    """Record which doc-resource sections belong to which domain (called by resources.py at import).
-
-    Args:
-        section_to_domain: resource section to the domain that owns it
-    """
-    _resource_domains.update(section_to_domain)
-
-
-def is_domain_disabled(domain: str | None) -> bool:
-    """True if a (non-None) domain is currently dropped by DOCKER_MCP_SERVER_DISABLE.
-
-    Reads the live set, so it reflects test monkeypatching of DISABLED_DOMAINS, unlike the
-    import-time tool and prompt gating.
-
-    Args:
-        domain: the domain to test, or None
-
-    Returns:
-        bool: True when that domain is disabled
-    """
-    return domain is not None and domain in DISABLED_DOMAINS
 
 
 # Tools with no domain at all - never gated by DOCKER_MCP_SERVER_DISABLE, since their value doesn't
 # correspond to a specific Docker feature area being enabled/disabled. Mirrors `@prompt(domain=None)`'s
-# identical "cross-cutting, always available" semantics for prompts (see `docs_lookup` in resources.py).
-_NO_DOMAIN_TOOLS: frozenset[str] = frozenset({"docs_lookup", "tool_list"})
+# identical "cross-cutting, always available" semantics for prompts.
+_NO_DOMAIN_TOOLS: frozenset[str] = frozenset()
 
 
 def _domain_for(func: Callable) -> str | None:
@@ -428,246 +389,6 @@ def _domain_enabled(domain: str, disabled: frozenset[str]) -> bool:
     return domain not in disabled
 
 
-def _summary_for(func: Callable[..., Any]) -> str:
-    """First line of a tool's docstring -- the one-liner a catalog row carries instead of the full text.
-
-    The house docstring format puts a standalone summary sentence first, so the first non-empty line
-    is the summary by construction. Returns "" for an undocumented tool rather than raising, since a
-    missing summary should degrade the catalog row, not prevent registration.
-
-    Args:
-        func: the decorated function
-
-    Returns:
-        str: the docstring's first line, or empty for an undocumented tool
-    """
-    for line in (func.__doc__ or "").strip().splitlines():
-        if line.strip():
-            return line.strip()
-    return ""
-
-
-# Words a plain-language query carries that say nothing about which tool is wanted. Matching is by
-# substring, so left in they would hit almost every tool ("the" is inside "other") and bury the real
-# matches. Deliberately short: a Docker verb that happens to be common English ("list", "show",
-# "run") is a real search term and must stay out of this set. Single characters are dropped
-# separately. Two-letter words are listed one by one rather than dropped by length, because the
-# docker CLI's own vocabulary is full of them (`ps`, `cp`, `df`, `rm`, `up`).
-_KEYWORD_FILLER = frozenset(
-    "about all and any are can does each every for from have how into its not off one that the their "
-    "them then this what when which who why will with you your "
-    "an as at be by do if in is it me my of on or so to we".split()
-)
-# Endings trimmed so a word finds its other forms: "failing" also tries "fail", "tasks" tries "task".
-# Crude on purpose - the search errs towards returning too much rather than missing the tool.
-_KEYWORD_SUFFIXES = ("ing", "ed", "es", "s")
-
-
-def _keyword_terms(keyword: str) -> list[tuple[str, ...]]:
-    """Split a `tool_list` keyword into search terms, each with the forms it may match as.
-
-    Args:
-        keyword: the caller's keyword, one word or several separated by whitespace
-
-    Returns:
-        list[tuple[str, ...]]: one tuple per distinct usable word, holding the word and its trimmed form; empty when
-            every word was filler or a single character
-    """
-    terms: list[tuple[str, ...]] = []
-    seen: set[str] = set()
-    for word in keyword.lower().split():
-        if len(word) < 2 or word in _KEYWORD_FILLER or word in seen:
-            continue
-        seen.add(word)
-        forms = [word]
-        for suffix in _KEYWORD_SUFFIXES:
-            stem = word.removesuffix(suffix)
-            if stem != word and len(stem) >= 3:
-                forms.append(stem)
-                break
-        terms.append(tuple(forms))
-    return terms
-
-
-def _keyword_rank(record: ToolRecord, terms: list[tuple[str, ...]]) -> tuple[int, int, int] | None:
-    """How well one tool matches the search terms, or None if it matches none of them.
-
-    Args:
-        record: the tool's registry record
-        terms: the output of `_keyword_terms`
-
-    Returns:
-        tuple[int, int, int] | None: (terms matched anywhere, terms matched in the name, terms matched in the summary),
-            larger is better; None when no term matches the name, summary or a parameter name
-    """
-    name = record.name.lower()
-    summary = record.summary.lower()
-    params = [param.lower() for param in record.params]
-    anywhere = in_name = in_summary = 0
-    for forms in terms:
-        name_hit = any(form in name for form in forms)
-        summary_hit = any(form in summary for form in forms)
-        if name_hit or summary_hit or any(form in param for form in forms for param in params):
-            anywhere += 1
-            in_name += name_hit
-            in_summary += summary_hit
-    return (anywhere, in_name, in_summary) if anywhere else None
-
-
-def query_catalog(
-    domain: str | None = None,
-    category: str | None = None,
-    keyword: str | None = None,
-) -> dict[str, Any]:
-    """Registered tools matching the given filters, as compact rows.
-
-    Only registered tools are listed. A tool dropped by a read-only switch or a disabled domain is
-    absent rather than present-and-flagged: advertising a capability the server will refuse leaks its
-    existence and invites a bypass attempt. What each domain is *hiding* is still visible in
-    aggregate through `hidden_by_configuration`, so the configuration stays auditable without naming
-    the tools it removed.
-
-    Args:
-        domain: Exact domain name to restrict to, or None for every domain
-        category: Exact category value ("read_only"/"mutating"/"destructive"), or None for all
-        keyword: One or more case-insensitive words, each matched as a substring of the name, summary and parameter
-            names; a tool matching any word is returned, tools matching more words first
-
-    Returns:
-        dict: {"matched", "tools", "domains", "no_domain", "hidden_by_configuration", "configuration_warnings",
-            "switches", "filters"}. `domains` and `hidden_by_configuration` are keyed by real domain names only;
-            `no_domain` counts the always-registered domain-less tools, whose rows carry `domain: None` and which
-            no `domain=` value selects. `configuration_warnings` is a list of sentences about a
-            DOCKER_MCP_SERVER_DISABLE mistake or a redaction setting weaker than it looks, empty when sound.
-            `filters` echoes the arguments, plus `keyword_terms`: the words the keyword was actually searched for.
-    """
-    # Any word may match, ranked by how many do: an agent's words for a job rarely all appear in the
-    # summary of the tool that does it, so requiring every word would miss more than it filters out.
-    # A keyword made only of filler searches for nothing and matches nothing, rather than everything.
-    terms = _keyword_terms(keyword) if keyword else None
-    ranked: list[tuple[tuple[int, int, int], dict[str, Any]]] = []
-    for record in sorted(_tool_registry.values(), key=lambda r: (r.domain or "", r.name)):
-        if not record.registered:
-            continue
-        if domain is not None and record.domain != domain:
-            continue
-        if category is not None and record.category.value != category:
-            continue
-        rank = (0, 0, 0)
-        if terms is not None:
-            found = _keyword_rank(record, terms)
-            if found is None:
-                continue
-            rank = found
-        ranked.append(
-            (
-                rank,
-                {
-                    "name": record.name,
-                    "domain": record.domain,
-                    "category": record.category.value,
-                    "summary": record.summary,
-                },
-            )
-        )
-    # A stable sort on the rank alone keeps the domain-then-name order within each rank.
-    ranked.sort(key=lambda item: item[0], reverse=True)
-    rows = [row for _, row in ranked]
-    # Both maps are keyed by real domain names only, so every key is a value `domain=` accepts.
-    # The `_NO_DOMAIN_TOOLS` are counted separately rather than under an empty-string key: "" is not
-    # a domain, `domain=""` would match nothing (their rows carry `domain: None`), and offering it as
-    # if it were selectable is the kind of near-miss that costs a caller a wasted call to discover.
-    counts: dict[str, int] = {}
-    no_domain = 0
-    for record in _tool_registry.values():
-        if not record.registered:
-            continue
-        if record.domain is None:
-            no_domain += 1
-        else:
-            counts[record.domain] = counts.get(record.domain, 0) + 1
-    hidden: dict[str, int] = {}
-    for record in _tool_registry.values():
-        # A domain-less tool cannot be hidden *by domain*; only a category switch could drop one, and
-        # `switches` already reports that, so it would be misleading to attribute it to a domain here.
-        if not record.registered and record.domain is not None:
-            hidden[record.domain] = hidden.get(record.domain, 0) + 1
-    return {
-        "matched": len(rows),
-        "tools": rows,
-        # Always present, so a query matching nothing still shows what does exist to search instead.
-        "domains": dict(sorted(counts.items())),
-        "no_domain": no_domain,
-        "hidden_by_configuration": dict(sorted(hidden.items())),
-        # What the disable switch asked for and did not get; empty when it is fine.
-        "configuration_warnings": configuration_warnings(),
-        "switches": _switch_report(),
-        "filters": {
-            "domain": domain,
-            "category": category,
-            "keyword": keyword,
-            "keyword_terms": [forms[0] for forms in terms] if terms is not None else None,
-        },
-    }
-
-
-def _switch_report() -> dict[str, Any]:
-    """The effective value of every server-wide switch, as tool_list and the tool catalog report them.
-
-    Returns:
-        dict: each switch by its environment variable name, plus the effective redaction settings
-    """
-    return {
-        "DOCKER_MCP_SERVER_READONLY": READONLY,
-        "DOCKER_MCP_SERVER_NO_DESTRUCTIVE": NO_DESTRUCTIVE,
-        "DOCKER_MCP_SERVER_DISABLE": sorted(DISABLED_DOMAINS),
-        **redaction_settings.report(),
-    }
-
-
-def tool_catalog() -> dict[str, Any]:
-    """Snapshot of the tool surface.
-
-    Which tools exist, their domain and category, and what the active env switches registered.
-    Drives the `docker-mcp://tool-catalog` resource so a client can see the blast radius of each
-    tool - and which whole domains a server has disabled - before calling anything.
-
-    Returns:
-        dict: the tool surface - every tool's domain and category, and which switches registered it
-    """
-    # `r.domain or ""` only affects sort order - the stored/reported domain stays None for the
-    # handful of `_NO_DOMAIN_TOOLS` (e.g. docs_lookup), sorting before every named domain.
-    records = sorted(_tool_registry.values(), key=lambda r: (r.domain or "", r.name))
-    domains = sorted({r.domain for r in records}, key=lambda d: d or "")
-    domain_summary = [
-        {
-            "domain": d,
-            "total": sum(1 for r in records if r.domain == d),
-            "registered": sum(1 for r in records if r.domain == d and r.registered),
-        }
-        for d in domains
-    ]
-    return {
-        "switches": _switch_report(),
-        # Disabled domains that match no known tool - usually a typo in DOCKER_MCP_SERVER_DISABLE.
-        "unknown_disabled_domains": _unknown_disabled_domains(),
-        # Domains DOCKER_MCP_SERVER_DISABLE named but cannot drop (see ALWAYS_ON_DOMAINS).
-        "ignored_disabled_domains": sorted(IGNORED_DISABLED_DOMAINS),
-        "domains": domain_summary,
-        "tools": [
-            {"name": r.name, "domain": r.domain, "category": r.category.value, "registered": r.registered}
-            for r in records
-        ],
-        # The non-tool surface DOCKER_MCP_SERVER_DISABLE also affects: prompts tied to a disabled domain are
-        # skipped, and doc-resource sections for a disabled domain are hidden from docker-docs://contents.
-        "prompts": [
-            {"name": r.name, "domain": r.domain, "registered": r.registered, "multi_host": r.multi_host}
-            for r in sorted(_prompt_registry.values(), key=lambda r: r.name)
-        ],
-        "disabled_doc_sections": sorted(s for s, d in _resource_domains.items() if d in DISABLED_DOMAINS),
-    }
-
-
 # One-line router blurb per tool domain (the module leaf), keyed in display order. The server's
 # `instructions` string - pre-loaded into a client's context alongside the server name and tool names,
 # *before* any per-tool schema - is built from these. For a lazy-loading client (e.g. Claude Code) that
@@ -695,7 +416,7 @@ _DOMAIN_BLURBS: dict[str, str] = {
     "context": "docker CLI contexts; CLI-backed",
     "registry": "tags/manifests over HTTPS; no daemon needed",
     "plugins": "install (dry run shows privileges), upgrade",
-    "system": "wait (healthy/exited/converged), info, df (disk usage), events, login, host_list",
+    "system": "wait (healthy/exited/converged), info, df (disk usage), events, login",
 }
 
 # CLI- and swarm-tied caveats are only worth emitting when the relevant domains actually registered.
@@ -707,7 +428,7 @@ _REMOTE_EXEC_DOMAINS = ("compose", "stack", "buildx", "scout")
 
 # Claude Code cuts a server's `instructions` at 2,048 UTF-16 code units without telling the server or
 # the model (anthropics/claude-code issues #39106 and #81268; not in its documentation). The router is
-# ordered by what is worst to lose - how to find a tool first, the domain words next, the caveats last -
+# ordered by what is worst to lose - the domain words first, the caveats last -
 # and `tests/test_server.py` holds its longest rendering under this limit.
 INSTRUCTIONS_CHAR_LIMIT = 2048
 
@@ -733,24 +454,22 @@ def _quote_names(names: list[str]) -> str:
 
 
 def _unknown_disabled_domains() -> list[str]:
-    """The names DOCKER_MCP_SERVER_DISABLE gives that no tool's domain matches - usually a typo.
+    """The names DOCKER_MCP_SERVER_DISABLE gives that match no domain - usually a typo.
 
-    Unregistered records count as known, so a domain whose tools a read-only switch dropped is not
-    mistaken for a typo. Read after every tool module has registered.
+    A domain is known by its line in the instructions, whether or not any tool in it is registered, so one
+    that has no tools, or whose tools a read-only switch dropped, is not mistaken for a typo.
 
     Returns:
         list: the unknown names, sorted
     """
-    return sorted(DISABLED_DOMAINS - {record.domain for record in _tool_registry.values() if record.domain})
+    return sorted(DISABLED_DOMAINS - set(_DOMAIN_BLURBS))
 
 
 def disable_switch_warnings() -> list[str]:
     """What DOCKER_MCP_SERVER_DISABLE asked for and did not get, worded for the operator who set it.
 
-    Read after every tool module has registered, since "unknown" means no registered tool has that
-    domain. Both cases leave the server running with a different surface from the one asked for, and
-    the operator may not be watching stderr, so the same text also reaches the agent through the server
-    instructions and `tool_list`.
+    Both cases leave the server running with a different surface from the one asked for, and
+    the operator may not be watching stderr, so the server instructions tell the agent there is a problem.
 
     Returns:
         list: one sentence per kind of problem, each starting "DOCKER_MCP_SERVER_DISABLE names"; empty when
@@ -762,7 +481,7 @@ def disable_switch_warnings() -> list[str]:
         warnings.append(
             f"DOCKER_MCP_SERVER_DISABLE names {_quote_names(unknown)}, which "
             f"{'matches' if len(unknown) == 1 else 'match'} no domain, so nothing was disabled for "
-            f"{'it' if len(unknown) == 1 else 'them'} (a typo?); the README and `tool_list` list the domains."
+            f"{'it' if len(unknown) == 1 else 'them'} (a typo?); the README lists the domains."
         )
     ignored = sorted(IGNORED_DISABLED_DOMAINS)
     if ignored:
@@ -779,9 +498,9 @@ def disable_switch_warnings() -> list[str]:
 def configuration_warnings() -> list[str]:
     """Every configuration warning, worded for the operator: the disable switch and the redaction settings.
 
-    The single source for the startup `WARNING` lines, `tool_list`'s `configuration_warnings`, and the
-    pointer at the top of the instructions, because an MCP client rarely shows a server's stderr to
-    anyone and the agent is often the only party who will see a warning this session.
+    The single source for the startup `WARNING` lines and the pointer at the top of the instructions,
+    because an MCP client rarely shows a server's stderr to anyone and the agent is often the only party
+    who will see a warning this session.
 
     Returns:
         list: one sentence per problem; empty when the configuration is sound
@@ -817,20 +536,12 @@ def build_instructions(registered_domains: set[str] | None = None) -> str:
     # surface they did not get, and the agent is often the only party who will see that this session.
     # A fixed pointer, not the warnings themselves: the operator's own names would make the length
     # unbounded, and the longest rendering, this line included, has to stay under INSTRUCTIONS_CHAR_LIMIT
-    # (held by tests/test_server.py). `tool_list` carries the full text in `configuration_warnings`.
+    # (held by tests/test_server.py). The startup log carries the full text.
     if configuration_warnings():
-        lines += ["Server configuration warnings: see `tool_list`, tell the user.", ""]
-    lines += [
-        # First because it is the one thing an agent cannot work out for itself: what to do when its
-        # client's own search misses. Name each tool by the occasion that should trigger it, not by why
-        # it exists: "if your client can't read resources" tells every client that can to skip it.
-        "Finding a tool: search for a word from the domains below; if that misses, call `tool_list` "
-        "with a few words as `keyword` (best matches first; `matched: 0` means none exists). Call "
-        "`docs_lookup` before guessing Compose/Dockerfile/bake syntax or an `extra_kwargs` key.",
-        "",
-        "Domains (and the words that find them):",
-    ]
-    lines += [f"- {domain} - {blurb}" for domain, blurb in _DOMAIN_BLURBS.items() if domain in present]
+        lines += ["The server's configuration has warnings, in its startup log: tell the user.", ""]
+    domain_lines = [f"- {domain} - {blurb}" for domain, blurb in _DOMAIN_BLURBS.items() if domain in present]
+    if domain_lines:
+        lines += ["Domains (and the words that find them):", *domain_lines]
 
     # Most consequential first: a wrong host or a call that runs on another machine is worse than a
     # large payload or a missed filter.
@@ -841,10 +552,7 @@ def build_instructions(registered_domains: set[str] | None = None) -> str:
             "writes need an explicit `host`; `(ro)` hosts refuse writes, `(nd)` destructive calls."
         )
     if redaction_settings.any_redacted():
-        # A pointer, not the rules: what applies differs per host (a read-only host writes no files), and
-        # `host_list` says it for each, while every character here is paid by every session that has
-        # redaction on.
-        caveats.append("Credentials show as `[REDACTED:...]`; see `host_list`.")
+        caveats.append("Credentials show as `[REDACTED:...]`.")
     cli_present = [d for d in _CLI_DOMAINS if d in present]
     if cli_present:
         # Only worth the tokens when a domain that actually has the fallback is registered.
@@ -870,19 +578,10 @@ def build_instructions(registered_domains: set[str] | None = None) -> str:
     # No swarm caveat: every domain in that family carries "manager node only" in its own blurb
     # above, so a group-level restatement is a sixth copy of a fact already on five lines. If the
     # requirement ever stops being per-domain, change the blurbs rather than adding a caveat back.
-    if present & {"containers", "images"}:
-        caveats.append("Large output: `dest_path` or `container_archive_get_to_file` writes to disk.")
-    if present & {"containers", "networks", "volumes", "services"}:
-        caveats.append("`list_*(managed_only=True)` returns only what this server created.")
     if caveats:
         lines += ["", "Picking the right tool:"]
         lines += [f"- {c}" for c in caveats]
-
-    lines += [
-        "",
-        "Multi-step jobs: prefer the matching MCP prompt.",
-    ]
-    return "\n".join(lines)
+    return "\n".join(lines).rstrip("\n")
 
 
 def finalize_instructions() -> None:
@@ -1017,7 +716,7 @@ def _slim_schema(node: Any) -> None:
 def _has_host_param(func: Callable) -> bool:
     """A tool is daemon-targeting iff its signature declares the `host` param.
 
-    Registry, hub and context tools and host_list do not, so they are untouched by the host
+    Registry, hub and context tools do not, so they are untouched by the host
     machinery.
 
     Args:
@@ -1027,24 +726,6 @@ def _has_host_param(func: Callable) -> bool:
         bool: True when it takes a ``host`` parameter
     """
     return _HOST_PARAM in inspect.signature(func).parameters
-
-
-def tool_usable_on(name: str, *, read_only: bool) -> bool:
-    """Whether a tool is registered and would be allowed on a host, for describing that host to an agent.
-
-    Registration already reflects `DOCKER_MCP_SERVER_DISABLE`, `DOCKER_MCP_SERVER_READONLY` and the
-    tools withdrawn under global redaction; a read-only host additionally refuses every write.
-
-    Args:
-        name: the tool's name
-        read_only: whether the host is marked `ro`
-
-    Returns:
-        bool: True when a call to the tool on that host would not be refused for what it is
-    """
-    if mcp._tool_manager.get_tool(name) is None:
-        return False
-    return not (read_only and _is_host_write(name, TOOL_CATEGORIES.get(name, ToolCategory.READ_ONLY)))
 
 
 def _is_host_write(name: str, category: ToolCategory) -> bool:
@@ -1529,8 +1210,6 @@ def tool[F: Callable[..., Any]](**kwargs: Any) -> Callable[[F], F]:
             domain=domain,
             category=category,
             registered=registered,
-            summary=_summary_for(func),
-            params=tuple(inspect.signature(func).parameters),
         )
         if not registered:
             return func
@@ -1644,8 +1323,7 @@ def prompt(description: str, *, domain: str | None = None, multi_host: bool = Fa
     registered. `domain=None` is for general / cross-domain prompts (doc lookup, prune, disk usage) that
     always register. A `multi_host=True` prompt registers only when 2+ hosts are configured (via
     DOCKER_MCP_SERVER_HOSTS), so a multi-host workflow prompt stays hidden in the common single-host case
-    - the prompt-side parallel of the per-tool host param. Gating happens at import like `@tool()`, and
-    the choice is recorded for tool_catalog().
+    - the prompt-side parallel of the per-tool host param. Gating happens at import like `@tool()`.
 
     Args:
         description: the prompt's advertised description

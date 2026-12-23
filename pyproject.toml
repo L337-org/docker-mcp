@@ -88,7 +88,7 @@ line-length = 120
 
 [tool.ruff.lint]
 # E/F = pycodestyle + pyflakes (ruff defaults), B = flake8-bugbear, S = flake8-bandit
-# (security; gives the S603/S310 noqas in _cli.py / resources.py teeth), UP = pyupgrade, I = isort, so
+# (security; gives the S603 noqas in _cli.py teeth), UP = pyupgrade, I = isort, so
 # import order is checked rather than left to review.  Sorting moves only a module's leading import
 # block: an import placed later for its side effects (docker_mcp/__init__.py registers the tools after
 # loading the host registry) is in a block of its own and stays where it is.
@@ -114,14 +114,13 @@ convention = "google"
 #
 # Prompts and resources are deliberately absent, for two different reasons. A prompt takes its
 # description from `@prompt(description=...)`, so its docstring reaches no client. A resource's
-# docstring *is* advertised - `resources.py` passes no `description=` at all, and
-# `list_resources()` serves the docstring - but a resource advertises no parameter schema, so
+# docstring *is* advertised, as its description, but a resource advertises no parameter schema, so
 # there is no duplication to avoid. That is the whole basis of the exemption, so it does not
 # apply. Their docstrings still cost wire bytes: see tests/test_surface_budget.py.
 #
 # Fully-qualified paths through the module the decorator is imported FROM, which is what ruff
-# matches - not the bare name the call site uses. tests/test_server.py asserts this list against
-# the decorators actually in use, so a rename cannot silently pull the advertised descriptions
+# matches - not the bare name the call site uses. tests/test_server.py checks that each
+# path here resolves, so a rename cannot silently pull the advertised descriptions
 # into rules that are wrong for them, and neither dead entry can come back.
 ignore-decorators = [
     "docker_mcp.server.tool",
@@ -132,8 +131,8 @@ ignore-decorators = [
 # Tests legitimately use assert (S101), hardcoded fixture secrets (S105/S106),
 # and /tmp paths as plain string fixtures, not real file operations (S108).
 "tests/**" = ["S101", "S105", "S106", "S108", "D"]
-# The back-end functions a 2.x tool is registered from still carry its description as their docstring, which
-# follows the tool format. This goes when those tools do.
+# A back-end function that was a 2.x tool still carries its description as its docstring, which follows the
+# tool format, until the 3.0 tool that replaces it takes the text over.
 "docker_mcp/backend/*.py" = ["D212", "D301", "D417"]
 
 # pydoclint checks the docstring against the signature; ruff's D417 only checks a section that

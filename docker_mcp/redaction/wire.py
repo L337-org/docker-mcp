@@ -57,7 +57,7 @@ class Scope(enum.Enum):
 
 
 # Tools with no `host` argument, each because it reaches no daemon: the CLI context registry on this
-# machine, registries and Docker Hub over HTTPS, the documentation, and the server's own configuration.
+# machine, and registries and Docker Hub over HTTPS.
 # tests/test_server.py holds this to the registered tools that take no `host`, so adding one means
 # deciding here whether its output is daemon data.
 NO_DAEMON_TOOLS = frozenset(
@@ -67,15 +67,12 @@ NO_DAEMON_TOOLS = frozenset(
         "context_list",
         "context_remove",
         "context_use",
-        "docs_lookup",
-        "host_list",
         "hub_rate_limit",
         "hub_repo_info",
         "hub_tags",
         "registry_image_config",
         "registry_manifest",
         "registry_tags",
-        "tool_list",
     }
 )
 
@@ -99,7 +96,7 @@ _harvests_lock = threading.Lock()
 
 
 def _client_for(label: str) -> Any:
-    # Imported here: docker_mcp.tools imports docker_mcp.server, which imports this module.
+    # Imported here: the back end imports this package, so at the top this could be circular.
     from docker_mcp.backend.system import _get_client
 
     return _get_client(label)
