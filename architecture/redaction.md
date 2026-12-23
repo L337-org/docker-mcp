@@ -31,7 +31,7 @@ module per concern:
 - **`markers.py`** - `MarkerCodec`: one AES block per marker under a per-process key, holding value
   identifier, form, host, a 5-byte counter and a check field.  `read` cannot tell an altered marker from
   one issued by an earlier process; both fail the check field.
-- **`rules.py`** - the shape rules as a table, `PUBLIC_FIELDS`, and the credential-named flag rule.
+- **`rules.py`** - the shape rules as a table, `PUBLIC_FIELDS`, the credential-named flag rule, and the same for a label or driver option (`NAMED_VALUES`).
 - **`matcher.py`** - the Aho-Corasick index (`pyahocorasick`) over every stored value's forms.
 - **`harvest.py`** - `HostHarvest`, one per redacted host: reads credential-named values from container,
   image and service environments, image history build arguments and credential-named Swarm configs.  It

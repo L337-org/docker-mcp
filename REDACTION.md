@@ -46,9 +46,11 @@ service environments and in Compose `.env` files.  The built-in patterns are cas
 `*KEY*`, `*CERT*` and `*CREDENTIAL*`.
 
 Some names those patterns match are left alone by default, because what they hold is public: public
-keys, and the signing-key fingerprints official images publish under `GPG_KEY`:
+keys, the name of a Traefik certificate resolver, and the signing-key fingerprints official images
+publish under `GPG_KEY`:
 
-`*PUBLIC_KEY`, `*PUBKEY`, `*_PUB_KEY`, `GPG_KEY` and `GPG_KEYS`.
+`*PUBLIC_KEY`, `*PUBKEY`, `*_PUB_KEY`, `GPG_KEY`, `GPG_KEYS` and
+`*CERTRESOLVER`.
 
 A value that is an absolute path, such as `SSL_CERT_FILE=/etc/ssl/cert.pem` or
 `POSTGRES_PASSWORD_FILE=/run/secrets/db`, is not treated as a credential either: it says where one is.
@@ -129,7 +131,9 @@ Two things are replaced, wherever they appear in a redacted host's output, dict 
   access key IDs and JWTs; `Authorization`, `Proxy-Authorization`, cookie and API-key header values;
   passwords in a URL's user info or a connection string; the value assigned to a credential name, when
   it is 8 or more characters and looks random; the value after a credential-named command-line flag,
-  such as `--password`, whatever it looks like, including where Docker reports a command as a list; and
+  such as `--password`, whatever it looks like, including where Docker reports a command as a list; the
+  value of a label, an annotation or a volume, network or log driver option with a credential name,
+  whatever it looks like, unless it is `true`, `false` or an absolute path; and
   any other run of 32 or more base64 characters that looks random, except the body of an OpenSSH
   public key and the inside of a PEM public key or certificate block, which are public.  Where two of
   these overlap, the whole of both is replaced as one.  Hex alone is never treated as a credential by
@@ -173,6 +177,8 @@ and `system_events`), and a Swarm service's environment.
   chance, more often the shorter it is;
 - anything transformed before it is printed: split, reversed, encrypted, hashed, or encoded some way
   not listed above.  Hashes are not matched at all;
+- a word-like password in labels Docker gives as one line of text, `name=value,name=value`, as `docker
+  compose ps` does, until it has been seen in the label itself;
 - a value under a name the patterns do not reach.  `PASS` is matched only as a whole word, on its own or
   after an underscore, so `DBPASS` or `SMTPPASS` is not a credential name; add such a name to
   `DOCKER_MCP_SERVER_REDACT_NAMES`.
@@ -181,6 +187,9 @@ and `system_events`), and a Swarm service's environment.
 
 - a value under a name the patterns match that is not a credential, such as a sort key in `SORT_KEY`.
   `!SORT_KEY` in `DOCKER_MCP_SERVER_REDACT_NAMES` excludes a name like that;
+- a label or driver option that is not a credential but whose name says it is, such as
+  `com.example.sort-key=name`.  It is remembered too, so `name` is replaced wherever it stands alone;
+  `!COM_EXAMPLE_SORT_KEY` excludes it, with an underscore for each dot and hyphen;
 - a long random-looking value that is not a credential, such as a subresource-integrity hash, by its
   shape;
 - the value after a flag whose name matches a credential pattern but which carries no credential, such

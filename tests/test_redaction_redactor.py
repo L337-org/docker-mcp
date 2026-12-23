@@ -236,6 +236,55 @@ def test_a_path_after_a_credential_flag_is_left_alone_in_a_list_and_in_text(reda
     assert redactor.report("prod")["discovered_values"] == 1
 
 
+@pytest.mark.parametrize(
+    "document",
+    [
+        {"Config": {"Labels": {"password": "wordpass"}}},
+        {"labels": {"com.example.api-key": "wordpass"}},
+        {"Annotations": {"db.password": "wordpass"}},
+        {"Options": {"password": "wordpass"}},
+        {"DriverOpts": {"secret": "wordpass"}},
+        {"HostConfig": {"LogConfig": {"Type": "splunk", "Config": {"splunk-token": "wordpass"}}}},
+    ],
+)
+def test_a_label_or_driver_option_named_as_a_credential_is_one_and_swaps_back(redactor, document):
+    redacted = redactor.redact(document, "prod")
+    assert "wordpass" not in repr(redacted)
+    assert _swap_back(redactor, repr(redacted), "prod") == repr(document)
+    # It is known from then on, wherever it turns up.
+    assert "wordpass" not in redactor.redact("login with wordpass failed", "prod")
+    # The second pass leaves the marker as it is.
+    assert redactor.redact(redacted, "prod") == redacted
+
+
+@pytest.mark.parametrize(
+    ("name", "value"),
+    [
+        ("traefik.http.middlewares.m.passtlsclientcert.pem", "true"),
+        ("traefik.http.routers.r.tls.certresolver", "letsencrypt"),
+        ("com.example.key-file", "/run/secrets/key"),
+        ("com.example.token", ""),
+        ("com.example.token", "-"),
+        ("com.example.team", "wordpass"),
+    ],
+)
+def test_a_label_that_holds_no_credential_is_left_alone_and_not_remembered(redactor, name, value):
+    document = {"Labels": {name: value}}
+    assert redactor.redact(document, "prod") == document
+    assert redactor.report("prod")["discovered_values"] == 0
+
+
+def test_dockers_own_fields_are_not_judged_by_their_names(redactor):
+    document = {"Secrets": [{"SecretName": "db", "SecretID": "abc"}], "Config": {"TokenTTL": "wordy"}}
+    assert redactor.redact(document, "prod") == document
+
+
+def test_a_name_the_setting_excludes_is_not_a_credential_as_a_label_either(redactor, monkeypatch):
+    monkeypatch.setattr(settings, "_names", NameRules(excluded=("COM_EXAMPLE_SORT_KEY",)))
+    document = {"Labels": {"com.example.sort-key": "name"}}
+    assert redactor.redact(document, "prod") == document
+
+
 def test_partly_overlapping_credentials_leave_nothing_in_clear(redactor):
     # A known value immediately followed by a random run the generic rule finds: the run starts inside
     # the known value's text, so replacing either alone would leave part of the other.

@@ -218,16 +218,22 @@ class Redactor:
         # No lines at all join to the same text as one empty line.
         return list(zip(kept, redacted, strict=True)) if lines else []
 
-    def _walk(self, state: _State, value: Any, index: int, *, shape_rules: bool) -> Any:
+    def _walk(self, state: _State, value: Any, index: int, *, shape_rules: bool, under: Any = None) -> Any:
+        # `under` is the field a dict is the value of, which says whether its keys are names somebody chose.
         if isinstance(value, str):
             return self._redact_text(state, value, index, shape_rules=shape_rules)
         if isinstance(value, dict):
-            return {
-                self._walk(state, key, index, shape_rules=shape_rules): self._walk(
-                    state, item, index, shape_rules=shape_rules and key not in rules.PUBLIC_FIELDS
-                )
-                for key, item in value.items()
-            }
+            walked_items = {}
+            for key, item in value.items():
+                shown = self._walk(state, key, index, shape_rules=shape_rules)
+                if shape_rules and under in rules.NAMED_VALUES and rules.is_credential_entry(key, item):
+                    walked_items[shown] = self._replace_whole(state, item, index)
+                    continue
+                # A container's log driver keeps its options under `Config`, which elsewhere is Docker's own.
+                field = "Options" if (under, key) == ("LogConfig", "Config") else key
+                rules_apply = shape_rules and key not in rules.PUBLIC_FIELDS
+                walked_items[shown] = self._walk(state, item, index, shape_rules=rules_apply, under=field)
+            return walked_items
         if isinstance(value, list | tuple):
             walked = []
             for position, item in enumerate(value):
@@ -248,7 +254,8 @@ class Redactor:
         return value
 
     def _replace_whole(self, state: _State, text: str, index: int) -> str:
-        # The element after a credential-named flag in an exec-form command: the whole string is the value.
+        # After a credential-named flag in an exec-form command, or under a credential-named label or driver option:
+        # the whole string is the value.
         known = state.store.get_for(text, index)
         return self._render(state, text, index, [_Candidate(0, len(text), known, forms.RAW)])
 

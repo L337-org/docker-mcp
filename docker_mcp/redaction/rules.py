@@ -16,6 +16,7 @@ import re
 from collections import Counter
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass
+from typing import Any
 
 from docker_mcp.redaction import settings
 from docker_mcp.redaction.store import MAX_DISCOVERED_MATCH_LENGTH
@@ -165,6 +166,35 @@ def is_absolute_path(value: str) -> bool:
     return _ABSOLUTE_PATH.fullmatch(value) is not None
 
 
+# Where Docker keeps names that people and drivers chose, each with its value.  Docker's own field names are not
+# judged so: `SecretName` and `TokenTTL` say what a field is about, not that it holds a credential.
+NAMED_VALUES = frozenset({"Labels", "Annotations", "Options", "DriverOpts", "labels", "options"})
+_SWITCH_WORDS = frozenset({"true", "false"})
+
+
+def is_credential_entry(name: Any, value: Any) -> bool:
+    """Whether a label or a driver option holds a credential, going by its name.
+
+    The value is taken whatever it looks like, as one after a flag is.  It is then replaced wherever it appears, so
+    one that only switches something on, or says where a credential is, is left alone.
+
+    Args:
+        name: the label or option
+        value: its value
+
+    Returns:
+        bool: True when the whole value is to be replaced
+    """
+    return (
+        isinstance(name, str)
+        and isinstance(value, str)
+        and any(character.isalnum() for character in value)
+        and value.lower() not in _SWITCH_WORDS
+        and not is_absolute_path(value)
+        and _is_credential_name(name)
+    )
+
+
 def is_credential_flag(element: str) -> bool:
     """Whether one element of an exec-form command is a credential-named flag with no value of its own.
 
@@ -260,7 +290,11 @@ def _in_url_or_path(text: str, start: int, joined: str) -> bool:
     # text for every run would make this quadratic in the text's length.
     window = max(0, start - _URL_LOOKBACK)
     token_start = max(text.rfind(c, window, start) for c in " \t\r\n\"'=") + 1
-    return "://" in text[max(token_start, window) : start]
+    before = text[max(token_start, window) : start]
+    # A dot is not a base64 character, so a folder such as `build.x7Kq` splits a path, and the run is only its end.
+    if before.endswith(".") and is_absolute_path(before) and _looks_like_path(before + joined):
+        return True
+    return "://" in before
 
 
 # Public keys look random but are public, so the generic rule leaves them alone: the body of an OpenSSH

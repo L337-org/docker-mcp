@@ -89,9 +89,10 @@ def test_the_built_in_patterns_leave_ordinary_names_alone(name):
 
 
 @pytest.mark.parametrize(
-    "name", ["SSH_PUBLIC_KEY", "JWT_PUBLIC_KEY", "DEPLOY_PUBKEY", "SIGNING_PUB_KEY", "GPG_KEY", "gpg_keys"]
+    "name",
+    ["SSH_PUBLIC_KEY", "JWT_PUBLIC_KEY", "DEPLOY_PUBKEY", "SIGNING_PUB_KEY", "GPG_KEY", "gpg_keys", "TLS_CERTRESOLVER"],
 )
-def test_public_keys_are_left_alone_by_default(name):
+def test_names_whose_values_are_public_are_left_alone_by_default(name):
     assert not NameRules().matches(name)
 
 
