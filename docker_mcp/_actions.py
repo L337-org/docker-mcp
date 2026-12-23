@@ -5,8 +5,9 @@ everything about it once: its parameters are the ones the action accepts, those 
 needs, its return type is the shape of the result, and its docstring is the line describing it.  What a client is
 shown, what a call is checked against and what is run are all read from there.
 
-JSON Schema cannot say which parameters go with which action without a form some clients show the model as empty.  So
-a tool advertises them all together, and `check_arguments` refuses a call that does not fit before anything runs.
+A tool advertises the parameters of all its actions together, and `check_arguments` refuses a call that does not fit
+before anything runs.  A schema that branches on the action would say which go with which, but at the top level some
+clients show the model an empty one, and inside a parameter of its own it repeats what the actions share.
 
 A refusal names what is accepted, so a wrong guess costs one retry.  It never repeats a value, which may be a
 credential put in the wrong place.
@@ -364,6 +365,22 @@ def targets(host: str | list[str] | None) -> list[str]:
         return [_hosts.default().label]
     asked = host if isinstance(host, list) else [host]
     return list(dict.fromkeys(_hosts.labels() if ALL_HOSTS in asked else asked))
+
+
+def without_nulls(model: type[BaseModel], arguments: dict[str, Any]) -> dict[str, Any]:
+    """The arguments a call gives, leaving out each that is null and need not be given.
+
+    Some clients send every parameter a tool has, with null for those the model did not use.
+
+    Args:
+        model: the SDK's model of the tool's arguments
+        arguments: the call's arguments, by name
+
+    Returns:
+        dict: those given; a null for a name the tool does not have, or for one it needs, stays to be refused
+    """
+    optional = {name for name, field in model.model_fields.items() if not field.is_required()}
+    return {name: value for name, value in arguments.items() if value is not None or name not in optional}
 
 
 def check_arguments(  # noqa: DOC502 - raised by the helpers

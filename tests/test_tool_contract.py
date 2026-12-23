@@ -96,6 +96,17 @@ def test_a_result_is_compact_json_that_fits_its_published_schema(daemon, ask, to
         assert value not in (None, "", {})
 
 
+@pytest.mark.parametrize(("tool", "action", "arguments"), CALLS)
+def test_a_result_has_no_long_ids(daemon, ask, tool, action, arguments):  # noqa: F811
+    assert not re.search(r"[0-9a-f]{64}", ask(tool, action=action, **arguments).content[0].text)
+
+
+@pytest.mark.parametrize(("tool", "action", "arguments"), CALLS)
+def test_null_may_be_sent_for_every_parameter_not_used(daemon, ask, advertised, tool, action, arguments):  # noqa: F811
+    nulls = dict.fromkeys(advertised[tool].input_schema["properties"])
+    assert not ask(tool, **{**nulls, "action": action, **arguments}).is_error
+
+
 def _values(node):
     if isinstance(node, dict):
         for value in node.values():

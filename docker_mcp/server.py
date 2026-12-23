@@ -15,7 +15,7 @@ from mcp.server.mcpserver import MCPServer
 from mcp.types import CallToolRequestParams, ToolAnnotations
 
 import docker_mcp._hosts as _hosts
-from docker_mcp._actions import ALL_HOSTS, HOST, Tool, check_arguments
+from docker_mcp._actions import ALL_HOSTS, HOST, Tool, check_arguments, without_nulls
 from docker_mcp._call import Route
 from docker_mcp._env import env_flag, read_env
 from docker_mcp._operations import OPERATIONS, Effect, changes_host
@@ -50,8 +50,9 @@ class StrictArguments(Extension):
         """
         record = _tool_registry.get(params.name)
         if record is not None and record.metadata is not None:
+            params.arguments = without_nulls(record.metadata.arg_model, params.arguments or {})
             # As the SDK is about to read them: some clients send a list as a string of JSON.
-            arguments = record.metadata.pre_parse_json(params.arguments or {})
+            arguments = record.metadata.pre_parse_json(params.arguments)
             try:
                 check_arguments(record.tool, record.metadata.arg_model, arguments)
             except ToolInputError as exc:

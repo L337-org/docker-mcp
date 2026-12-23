@@ -47,6 +47,10 @@ def test_a_default_given_for_another_action_is_not_a_mistake(daemon, ask):  # no
     assert not ask("container", action="inspect", container="web", all=False, tail=None, context=0).is_error
 
 
+def test_a_null_for_a_parameter_the_tool_does_not_have_is_still_refused(ask):
+    assert "has no argument 'nmae'" in ask("container", action="list", nmae=None).content[0].text
+
+
 def test_a_list_sent_as_a_string_of_json_is_read_as_the_sdk_reads_it(daemon, ask):  # noqa: F811
     result = ask("container", action="inspect", container="web", fields='["image"]')
     assert set(result.structured_content["container"]) == {"name", "id", "image"}

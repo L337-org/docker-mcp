@@ -81,7 +81,7 @@ of that works, change the shared module, once.
    Docker sends the tool, so that a secret is planted in all of it; that then holds the tool to everything above.
    Add it to the tools `tests/test_server.py` says are offered.  Its own behaviour in `tests/test_<name>_tool.py`,
    called through the `ask` fixture as a client would; and every action against a real daemon, locally and over SSH,
-   in `tests/integration/`.
+   in `tests/integration/`, with a test like `test_reading_changes_nothing` for a tool that only reads.
 10. **Sizes**: raise the ceilings in `tests/test_surface_budget.py` to what the tool measures plus about two per
    cent, and add its default results there, on objects of ordinary size.
 11. **`README.md`**, if what an agent can do has changed.
