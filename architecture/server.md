@@ -101,6 +101,7 @@ area).  Underscore-prefixed modules (`_cli.py`, `_utils.py`) are helpers the oth
 | `docker_mcp/backend/_ssh_proxy.py` | Per-call paramiko proxy (dial-stdio) plus the remote-exec and file-staging primitives, so CLI-backed tools reach `ssh://` daemons without a system `ssh` binary (private) | - |
 | `docker_mcp/backend/_utils.py` | Shared helpers (private) | - |
 | `docker_mcp/backend/_labels.py` | Provenance labels stamped on created resources (private) | - |
+| `docker_mcp/backend/_record.py` | What this server did to each container, kept in memory so that a diagnosis can say what was its own doing (private) | - |
 | `docker_mcp/backend/_results.py` | Results too large for one reply: output through a file, search filters, paging from memory (private) | - |
 | `docker_mcp/backend/system.py` | `DockerClient` - connection and low-level client | docker-py |
 | `docker_mcp/backend/containers.py` | Container lifecycle and management | docker-py |
@@ -141,6 +142,7 @@ cleaned up.
 
 `run`, `start` and `restart` also look at the container again a second after starting it, unless it has already
 stopped or been restarted, since one that fails usually does so at once and Docker reports the start as a success.
+`kill` with a `signal` does the same, since a container takes a moment to act on one.
 
 A new exception needs the same case: a quick run-and-answer that would otherwise take several calls, with the
 wait bounded in the same way.

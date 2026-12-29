@@ -13,6 +13,7 @@
 
 from datetime import UTC, datetime
 
+from docker_mcp._words import written
 from docker_mcp.backend._utils import env_flag, package_version
 
 # Prefix for the provenance labels. A single constant so the namespace is trivially rebrandable.
@@ -46,7 +47,7 @@ def provenance_labels(created_by: str) -> dict[str, str]:
         MANAGED_LABEL: "true",
         f"{LABEL_PREFIX}.version": package_version(),
         f"{LABEL_PREFIX}.tool": created_by,
-        f"{LABEL_PREFIX}.created": datetime.now(UTC).isoformat().replace("+00:00", "Z"),
+        f"{LABEL_PREFIX}.created": written(datetime.now(UTC)) or "",
     }
 
 

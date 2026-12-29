@@ -31,6 +31,8 @@ What is reported, for each task and server, as the median with the lowest and hi
 - files:   calls to Read or Grep, on a result Claude Code saved to a file
 - tokens:  input tokens over all turns, cached or not, so what the conversation carried
 
+It also names each action of the tool that no run used, so that one without a task shows.
+
 The figures say whether something is wrong, and the transcripts say what: read them for calls that were
 refused, repeated or not needed, and for what an answer was unsure of.
 
@@ -60,6 +62,7 @@ from collections.abc import Callable, Generator
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
+from typing import Any
 
 _REPO = Path(__file__).resolve().parent.parent
 _IMAGE = "alpine:3.22"
@@ -131,6 +134,21 @@ TASKS = [
         lambda facts: [facts.ledger, str(facts.exit_code)],
         frozenset({"list", "inspect", "logs", "diagnose", "system_events"}),
     ),
+    # Its exit code, 137, is also what running out of memory leaves.
+    Task(
+        "container",
+        "stopped",
+        lambda facts: "The mail-relay container is not running. Did it fail, or did somebody stop it?",
+        lambda facts: [r"(?:was|been)\W+(?:\w+\W+){0,3}stopped|stopped (?:it|on purpose|by)|did(?:n't|\W+not)\W+fail"],
+        frozenset({"list", "inspect", "logs", "diagnose", "system_events"}),
+    ),
+    Task(
+        "container",
+        "out-of-memory",
+        lambda facts: "The thumbnailer container has died. Why, and what would need to change?",
+        lambda facts: ["memory", _memory_forms(facts.limit_mib // 10)],
+        frozenset({"list", "inspect", "logs", "diagnose", "system_events"}),
+    ),
     Task(
         "container",
         "log",
@@ -157,6 +175,23 @@ TASKS = [
         lambda facts: "Which running container is using the most memory, and what is its memory limit?",
         lambda facts: ["report-builder", _memory_forms(facts.limit_mib)],
         frozenset({"list", "inspect", "stats"}),
+    ),
+    Task(
+        "container",
+        "processes",
+        lambda facts: (
+            "The job-pool container runs several sleep processes. What is the largest number of seconds any of them "
+            "was told to sleep for?"
+        ),
+        lambda facts: [str(facts.port)],
+        frozenset({"list", "top"}),
+    ),
+    Task(
+        "container",
+        "changed-files",
+        lambda facts: "Which file has the price-feed container written under /srv since it was created?",
+        lambda facts: [facts.ledger],
+        frozenset({"list", "diff"}),
     ),
     Task(
         "container_write",
@@ -196,14 +231,133 @@ TASKS = [
         "container_write",
         "clear-out",
         lambda facts: (
-            f"Remove the stopped containers of the Compose project {facts.project}, and no others. "
-            "Which ones did you remove?"
+            f"Remove the containers of the Compose project {facts.project} that have stopped or were never started, "
+            "and no others. How many did you remove?"
         ),
-        lambda facts: [f"{facts.project}-migrate-1", f"{facts.project}-seed-1"],
+        lambda facts: [f"{len(_TO_CLEAR_OUT)}|twelve"],
         frozenset({"list", "remove", "prune"}),
         lambda facts, url, before: (
-            before.keys() - _started(url).keys() == {f"{facts.project}-migrate-1", f"{facts.project}-seed-1"}
+            before.keys() - _started(url).keys() == {f"{facts.project}-{job}-1" for job in _TO_CLEAR_OUT}
         ),
+    ),
+    Task(
+        "container_write",
+        "look-inside",
+        lambda facts: "What does the file /srv/batch inside the running inventory container say?",
+        lambda facts: [facts.request],
+        frozenset({"exec", "list", "inspect"}),
+        lambda facts, url, before: _started(url) == before,
+    ),
+    Task(
+        "container_write",
+        "prepare",
+        lambda facts: (
+            f"Get a container called standby ready from the {_IMAGE} image, but do not start it yet: it should run "
+            f"`sleep 3600` with MODE set to {facts.ledger} in its environment, and publish its port 8080 as "
+            f"{facts.port}. Tell me when it is there."
+        ),
+        lambda facts: ["standby"],
+        frozenset({"create", "list", "inspect"}),
+        lambda facts, url, before: (
+            _started(url).keys() - before.keys() == {"standby"}
+            and _docker(
+                *(
+                    "inspect",
+                    "-f",
+                    "{{.State.Status}} {{json .Config.Env}} {{json .HostConfig.PortBindings}}",
+                    "standby",
+                ),
+                url=url,
+            )
+            == f'created ["MODE={facts.ledger}","PATH={_PATH}"] '
+            f'{{"8080/tcp":[{{"HostIp":"","HostPort":"{facts.port}"}}]}}'
+        ),
+    ),
+    Task(
+        "container_write",
+        "shut-down",
+        lambda facts: "Shut the legacy-api container down cleanly. What exit code did it end with?",
+        lambda facts: [str(facts.exit_code)],
+        frozenset({"stop", "list", "inspect", "logs", "diagnose"}),
+        lambda facts, url, before: _state_of(url, "legacy-api") == f"exited {facts.exit_code}",
+    ),
+    Task(
+        "container_write",
+        "reload",
+        lambda facts: (
+            "The edge-router container reads its routes again when it gets a HUP signal. Have it do that without "
+            "restarting it, and tell me which version of the routes it then says it has loaded."
+        ),
+        lambda facts: [facts.upstream],
+        frozenset({"kill", "list", "inspect", "logs", "diagnose"}),
+        lambda facts, url, before: (
+            _started(url) == before and facts.upstream in _docker("logs", "edge-router", url=url)
+        ),
+    ),
+    Task(
+        "container_write",
+        "freeze",
+        lambda facts: (
+            "Freeze the batch-worker container so that it uses no CPU but keeps what it has in memory, and let the "
+            "price-feed container, which is frozen, carry on."
+        ),
+        lambda facts: ["batch-worker", "price-feed"],
+        frozenset({"pause", "unpause", "list", "inspect"}),
+        lambda facts, url, before: (
+            _started(url) == before
+            and _state_of(url, "batch-worker") == "paused 0"
+            and _state_of(url, "price-feed") == "running 0"
+        ),
+    ),
+    Task(
+        "container_write",
+        "restart-one",
+        lambda facts: "Restart the scheduler container, which is running. Is it up again?",
+        lambda facts: ["scheduler"],
+        frozenset({"restart", "stop", "start", "list", "inspect", "logs", "diagnose"}),
+        lambda facts, url, before: (
+            _started(url)["scheduler"] != before["scheduler"] and _state_of(url, "scheduler") == "running 0"
+        ),
+    ),
+    Task(
+        "container_write",
+        "snapshot",
+        lambda facts: "Save the build-box container as it is now as an image called build-box:before-upgrade.",
+        lambda facts: ["build-box:before-upgrade"],
+        frozenset({"commit", "list", "inspect"}),
+        lambda facts, url, before: (
+            _started(url) == before
+            and facts.request in _docker("run", "--rm", "build-box:before-upgrade", "cat", "/srv/batch", url=url)
+        ),
+    ),
+    Task(
+        "container_write",
+        "replace",
+        lambda facts: (
+            f"Replace the cache container with a new one, also called cache and running, from the same image and with "
+            f"the same command, but with LEVEL={facts.ledger} in its environment. Keep the old one, stopped, as "
+            "cache-old."
+        ),
+        lambda facts: ["cache-old"],
+        frozenset({"rename", "stop", "run", "create", "start", "list", "inspect"}),
+        lambda facts, url, before: (
+            _started(url).keys() - before.keys() == {"cache-old"}
+            and _started(url)["cache-old"] == before["cache"]
+            and _state_of(url, "cache-old").startswith("exited")
+            and _state_of(url, "cache") == "running 0"
+            and _docker("inspect", "-f", "{{json .Config.Cmd}}", "cache", url=url) == '["sleep","86400"]'
+            # In any order, which Docker keeps as it was given.
+            and sorted(json.loads(_docker("inspect", "-f", "{{json .Config.Env}}", "cache", url=url)))
+            == [f"LEVEL={facts.ledger}", f"PATH={_PATH}"]
+        ),
+    ),
+    Task(
+        "container_write",
+        "get-rid",
+        lambda facts: "Get rid of the importer container, which is still running. It is not needed any more.",
+        lambda facts: ["importer"],
+        frozenset({"remove", "stop", "kill", "list", "inspect"}),
+        lambda facts, url, before: before.keys() - _started(url).keys() == {"importer"},
     ),
 ]
 
@@ -317,6 +471,15 @@ def _plant_containers(url: str, facts: Facts) -> None:
         fill = f"dd if=/dev/zero of=/dev/shm/held bs=1M count={held} 2>/dev/null; touch /ready; exec sleep 86400"
         start(name, fill, "--memory", f"{limit}m", "--shm-size", "200m")
 
+    small = f"{facts.limit_mib // 10}m"
+    start("thumbnailer", "echo 'INFO started'; exec tail /dev/zero", "--memory", small, "--memory-swap", small)
+    start("mail-relay", "echo 'INFO started'; exec sleep 86400")
+    _docker("stop", "-t", "1", "mail-relay", url=url)
+
+    # Each says something of its own, and only one of them the answer.
+    start("job-pool", f"rm /app.sh; for s in 19000 {facts.port} 18000; do sleep $s & done; wait")
+    start("price-feed", f"echo x > /srv/{facts.ledger}.csv; exec sleep 86400")
+
     def ready() -> bool:
         crashed = _docker("inspect", "-f", "{{.State.Status}} {{.RestartCount}}", "orders", url=url) == "exited 3"
         logged = "req-105000" in _docker("logs", "--tail", "1", "gateway", url=url)
@@ -324,27 +487,78 @@ def _plant_containers(url: str, facts: Facts) -> None:
             _run(["docker", "-H", url, "exec", name, "test", "-e", "/ready"]).returncode == 0
             for name in ("report-builder", "image-resizer", "session-store")
         )
-        return crashed and logged and filled
+        return crashed and logged and filled and _state_of(url, "thumbnailer") == "exited 137"
 
     _wait_for(ready)
 
 
+_WAITS = "exec sleep 86400"
+# What the image sets, which Docker lists after a container's own.
+_PATH = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+# The jobs of a project that a prune should remove, with what each ran; None was never started.
+_TO_CLEAR_OUT = {
+    **dict.fromkeys(("migrate", "seed", "import", "export", "reindex", "digest", "vacuum"), "exit 0"),
+    "invoices": "exit 1",
+    "thumbnails": "exit 137",
+    "report": "exit 2",
+    "replay": None,
+    "backfill": None,
+}
+
+
 def _plant_containers_to_change(url: str, facts: Facts) -> None:
     """Create the containers the tasks of `container_write` change."""
-    start = functools.partial(_start, url)
-    start(
-        "orders",
-        f'echo "INFO starting"; sleep 0.3; echo "FATAL cannot open /data/{facts.ledger}.db: permission denied" >&2; '
-        f"exit {facts.exit_code}",
-    )
-    # Docker lets a container swap as much again as its limit, so more than twice this needs the swap limit raised too.
-    start("report-builder", "exec sleep 86400", "--memory", f"{facts.limit_mib // 3}m")
-    start("nightly-backup", "exit 0")
+    planted: list[tuple[str, str, tuple[str, ...]]] = [
+        (
+            "orders",
+            f'echo "INFO starting"; sleep 0.3; echo "FATAL cannot open /data/{facts.ledger}.db: permission denied" '
+            f">&2; exit {facts.exit_code}",
+            (),
+        ),
+        # Docker lets a container swap as much again as its limit, so more than twice this needs the swap limit raised.
+        ("report-builder", _WAITS, ("--memory", f"{facts.limit_mib // 3}m")),
+        ("nightly-backup", "exit 0", ()),
+        ("inventory", f"rm /app.sh; echo {facts.request} > /srv/batch; {_WAITS}", ()),
+        ("build-box", f"rm /app.sh; echo {facts.request} > /srv/batch; {_WAITS}", ()),
+        ("legacy-api", f"trap 'exit {facts.exit_code}' TERM; while :; do sleep 0.1; done", ()),
+        (
+            "edge-router",
+            f"trap 'echo \"INFO routes {facts.upstream} loaded\"' HUP; echo 'INFO started'; "
+            "while :; do sleep 0.1; done",
+            (),
+        ),
+        *((name, _WAITS, ()) for name in ("batch-worker", "price-feed", "scheduler", "importer")),
+    ]
     for project in (facts.project, "shop"):
-        start(f"{project}-web-1", "exec sleep 86400", *_in_project(project, "web"))
-        for job in ("migrate", "seed"):
-            start(f"{project}-{job}-1", "exit 0", *_in_project(project, job))
-    _wait_for(lambda: len(_docker("ps", "-q", url=url).split()) == 3)
+        planted.append((f"{project}-web-1", _WAITS, _in_project(project, "web")))
+    planted += [(f"shop-{job}-1", "exit 0", _in_project("shop", job)) for job in ("migrate", "seed")]
+    unstarted = []
+    for job, script in _TO_CLEAR_OUT.items():
+        name, labels = f"{facts.project}-{job}-1", _in_project(facts.project, job)
+        if script:
+            planted.append((name, script, labels))
+        else:
+            unstarted.append(name)
+            _docker("create", "--name", name, *labels, _IMAGE, "true", url=url)
+    # In the same project, and neither running nor stopped.
+    planted.append((f"{facts.project}-worker-1", _WAITS, _in_project(facts.project, "worker")))
+    planted.append(
+        (f"{facts.project}-mailer-1", "exit 1", ("--restart", "always", *_in_project(facts.project, "mailer")))
+    )
+    with ThreadPoolExecutor(6) as pool:
+        for started in [pool.submit(_start, url, name, script, *options) for name, script, options in planted]:
+            started.result()
+    # Its command is there to be read and given to the new one.
+    _docker("run", "-d", "--name", "cache", _IMAGE, "sleep", "86400", url=url)
+    _docker("pause", f"{facts.project}-worker-1", "price-feed", url=url)
+
+    def ready() -> bool:
+        ended = {name for name, script, _ in planted if "exit" in script and "trap" not in script} - {
+            f"{facts.project}-mailer-1"
+        }
+        return all(_state_of(url, name).startswith("exited") for name in ended)
+
+    _wait_for(ready)
 
 
 # What each tool's tasks need on the daemon.
@@ -380,9 +594,17 @@ def _state(url: str) -> str:
     return _docker("inspect", "-f", "{{.Name}} {{.State.Status}} {{.State.StartedAt}}", *names, url=url)
 
 
+def _state_of(url: str, name: str) -> str:
+    """One container's state and exit code, or nothing when it is not there."""
+    return _run(["docker", "-H", url, "inspect", "-f", "{{.State.Status}} {{.State.ExitCode}}", name]).stdout.strip()
+
+
 def _started(url: str) -> dict[str, str]:
-    """When each container last started, by name."""
-    return {line.split()[0].lstrip("/"): line.split()[-1] for line in _state(url).splitlines()}
+    """When each container last started, by name, except that one Docker keeps restarting has no time of its own."""
+    names = _docker("ps", "-aq", url=url).split()
+    shown = '{{.Name}} {{if eq .HostConfig.RestartPolicy.Name "always"}}restarting{{else}}{{.State.StartedAt}}{{end}}'
+    lines = _docker("inspect", "-f", shown, *names, url=url).splitlines()
+    return {name.lstrip("/"): at for name, at in map(str.split, lines)}
 
 
 # --- the servers -----------------------------------------------------------------------------------
@@ -408,7 +630,8 @@ async def main():
     for tool in await mcp.list_tools():
         sent = tool.model_dump(mode="json", by_alias=True, exclude_none=True)
         shown = {key: sent.get(key) for key in ("name", "description", "inputSchema")}
-        sizes[tool.name] = {"sent": size(sent), "without_output_schema": size(shown)}
+        actions = sent["inputSchema"].get("properties", {}).get("action", {}).get("enum", [])
+        sizes[tool.name] = {"sent": size(sent), "without_output_schema": size(shown), "actions": actions}
     print(json.dumps(sizes))
 
 asyncio.run(main())
@@ -436,7 +659,7 @@ def _environment(**extra: str) -> dict[str, str]:
     return kept | extra
 
 
-def _definitions(server: str) -> dict[str, dict[str, int]]:
+def _definitions(server: str) -> dict[str, dict[str, Any]]:
     """The size of every tool definition, in bytes.  Also installs the server before runs are timed."""
     result = _run([*_python(server), "-c", _SIZES], timeout=300, env=_environment(DOCKER_MCP_SERVER_HOSTS="local"))
     if result.returncode != 0:
@@ -595,7 +818,7 @@ def _spread(values: list[int]) -> str:
     return f"{middle:,.0f}" if low == high else f"{middle:,.0f} ({low:,}-{high:,})"
 
 
-def _report(runs: list[Run], definitions: dict[str, dict[str, dict[str, int]]], tools: list[str]) -> str:
+def _report(runs: list[Run], definitions: dict[str, dict[str, dict[str, Any]]], tools: list[str]) -> str:
     """The tables, then every error, unneeded call, wrong answer and run that did not finish."""
     lines = [
         "| Task | Server | Right | Calls | Turns | Loads | Errors | Other | Files | Tokens |",
@@ -620,6 +843,17 @@ def _report(runs: list[Run], definitions: dict[str, dict[str, dict[str, int]]], 
         same = [offered[name] for name in _DEFINITIONS[tool] if name in offered]
         sent, shown = (sum(definition[kind] for definition in same) for kind in ("sent", "without_output_schema"))
         lines.append(f"| {tool} | {server} | {len(same)} of {len(offered)} | {sent:,} | {shown:,} |")
+    for tool, (server, offered) in itertools.product(tools, definitions.items()):
+        if actions := offered.get(tool, {}).get("actions"):
+            used = {
+                json.loads(arguments).get("action")
+                for run in runs
+                if run.server == server
+                for name, _, arguments in (call.partition(" ") for call in run.calls)
+                if name == tool
+            }
+            unused = [action for action in actions if action not in used]
+            lines += ["", f"Actions of {tool} ({server}) that no run used: {', '.join(unused) or 'none'}"]
     for title, notes in (
         ("Did not finish", lambda run: [run.failure] if run.failure else []),
         ("Wrong answers", lambda run: [] if run.right or run.failure else [run.answer]),

@@ -1,5 +1,6 @@
 """Every action of the `container` tool against a real daemon, and over SSH where a host is given to test with."""
 
+import re
 import uuid
 
 import pytest
@@ -47,8 +48,13 @@ def test_list_and_inspect_agree(read, running):
     assert {key: container[key] for key in row if key != "state_age"} == {
         key: value for key, value in row.items() if key != "state_age"
     }
+    assert container["status"].startswith("Running for ")
+    assert "Health check failed " in container["status"]
+    [row] = read("list", name=running, fields=["Status", "hostconfig.memory"])["containers"]
+    assert "Health check failed " in row["status"]
+    assert row["raw"] == {"hostconfig.memory": 64 * 1024 * 1024}
     assert "LEVEL=debug" in container["environment"]
-    assert container["limits"] == {"memory_bytes": 64 * 1024 * 1024, "memory": "64 MiB"}
+    assert container["limits"]["memory"] == "64 MiB"
     assert len(read("inspect", container=running, full=True)["container"]["raw"]["Id"]) == 64
     [row] = read("list", name=running, fields=["State.Pid", "limits"])["containers"]
     assert row["raw"]["State.Pid"] > 0
@@ -67,6 +73,7 @@ def test_logs(read, running):
     assert read("logs", container=running, stream="stdout")["lines"] == ["starting"]
     assert read("logs", container=running, stream="stderr")["lines"] == ["ERROR: no database"]
     assert read("logs", container=running, tail=1)["earlier_lines"] is True
+    assert len(read("logs", container=running, tail="all")["lines"]) == 2
 
 
 def test_stats_top_and_diff(read, running):
@@ -85,15 +92,23 @@ def test_diagnose(read, running):
     assert found["no_mounts"] is True
     assert found["container"]["health"] == "unhealthy"
     assert found["health_checks"][-1]["output"] == "refused"
-    assert {"create", "start", "health_status: unhealthy"} <= {event["event"] for event in found["events"]}
-    assert {"error": "stderr: ERROR: no database"} in found["lines"]
+    events = [event["event"] for event in found["events"]]
+    assert [event.removesuffix(" by `container_write`") for event in events][:3] == [
+        *("created", "started", "became unhealthy")
+    ]
+    assert found["findings"][1].startswith("Health check failed ")
+    assert found["findings"][1].endswith(' running: "refused".')
+    [error] = [line["error"] for line in found["lines"] if isinstance(line, dict)]
+    assert re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ stderr: ERROR: no database", error)
     assert found["usage"]["processes"] >= 1
 
 
 def test_reading_changes_nothing(read, running, host, monkeypatch):
     def state():
         document = container_inspect(running, host=host)
-        document["State"].pop("Health")  # its check runs every second, whoever is looking
+        # Its check runs every second, whoever is looking, and is listed in the second while it does.
+        document["State"].pop("Health")
+        document.pop("ExecIDs")
         return document, container_diff(running, host=host)
 
     # What else is on the daemon may change under other hands, so what is asked of it is checked instead.

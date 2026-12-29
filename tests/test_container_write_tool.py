@@ -1,6 +1,7 @@
 """The `container_write` tool as a client calls it, on a Docker that answers from memory."""
 
 import re
+from datetime import datetime
 from unittest.mock import MagicMock
 
 import pytest
@@ -9,6 +10,8 @@ import urllib3
 from docker.errors import APIError, NotFound
 
 from docker_mcp import _plans
+from docker_mcp._words import age, moment
+from docker_mcp.exceptions import RedactionResetError
 from docker_mcp.tools import containers as tool
 from tests.test_container_tool import Docker, daemon, daemons, made, wrote  # noqa: F401 - fixtures
 
@@ -41,21 +44,20 @@ def error(status, text):
 
 def becomes(container, *states, policy=None, restarts=(0, 0, 0)):
     """Have a container go through these states, one each time it is read after it is acted on; None is gone."""
-    documents = iter(
-        [
-            state
-            and container.attrs
-            | {
-                "State": dict(zip(("Status", "ExitCode"), state, strict=True)) | {"StartedAt": BEFORE},
-                "RestartCount": count,
-                "HostConfig": {"RestartPolicy": policy or {}},
-            }
-            for state, count in zip(states, restarts, strict=False)
-        ]
-    )
+    documents = [
+        state
+        and container.attrs
+        | {
+            "State": dict(zip(("Status", "ExitCode"), state, strict=True)) | {"StartedAt": BEFORE},
+            "RestartCount": count,
+            "HostConfig": {"RestartPolicy": policy or {}},
+        }
+        for state, count in zip(states, restarts, strict=False)
+    ]
 
     def read(*_):
-        document = next(documents)
+        # Its log is read of it as it was last seen.
+        document = documents.pop(0) if len(documents) > 1 else documents[0]
         if document is None:
             raise NotFound("No such container")
         container.attrs = document
@@ -88,62 +90,192 @@ def web(daemon):  # noqa: F811
 
 # --- the state an action left it in ------------------------------------------------------------------
 
+_UP = "Started, and still up a second later."
+# What the stand-in has in its log.
+_LOGGED = 'Last line logged like an error: "Error: boom".'
+_LOST = "It failed or was stopped: Docker's events from then are no longer kept."
+_ENDED = "Started, but did not stay up.  Exited with code 0."
+_SINCE = f"Running for {age(moment(BEFORE))}."
+_GONE = "Started, then stopped and was removed."
+
+
+def _failed(code):
+    return f"Started, but did not stay up.  Exited with code {code}.  {_LOST}  {_LOGGED}"
+
+
+def _looping(code, count):
+    policy = f"In a restart loop: restarted {count} by policy always."
+    return f"Exited with code {code}.  {_LOST}  {policy}  {_LOGGED}"
+
 
 @pytest.mark.parametrize(
-    ("states", "restarts", "policy", "state"),
+    ("states", "restarts", "policy", "expected"),
     [
         # Looked at once more a second later, since one that fails at once has by then.
-        ([("running", 0), ("running", 0)], (0, 0), None, "exited (3) -> running"),
-        ([("running", 0), ("exited", 1)], (0, 0), None, "exited (3) -> exited (1)"),
+        ([("running", 0), ("running", 0)], (0, 0), None, {"state": "running", "status": f"{_UP}  {_LOGGED}"}),
+        ([("running", 0), ("exited", 1)], (0, 0), None, {"state": "exited", "exit_code": 1, "status": _failed(1)}),
         # Ended by the first look, so there is no second.
-        ([("exited", 0)], (0,), None, "exited (3) -> exited (0)"),
-        ([("exited", 0)], (0,), "on-failure", "exited (3) -> exited (0)"),
+        ([("exited", 0)], (0,), None, {"state": "exited", "exit_code": 0, "status": _ENDED}),
+        ([("exited", 0)], (0,), "on-failure", {"state": "exited", "exit_code": 0, "status": _ENDED}),
         # Its policy is restarting it, which has shown already what it does.
-        ([("restarting", 3)], (1,), "always", "exited (3) -> restarting (3), restarted 1 time"),
-        ([("running", 0)], (2,), "always", "exited (3) -> running, restarted 2 times"),
-        ([("running", 0), ("restarting", 3)], (0, 1), "always", "exited (3) -> restarting (3), restarted 1 time"),
+        (
+            [("restarting", 3)],
+            (1,),
+            "always",
+            {"state": "restarting", "exit_code": 3, "restart_count": 1, "status": _looping(3, "once")},
+        ),
+        (
+            [("running", 0)],
+            (2,),
+            "always",
+            {
+                "state": "running",
+                "restart_count": 2,
+                "status": f"{_SINCE}  Restarted 2 times by its restart policy.  {_LOGGED}",
+            },
+        ),
+        (
+            [("running", 0), ("restarting", 3)],
+            (0, 1),
+            "always",
+            {"state": "restarting", "exit_code": 3, "restart_count": 1, "status": _looping(3, "once")},
+        ),
         # It removed itself.
-        ([None], (0,), None, "exited (3) -> removed"),
-        ([("running", 0), None], (0, 0), None, "exited (3) -> removed"),
-        ([("removing", 4)], (0,), None, "exited (3) -> removing (4)"),
+        ([None], (0,), None, {"state": "removed", "status": _GONE}),
+        ([("running", 0), None], (0, 0), None, {"state": "removed", "status": _GONE}),
+        ([("removing", 4)], (0,), None, {"state": "removing", "exit_code": 4, "status": _failed(4)}),
     ],
 )
 @pytest.mark.parametrize("action", ["start", "restart"])
-def test_a_start_says_what_came_of_it(web, write, monkeypatch, action, states, restarts, policy, state):
+def test_a_start_says_what_came_of_it(web, write, monkeypatch, action, states, restarts, policy, expected):
     slept = []
     monkeypatch.setattr(tool.time, "sleep", slept.append)
     web.attrs |= {"State": {"Status": "exited", "ExitCode": 3}, "RestartCount": 5}
     becomes(web, *states, restarts=restarts, policy=policy and {"Name": policy})
     found = write(action, container="web")
-    assert found["state"] == state
-    assert found.get("restart_policy") == (policy if states[-1] else None)
+    if policy:
+        expected = expected | {"restart_policy": policy}
+    assert found == {"name": "web", "id": "776562000000", "state_before": "exited"} | expected
     assert len(slept) == len(states) - 1
 
 
 def test_starting_one_that_runs_does_not_count_its_restarts_from_before(web, write):
     web.attrs["RestartCount"] = 5
     becomes(web, ("running", 0), ("running", 0), restarts=(5, 5), policy={"Name": "always"})
-    assert write("start", container="web")["state"] == "running -> running"
+    found = write("start", container="web")
+    assert (found["state_before"], found["state"]) == ("running", "running")
+    assert found["status"].startswith("Already running, so not started.")
+    assert "restart_count" not in found
+
+
+@pytest.fixture
+def happening(web, monkeypatch):
+    """Have Docker record what an action did, at the time the stand-in's clock says."""
+
+    def will(action):
+        now = datetime.fromisoformat("2026-01-02T04:00:00Z").timestamp()
+        first = {"stop": ["kill 15", "stop", "die 0"], "kill": ["kill 9", "die 137"]}.get(action, [action])
+        events = [
+            {"time": now + at, "Action": name, "Actor": {"ID": web.id, "Attributes": {key: code} if code else {}}}
+            for at, (name, _, code) in enumerate(event.partition(" ") for event in ["start", *first])
+            for key in ["signal" if name == "kill" else "exitCode"]
+        ]
+        events[0]["time"] -= 60
+        monkeypatch.setattr("docker_mcp.backend.containers.system_events", lambda **_: events)
+
+    return will
+
+
+def test_a_change_is_not_lost_when_why_cannot_be_read(web, write, monkeypatch):
+    def fails(**_):
+        raise ConnectionResetError(54, "reset")
+
+    monkeypatch.setattr("docker_mcp.backend.containers.system_events", fails)
+    becomes(web, ("exited", 0))
+    found = write("stop", container="web")
+    assert (found["state"], found["status"]) == (
+        "exited",
+        "Exited with code 0.",
+    )
+    assert "reset" in found["unavailable"]["events"]
 
 
 @pytest.mark.parametrize(
-    ("action", "after", "state"),
+    ("action", "after", "expected"),
     [
-        ("stop", ("exited", 0), "running -> exited (0)"),
-        ("kill", ("exited", 137), "running -> exited (137)"),
-        ("pause", ("paused", 0), "running -> paused"),
-        ("unpause", ("running", 0), "running -> running"),
+        ("stop", ("exited", 0), {"state": "exited", "exit_code": 0, "status": "Stopped by `container_write`."}),
+        (
+            "kill",
+            ("exited", 137),
+            {
+                "state": "exited",
+                "exit_code": 137,
+                "status": "Killed by `container_write` with SIGKILL.",
+            },
+        ),
+        (
+            "pause",
+            ("paused", 0),
+            {
+                "state": "paused",
+                "status": "Paused by `container_write`.",
+            },
+        ),
+        ("unpause", ("running", 0), {"state": "running", "status": "Running again."}),
     ],
 )
-def test_each_change_gives_the_state_it_left(web, write, action, after, state):
+def test_each_change_gives_the_state_it_left(web, write, happening, action, after, expected):
     becomes(web, after)
-    assert write(action, container="web") == {"name": "web", "id": "776562000000", "state": state}
+    happening(action)
+    found = write(action, container="web")
+    assert found == {"name": "web", "id": "776562000000", "state_before": "running"} | expected
 
 
 def test_a_signal_is_given_a_moment_to_act(web, write):
     becomes(web, ("running", 0), ("exited", 0))
-    assert write("kill", container="web", signal="TERM")["state"] == "running -> exited (0)"
+    assert write("kill", container="web", signal="TERM")["state"] == "exited"
     web.kill.assert_called_once_with(signal="TERM")
+
+
+def test_a_signal_it_lives_through_is_said_to_be(web, write):
+    becomes(web, ("running", 0), ("running", 0))
+    assert write("kill", container="web", signal="HUP")["status"] == "Still running a second after the signal."
+
+
+@pytest.mark.parametrize("action", ["start", "restart"])
+def test_a_start_that_fails_says_why_from_the_log(web, write, action):
+    web.logs.side_effect = lambda **asked: iter([b"ready\nFATAL no such file: /data/x.db\n"] if asked["stderr"] else [])
+    becomes(web, ("exited", 3))
+    assert write(action, container="web")["status"].endswith(
+        '  Last line logged like an error: "FATAL no such file: /data/x.db".'
+    )
+
+
+def test_a_restart_says_how_the_run_before_ended(web, write, monkeypatch):
+    now = datetime.fromisoformat("2026-01-02T04:00:00Z").timestamp()
+    happened = [("start", {}), ("kill", {"signal": "15"}), ("kill", {"signal": "9"}), ("stop", {})]
+    happened += [("die", {"exitCode": "137"}), ("start", {}), ("restart", {})]
+    events = [
+        {"time": now + at, "Action": name, "Actor": {"ID": web.id, "Attributes": more}}
+        for at, (name, more) in enumerate(happened)
+    ]
+    monkeypatch.setattr("docker_mcp.backend.containers.system_events", lambda **_: events)
+    becomes(web, ("running", 0), ("running", 0))
+    assert write("restart", container="web")["status"].startswith(f"Ignored SIGTERM, so killed after 1 s.  {_UP}")
+
+
+def test_a_start_that_goes_well_says_what_that_rests_on(web, write):
+    web.logs.side_effect = lambda **_: iter([])
+    becomes(web, ("running", 0), ("running", 0))
+    assert write("restart", container="web")["status"] == f"{_UP}  Nothing like an error logged.  No health check."
+
+
+def test_the_log_is_read_only_for_what_starting_it_came_to(web, write):
+    becomes(web, ("exited", 3))
+    write("stop", container="web")
+    becomes(web, ("exited", 0))
+    write("start", container="web")
+    web.logs.assert_not_called()
 
 
 def test_what_explains_a_state_is_with_it(web, write):
@@ -239,14 +371,16 @@ def test_labels_given_with_the_other_options_do_not_replace_the_servers_own(daem
 
 
 def test_a_new_container_has_no_state_from_before(web, write):
-    assert write("create", image="app:1")["state"] == "running"
+    assert "state_before" not in write("create", image="app:1")
     becomes(web, ("exited", 4))
-    assert write("run", image="app:1")["state"] == "exited (4)"
+    found = write("run", image="app:1")
+    assert found == {"name": "web", "id": "776562000000", "state": "exited", "exit_code": 4, "status": _failed(4)}
 
 
 def test_a_new_container_gone_already_is_still_named(web, write):
     becomes(web, None)
-    assert write("run", image="app:1", auto_remove=True) == {"name": "web", "id": "776562000000", "state": "removed"}
+    found = write("run", image="app:1", auto_remove=True)
+    assert found == {"name": "web", "id": "776562000000", "state": "removed", "status": _GONE}
 
 
 @pytest.mark.parametrize(("status", "again"), [(400, False), (500, True)])
@@ -259,6 +393,44 @@ def test_one_that_cannot_start_is_named_as_it_is_still_there(web, refused, statu
     # What the call itself got wrong will be wrong again.
     assert ("Try again" in text) is again
     web.remove.assert_not_called()
+
+
+@pytest.mark.parametrize("arguments", [{}, {"wait": True, "auto_remove": True}])
+@pytest.mark.parametrize("settled", [False, True])
+def test_one_that_started_is_never_said_not_to_have(web, refused, arguments, settled):
+    """Whether its state cannot be read at once, or only at the second look."""
+    reset = ConnectionResetError(54, "reset")
+    if settled:
+        becomes(web, ("running", 0))
+        web.collection.get = MagicMock(side_effect=reset)
+        started = web.start.side_effect
+
+        def start(**_):
+            started()
+            web.collection.get = MagicMock(side_effect=reset)
+
+        web.start.side_effect = start
+    else:
+        web.collection.get = MagicMock(return_value=web)
+        web.reload.side_effect = reset
+    text = refused("run", image="app:1", **arguments)
+    assert "could not start" not in text
+    assert "'web'" in text
+    if not arguments:
+        assert text.endswith("Do not repeat it: read its state first.")
+    web.remove.assert_not_called()
+
+
+def test_what_was_done_is_told_though_the_containers_state_cannot_be_read(web, daemon, write, refused):  # noqa: F811
+    reset = ConnectionResetError(54, "reset")
+    daemon.containers.get.side_effect = [web, reset]
+    found = write("exec", container="web", command="ls")
+    assert (found["state"], found["lines"]) == ("unknown", ["ready", "stderr: careful"])
+    assert "reset" in found["unavailable"]["state"]
+    daemon.containers.get.side_effect = [web, reset]
+    text = refused("commit", container="web", repository="app")
+    assert "it made the image app:latest (bbbbbbbbbbbb)" in text
+    assert "Do not repeat it" in text
 
 
 def test_one_that_cannot_start_is_removed_if_it_was_to_be(web, daemon, refused):  # noqa: F811
@@ -298,7 +470,8 @@ def ends(web):
 def test_waiting_for_a_run_gives_its_output(web, ends, write, daemon):  # noqa: F811
     ends(0)
     found = write("run", image="app:1", wait=True)
-    assert found == {"name": "web", "id": "776562000000", "state": "exited (0)", "lines": ["out", "stderr: err"]}
+    ended = {"state": "exited", "exit_code": 0}
+    assert found == {"name": "web", "id": "776562000000", **ended, "lines": ["out", "stderr: err"]}
     web.remove.assert_not_called()
     assert "auto_remove" not in daemon.containers.create.call_args.kwargs
 
@@ -311,7 +484,8 @@ def test_it_is_removed_only_once_its_output_is_read(web, ends, write, daemon, ar
     web.logs.side_effect = lambda **asked: order.append("read") or read(**asked)
     web.remove.side_effect = lambda **_: order.append("remove")
     found = write("run", image="app:1", wait=True, **arguments)
-    assert (found["state"], found["lines"]) == ("exited (0), then removed", ["out", "stderr: err"])
+    assert (found["state"], found["exit_code"], found["removed"]) == ("exited", 0, True)
+    assert found["lines"] == ["out", "stderr: err"]
     assert order == ["read", "read", "remove"]
     # Docker's own would have it gone, output and all, before that could be read.
     assert "auto_remove" not in daemon.containers.create.call_args.kwargs
@@ -329,17 +503,22 @@ def test_a_run_that_fails_is_an_error_with_its_output(ends, refused, arguments, 
 def test_a_run_past_the_time_limit_is_left_running_and_said_to_be(web, ends, write):
     ends(None)
     found = write("run", image="app:1", wait=True, auto_remove=True, timeout_seconds=7)
-    assert (found["state"], found["lines"]) == ("running", ["out", "stderr: err"])
-    assert found["still_running"].startswith("after 7 seconds: `container` logs has the rest")
-    web.remove.assert_not_called()
     assert web.wait.call_args.kwargs["timeout"] == 7
+    assert (found["state"], found["lines"]) == ("running", ["out", "stderr: err"])
+    assert not {"exit_code", "removed"} & found.keys()
+    assert found["still_running"].startswith("after 7 seconds: `container` logs has the rest")
+    # `auto_remove` was asked for, and nothing will do it now.
+    assert found["still_running"].endswith("so remove it once it has ended")
+    assert "remove it once" not in write("run", image="app:1", wait=True)["still_running"]
+    web.remove.assert_not_called()
 
 
 def test_output_that_cannot_be_read_does_not_lose_the_exit_code_or_the_container(web, ends, write, refused):
     ends(0)
     web.logs.side_effect = error(500, "does not support reading")
     found = write("run", image="app:1", wait=True, auto_remove=True)
-    assert found["state"] == "exited (0)"
+    assert (found["state"], found["exit_code"]) == ("exited", 0)
+    assert "removed" not in found
     assert "does not support reading" in found["unavailable"]["lines"]
     ends(3)
     text = refused("run", image="app:1", wait=True, auto_remove=True)
@@ -352,7 +531,8 @@ def test_one_that_cannot_be_removed_afterwards_still_gives_its_output(web, ends,
     ends(0)
     web.remove.side_effect = error(500, "device busy")
     found = write("run", image="app:1", wait=True, auto_remove=True)
-    assert (found["state"], found["lines"]) == ("exited (0)", ["out", "stderr: err"])
+    assert (found["exit_code"], found["lines"]) == (0, ["out", "stderr: err"])
+    assert "removed" not in found
     assert "device busy" in found["unavailable"]["auto_remove"]
 
 
@@ -373,9 +553,28 @@ def test_when_the_wait_itself_fails_the_container_is_named_and_kept(web, refused
     web.remove.assert_not_called()
 
 
+def test_a_failed_run_blames_only_what_docker_does(ends, refused):
+    ends(3)
+    text = refused("run", image="app:1", wait=True)
+    assert "exit code 3; it is still there, as 'web'. Its output:" in text
+
+
+def test_the_volumes_docker_made_for_a_run_go_with_it(web, ends, write):
+    ends(0)
+    write("run", image="app:1", wait=True, auto_remove=True)
+    web.remove.assert_called_once_with(v=True, force=False)
+
+
+def test_a_runs_output_is_searched_and_paged_from_its_end(web, ends, write):
+    ends(0)
+    web.logs.side_effect = wrote(b"".join(b"line %d\n" % number for number in range(100)))
+    assert write("run", image="app:1", wait=True, match="line 7", limit=2)["lines"] == ["line 78", "line 79"]
+
+
 def test_exec_gives_its_output_and_the_containers_state(daemon, write):  # noqa: F811
     found = write("exec", container="web", command="ls")
-    assert found == {"name": "web", "id": "776562000000", "state": "running", "lines": ["ready", "stderr: careful"]}
+    ended = {"state": "running", "exit_code": 0}
+    assert found == {"name": "web", "id": "776562000000", **ended, "lines": ["ready", "stderr: careful"]}
 
 
 def test_exec_output_can_be_searched_and_paged_without_running_it_again(daemon, write):  # noqa: F811
@@ -415,6 +614,9 @@ def test_a_command_still_running_is_an_answer_that_says_so(daemon, write, monkey
     assert found["lines"] == ["rea", "stderr: car"]
     assert found["still_running"].startswith("when its output was cut: Docker cannot stop it")
     assert "cut" in found
+    monkeypatch.undo()
+    found = write("exec", container="web", command="sleep", timeout_seconds=7)
+    assert found["still_running"].startswith("after 7 seconds: Docker cannot stop it")
 
 
 # --- what it is --------------------------------------------------------------------------------------
@@ -451,14 +653,23 @@ def test_rename_and_commit_say_what_they_made(web, write):
     assert web.commit.call_args.kwargs["pause"] is False
     web.commit.return_value.attrs = {"Id": "sha256:" + "b" * 64, "RepoTags": []}
     assert write("commit", container="web")["image"] == "untagged"
+    assert web.commit.call_args.kwargs["pause"] is True
 
 
 # --- removing ----------------------------------------------------------------------------------------
 
 
 def test_removing_one(web, write):
-    assert write("remove", container="web", force=True)["state"] == "running -> removed"
+    found = write("remove", container="web", force=True)
+    assert found == {"name": "web", "id": "776562000000", "state_before": "running", "state": "removed"} | {
+        "status": "Removed."
+    }
     web.remove.assert_called_once_with(v=False, force=True)
+
+
+def test_one_is_forced_only_when_that_is_asked_for(web, write):
+    write("remove", container="web")
+    web.remove.assert_called_once_with(v=False, force=False)
 
 
 @pytest.fixture
@@ -478,12 +689,19 @@ def stopped(daemon):  # noqa: F811
     return daemon
 
 
-def test_a_prune_removes_nothing_until_its_plan_is_given_back(stopped, write):
-    planned = write("prune")
+def test_a_prune_removes_what_matches_at_once(stopped, write):
+    assert write("prune") == {"removed": ["a", "b", "c"], "freed": "6 KiB"}
+    assert set(stopped.found) == {"web"}
+    assert write("prune") == {"removed": [], "freed": "0 B"}
+
+
+def test_a_dry_run_removes_nothing_until_its_plan_is_given_back(stopped, write):
+    planned = write("prune", dry_run=True)
     assert planned["containers"][0] == {
         "name": "a",
         "id": "610000000000",
-        "state": "exited (1)",
+        "state": "exited",
+        "exit_code": 1,
         "state_age": "2 days",
         "size": "3 KiB",
         "image": "app:1",
@@ -511,7 +729,7 @@ def test_a_prune_removes_nothing_until_its_plan_is_given_back(stopped, write):
     ],
 )
 def test_one_started_since_the_plan_is_left_and_the_rest_still_go(stopped, write, state, now):
-    plan = write("prune")["plan"]
+    plan = write("prune", dry_run=True)["plan"]
     left = stopped.found["b"]
     left.attrs["State"] = state
     done = write("prune", plan=plan)
@@ -524,7 +742,7 @@ def test_one_started_since_the_plan_is_left_and_the_rest_still_go(stopped, write
 
 
 def test_one_started_as_it_was_being_removed_is_left_too(stopped, write):
-    plan = write("prune")["plan"]
+    plan = write("prune", dry_run=True)["plan"]
     racing = stopped.found["b"]
 
     def refuse(**_):
@@ -538,7 +756,7 @@ def test_one_started_as_it_was_being_removed_is_left_too(stopped, write):
 
 
 def test_one_gone_since_the_plan_is_said_to_be(stopped, write):
-    plan = write("prune")["plan"]
+    plan = write("prune", dry_run=True)["plan"]
     del stopped.found["b"]
     # The same name on another container, which was never on the plan.
     stopped.found["b"] = made("other")
@@ -549,7 +767,7 @@ def test_one_gone_since_the_plan_is_said_to_be(stopped, write):
 
 
 def test_one_that_cannot_be_removed_does_not_stop_the_rest_and_is_an_error(stopped, write, refused):
-    plan = write("prune")["plan"]
+    plan = write("prune", dry_run=True)["plan"]
     stopped.found["b"].remove.side_effect = error(500, "device busy")
     text = refused("prune", plan=plan)
     assert "2 of 3 were removed, freeing 4 KiB: a, c. Not removed: b: 500 Server Error: Reason" in text
@@ -558,7 +776,7 @@ def test_one_that_cannot_be_removed_does_not_stop_the_rest_and_is_an_error(stopp
 
 
 def test_a_plan_no_longer_kept_removes_nothing_and_gives_another(stopped, write):
-    plan = write("prune")["plan"]
+    plan = write("prune", dry_run=True)["plan"]
     _plans._plans.clear()
     again = write("prune", plan=plan)
     assert again["note"].startswith(f"Plan {plan!r} is not kept here any more. This is a new one")
@@ -566,15 +784,21 @@ def test_a_plan_no_longer_kept_removes_nothing_and_gives_another(stopped, write)
     assert len(stopped.found) == 4
 
 
-def test_a_prune_can_skip_the_plan(stopped, write, refused):
-    assert "not both" in refused("prune", plan="p1", skip_plan=True)
-    assert write("prune", skip_plan=True) == {"removed": ["a", "b", "c"], "freed": "6 KiB"}
-    assert write("prune", skip_plan=True) == {"removed": [], "freed": "0 B"}
+def test_a_plan_is_not_carried_out_as_a_dry_run(stopped, refused):
+    assert "not both" in refused("prune", plan="p1", dry_run=True)
+    assert len(stopped.found) == 4
+
+
+def test_one_started_before_a_prune_reached_it_is_left(stopped, write):
+    # Its state is read again before it goes, with or without a plan.
+    stopped.found["b"].attrs["State"] = {"Status": "running", "StartedAt": AFTER}
+    done = write("prune")
+    assert (done["removed"], list(done["left_alone"])) == (["a", "c"], ["b"])
 
 
 def test_there_may_be_nothing_to_prune(stopped, write):
     stopped.found = {}
-    assert write("prune") == {
+    assert write("prune", dry_run=True) == {
         "note": "Nothing matches, so there is nothing to remove.",
         "containers": [],
         "frees": "0 B",
@@ -583,7 +807,7 @@ def test_there_may_be_nothing_to_prune(stopped, write):
 
 def test_a_long_plan_says_what_it_does_not_show(stopped, write, monkeypatch):
     monkeypatch.setattr(tool, "_PLAN_SHOWN", 1)
-    planned = write("prune")
+    planned = write("prune", dry_run=True)
     assert ([container["name"] for container in planned["containers"]], planned["not_shown"]) == (["a"], 2)
     assert write("prune", plan=planned["plan"])["removed"] == ["a", "b", "c"]
 
@@ -601,16 +825,55 @@ def test_every_way_to_choose_reaches_docker(stopped, write, refused):
 # --- hosts and their markers -------------------------------------------------------------------------
 
 
+@pytest.mark.parametrize(
+    ("action", "arguments", "part"),
+    [
+        ("start", {}, "container_past"),
+        ("start", {}, "container_logs"),
+        ("start", {}, "container_inspect"),
+        ("exec", {"command": "ls"}, "container_inspect"),
+        ("commit", {}, "container_inspect"),
+        ("run", {"image": "app:1", "wait": True}, "container_logs"),
+    ],
+)
+def test_an_answer_that_cannot_be_redacted_is_refused_whatever_was_done(
+    web, ends, ask, monkeypatch, action, arguments, part
+):
+    """What an action did is otherwise told though a part cannot be read, but never by way of what may hold a secret."""
+    if action == "run":
+        ends(0)
+    else:
+        becomes(web, ("exited", 3) if part != "container_inspect" else ("running", 0), ("running", 0))
+        arguments = {"container": "web", **arguments}
+
+    def refuses(*_, **__):
+        raise RedactionResetError("start again")
+
+    monkeypatch.setattr(tool.backend, part, refuses)
+    answer = ask("container_write", action=action, **arguments)
+    assert answer.is_error
+    assert "start again" in answer.content[0].text
+    assert "Do not repeat it" not in answer.content[0].text
+
+
 def test_a_plan_is_for_the_host_it_was_made_on(daemons, write, refused):  # noqa: F811
     for client in daemons.values():
         client.found = {"old": made("old", "exited", "Exited (0) 1 day ago")}
         client.found["old"].attrs["State"] = {"Status": "exited", "StartedAt": BEFORE}
-    plan = write("prune", host="dev")["plan"]
+    plan = write("prune", host="dev", dry_run=True)["plan"]
     assert "is not kept here" in write("prune", host="prod", plan=plan)["note"]
     daemons["prod"].found["old"].remove.assert_not_called()
     assert write("prune", host="dev", plan=plan)["removed"] == ["old"]
     assert "`host` is required" in refused("prune")
     assert "one host at a time" in refused("prune", host="*")
+
+
+def test_one_that_cannot_start_is_removed_from_the_host_it_was_made_on(daemons, refused):  # noqa: F811
+    for client in daemons.values():
+        client.found["web"].start.side_effect = error(400, "no such binary")
+    refused("run", host="prod", image="app:1", wait=True, auto_remove=True)
+    daemons["prod"].found["web"].remove.assert_called_once()
+    daemons["dev"].found["web"].remove.assert_not_called()
 
 
 @pytest.mark.parametrize("marker", ["ro", "nd"])

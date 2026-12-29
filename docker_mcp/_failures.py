@@ -16,6 +16,7 @@ from docker_mcp.exceptions import (
     CapabilityError,
     DockerMcpError,
     RemoteFailureError,
+    StateUnreadError,
     ToolInputError,
     ToolRefusalError,
 )
@@ -115,6 +116,8 @@ def _next_step(exc: BaseException, not_found: str) -> str:
         return "Trying again will not help: tell the user what is missing."
     if isinstance(exc, ToolRefusalError):
         return "Trying again will not help: tell the user why it was refused."
+    if isinstance(exc, StateUnreadError):
+        return "Do not repeat it: read its state first."
     if isinstance(exc, RemoteFailureError):
         return "Try again if the reason may pass; otherwise tell the user."
     # An argument the caller can correct, whose message says how.

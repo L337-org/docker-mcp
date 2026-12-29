@@ -7,6 +7,7 @@ from typing import Annotated, NotRequired, TypedDict
 from pydantic import Field
 
 from docker_mcp._output import Rows
+from docker_mcp._words import written
 from docker_mcp.backend._log_lines import LogLine, LogReading
 
 _ERROR_LINE = re.compile(
@@ -32,6 +33,10 @@ class ErrorLine(TypedDict):  # noqa: DOC601,DOC603
     """A log line that looks like an error."""
 
     error: str
+
+
+def _time_of(line: LogLine) -> str:
+    return f"{written(line['at'])} " if "at" in line else ""
 
 
 def _from_stderr(line: LogLine) -> str:
@@ -62,13 +67,11 @@ def shown(reading: LogReading, timestamps: bool, *, mark_stderr: bool = True) ->
         Logs: the lines, with when the first and last were written
     """
     lines = [
-        (f"{line['at']} " if timestamps and "at" in line else "")
-        + (_from_stderr(line) if mark_stderr else "")
-        + line["text"]
+        (_time_of(line) if timestamps else "") + (_from_stderr(line) if mark_stderr else "") + line["text"]
         for line in reading["lines"]
     ]
     result = Logs(lines=lines)
-    times = [line["at"] for line in reading["lines"] if "at" in line]
+    times = [text for line in reading["lines"] if (text := written(line.get("at")))]
     if times:
         result["first_at"], result["last_at"] = times[0], times[-1]
     if reading["earlier"]:
@@ -90,8 +93,22 @@ def shortened(text: str, most: int) -> str:
     return text if more <= 0 else f"{text[:most]}... ({more} more characters)"
 
 
+def looks_like_an_error(text: str) -> bool:
+    """Whether a log line reads like an error.
+
+    Args:
+        text: the whole line, since what says so may be anywhere in it
+
+    Returns:
+        bool: whether it does
+    """
+    return bool(_ERROR_LINE.search(text))
+
+
 def errors_marked(lines: Iterable[LogLine], most: int) -> list[str | ErrorLine]:
-    """Log lines for a diagnosis: each cut to a length, with those from stderr and those that look like errors marked.
+    """Log lines for a diagnosis: each cut to a length and given its time, to set beside the events.
+
+    Those from stderr are marked, and those that look like errors.
 
     Args:
         lines: the lines
@@ -102,7 +119,7 @@ def errors_marked(lines: Iterable[LogLine], most: int) -> list[str | ErrorLine]:
     """
     marked: list[str | ErrorLine] = []
     for line in lines:
-        text = _from_stderr(line) + shortened(line["text"], most)
+        text = _time_of(line) + _from_stderr(line) + shortened(line["text"], most)
         # Judged whole, since what says it is an error may be in the part cut off.
-        marked.append(ErrorLine(error=text) if _ERROR_LINE.search(line["text"]) else text)
+        marked.append(ErrorLine(error=text) if looks_like_an_error(line["text"]) else text)
     return marked

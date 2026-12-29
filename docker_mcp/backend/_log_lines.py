@@ -3,9 +3,10 @@
 import heapq
 import re
 from collections.abc import Iterable, Mapping
+from datetime import datetime
 from typing import Literal, NotRequired, TypedDict
 
-from docker_mcp._words import moment, written
+from docker_mcp._words import moment
 from docker_mcp.redaction.wire import redact_arriving_lines
 
 Stream = Literal["stdout", "stderr"]
@@ -14,7 +15,7 @@ Stream = Literal["stdout", "stderr"]
 class LogLine(TypedDict):  # noqa: DOC601,DOC603
     """One log line; `at` is absent where the logging driver gave no time."""
 
-    at: NotRequired[str]
+    at: NotRequired[datetime]
     text: str
     stream: Stream
 
@@ -32,20 +33,20 @@ type _Moment = tuple[float, str]
 _NO_TIME: _Moment = (0.0, "")
 
 
-def _timed(line: str) -> tuple[_Moment, str | None, str]:
+def _timed(line: str) -> tuple[_Moment, datetime | None, str]:
     """Split the time Docker puts before a log line from the line.
 
     Args:
         line: the line as Docker sent it
 
     Returns:
-        tuple: the time to order it by, the time in UTC or None without one, and the line itself
+        tuple: what to order it by, its time or None without one, and the line itself
     """
     stamp = _LINE_TIME.match(line)
-    time = moment(stamp[1] + stamp[3]) if stamp else None
+    time = moment(stamp[0].rstrip()) if stamp else None
     if stamp is None or time is None:
         return _NO_TIME, None, line
-    return (time.timestamp(), stamp[2] or ""), written(time), line[stamp.end() :]
+    return (time.replace(microsecond=0).timestamp(), stamp[2] or ""), time, line[stamp.end() :]
 
 
 def to_ask_for(tail: int | None) -> int | str:
@@ -75,7 +76,7 @@ def read_lines(texts: Mapping[Stream, str], tail: int | None, host: str | None) 
     Returns:
         LogReading: the lines wanted
     """
-    times: dict[Stream, list[str | None]] = {}
+    times: dict[Stream, list[datetime | None]] = {}
     kept: dict[Stream, dict[int, str]] = {}
     orders: list[list[tuple[_Moment, Stream, int]]] = []
     for stream, text in texts.items():

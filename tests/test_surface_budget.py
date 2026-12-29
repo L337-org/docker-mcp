@@ -32,40 +32,40 @@ from tests.test_tool_contract import CALLS, EXAMPLES
 
 # Each tool, prompt or resource added raises its ceiling to what it measures plus about two per cent: enough that
 # ordinary rewording does not trip the gate, little enough that real growth does.
-MAX_SINGLE_TOOL_WIRE_BYTES = 15_400
-MAX_TOOL_WIRE_BYTES = 26_820
+MAX_SINGLE_TOOL_WIRE_BYTES = 15_750
+MAX_TOOL_WIRE_BYTES = 27_530
 MAX_PROMPT_WIRE_BYTES = 0
 MAX_RESOURCE_WIRE_BYTES = 0  # resources and templates together
 # The default rendering only: the host caveat adds to it, and `tests/test_server.py` checks the longest
 # rendering against `INSTRUCTIONS_CHAR_LIMIT`, so this ceiling only has to stop the default creeping up.
 MAX_INSTRUCTIONS_BYTES = 660
-MAX_TOTAL_WIRE_BYTES = 27_480
+MAX_TOTAL_WIRE_BYTES = 28_190
 # What each action's default result may take on the sample objects below, held to the same two per cent.
 MAX_DEFAULT_RESULT_BYTES = {
-    "container list": 5_040,
-    "container inspect": 780,
-    "container logs": 10_100,
+    "container list": 5_039,
+    "container inspect": 849,
+    "container logs": 10_097,
     "container stats": 361,
     "container stats of all": 7_880,
     "container top": 602,
     "container diff": 615,
-    "container diagnose": 3_370,
-    "container_write run": 160,
-    "container_write run with wait": 20_070,
-    "container_write create": 125,
-    "container_write start": 171,
-    "container_write stop": 136,
-    "container_write restart": 171,
-    "container_write kill": 136,
-    "container_write pause": 136,
-    "container_write unpause": 136,
-    "container_write exec": 102,
-    "container_write update": 227,
-    "container_write rename": 170,
-    "container_write commit": 173,
-    "container_write remove": 77,
-    "container_write prune": 2_870,
-    "container_write prune with skip_plan": 1_300,
+    "container diagnose": 3_745,
+    "container_write run": 290,
+    "container_write run with wait": 20_068,
+    "container_write create": 194,
+    "container_write start": 311,
+    "container_write stop": 220,
+    "container_write restart": 316,
+    "container_write kill": 252,
+    "container_write pause": 220,
+    "container_write unpause": 226,
+    "container_write exec": 117,
+    "container_write update": 285,
+    "container_write rename": 228,
+    "container_write commit": 242,
+    "container_write remove": 112,
+    "container_write prune": 1_299,
+    "container_write prune with dry_run": 2_870,
 }
 
 # Measured in a child, because this process also has the tools `tests/stand_in.py` registers.

@@ -1,15 +1,18 @@
 """The back end's reads of containers: what Docker sends turned into what a client is told."""
 
+from collections import deque
 from datetime import UTC, datetime, timedelta
 from typing import Any
 from unittest.mock import MagicMock, patch
 
 import pytest
 
-from docker_mcp.backend import containers
+from docker_mcp._words import moment
+from docker_mcp.backend import _record, containers
 from docker_mcp.backend._utils import MAX_PAYLOAD_BYTES
 from docker_mcp.exceptions import ToolInputError
 from docker_mcp.objects import containers as model
+from docker_mcp.objects.container_diagnosis import TELLING_EVENTS
 
 FULL_ID = "ab" * 32
 MIB = 1024 * 1024
@@ -127,6 +130,14 @@ def test_restarts_are_counted_when_there_is_a_policy(client):
     ("host_config", "limits"),
     [
         ({"Memory": 256 * MIB}, {"memory_bytes": 256 * MIB, "memory": "256 MiB"}),
+        (
+            {"Memory": 256 * MIB, "MemorySwap": 512 * MIB},
+            {"memory_bytes": 256 * MIB, "memory": "256 MiB", "memory_and_swap": "512 MiB"},
+        ),
+        (
+            {"Memory": 256 * MIB, "MemorySwap": -1},
+            {"memory_bytes": 256 * MIB, "memory": "256 MiB", "memory_and_swap": "unlimited"},
+        ),
         ({"NanoCpus": 500_000_000}, {"cpus": 0.5}),
         ({"CpuQuota": 150_000}, {"cpus": 1.5}),
         ({"CpuQuota": 50_000, "CpuPeriod": 50_000}, {"cpus": 1.0}),
@@ -244,8 +255,8 @@ def test_logs_are_read_without_following_and_split_into_timed_lines(container):
     reading = containers.container_logs("web", stream="stdout")
     assert reading == {
         "lines": [
-            {"at": "2026-01-02T03:04:05Z", "text": "one", "stream": "stdout"},
-            {"at": "2026-01-02T03:04:06Z", "text": "", "stream": "stdout"},
+            {"at": moment("2026-01-02T03:04:05.123456Z"), "text": "one", "stream": "stdout"},
+            {"at": moment("2026-01-02T03:04:06Z"), "text": "", "stream": "stdout"},
             {"text": "plain", "stream": "stdout"},
         ],
         "earlier": False,
@@ -281,7 +292,7 @@ def test_both_streams_are_read_each_alone(container):
 def test_a_log_time_with_an_offset_is_given_in_utc(container):
     container.logs.return_value = iter([b"2026-07-02T12:00:00.123456789+01:00 hi\n"])
     assert containers.container_logs("web")["lines"] == [
-        {"at": "2026-07-02T11:00:00Z", "text": "hi", "stream": "stdout"}
+        {"at": moment("2026-07-02T11:00:00.123456Z"), "text": "hi", "stream": "stdout"}
     ]
 
 
@@ -406,16 +417,28 @@ def test_changes_are_words(container):
 
 def test_events_are_read_up_to_the_daemons_own_time_and_only_the_telling_ones(client):
     client.info.return_value = {"SystemTime": "2026-01-02T03:04:05Z"}
-    events = [
-        {"time": 1767323045, "Action": "die", "Actor": {"Attributes": {"exitCode": "3"}}},
-        {"time": 1767323046, "status": "start"},
-    ]
+    events = [{"time": 1767323045, "Action": "die", "Actor": {"Attributes": {"exitCode": "3"}}}]
     with patch("docker_mcp.backend.containers.system_events", return_value=events) as read:
-        assert model.events(containers.container_events("web", "2026-01-01T00:00:00Z", model.TELLING_EVENTS)) == [
-            {"at": "2026-01-02T03:04:05Z", "event": "die", "exit_code": 3},
-            {"at": "2026-01-02T03:04:06Z", "event": "start"},
-        ]
+        past = containers.container_past("web", "2026-01-01T00:00:00Z", TELLING_EVENTS)
+    assert past == {"events": events, "done": []}
     asked = read.call_args.kwargs
     assert asked["until"] == "2026-01-02T03:04:05Z"
     assert asked["filters"]["container"] == "web"
     assert not [event for event in asked["filters"]["event"] if event.startswith("exec")]
+
+
+def test_what_this_server_did_is_told_by_the_daemons_clock(client, monkeypatch):
+    # The host is an hour ahead, and took two seconds to say so.
+    here = 1767323045
+    monkeypatch.setattr(_record, "_done", deque([_record.Done("web", "stop", here - 60, here - 50)]))
+    ticks = iter([here - 1, here + 1])
+    monkeypatch.setattr(containers.time, "time", lambda: next(ticks))
+    client.info.return_value = {"SystemTime": "2026-01-02T04:04:05Z"}
+    with patch("docker_mcp.backend.containers.system_events", return_value=[]):
+        assert containers.container_past("web", "0")["done"] == [_record.Done("web", "stop", here + 3540, here + 3550)]
+
+
+def test_without_the_daemons_clock_nothing_is_said_to_be_this_servers_doing(client):
+    client.info.return_value = {}
+    with _record.recorded("web", "stop"), patch("docker_mcp.backend.containers.system_events", return_value=[]):
+        assert containers.container_past("web", "0")["done"] == []

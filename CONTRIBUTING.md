@@ -41,6 +41,7 @@ The practical mental model for finding your way around:
 │   │   ├── _cli.py        # cross-platform subprocess helper for docker CLI shell-outs (private)
 │   │   ├── _labels.py     # provenance labels stamped on the objects the server creates (private)
 │   │   ├── _log_lines.py  # a log split into its lines, redacted (private)
+│   │   ├── _record.py     # what this server did to each container, for a diagnosis to go by (private)
 │   │   ├── _results.py    # large results: output through a file, search filters, paging from memory (private)
 │   │   ├── _ssh_proxy.py  # paramiko SSH plumbing shared by the CLI-backed tools (private)
 │   │   ├── _utils.py      # shared helpers (drop_none, join_bounded, MAX_PAYLOAD_BYTES) (private)

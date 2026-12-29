@@ -18,7 +18,7 @@ import difflib
 import inspect
 import re
 import textwrap
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Callable, Collection, Iterable, Mapping
 from dataclasses import dataclass
 from functools import cached_property
 from types import NoneType, UnionType
@@ -310,14 +310,16 @@ def _refuse_unknown(tool: str, arguments: Iterable[str], accepted: list[str]) ->
         raise ToolInputError(f"`{tool}` has no argument {shown(name)}: {hint} Nothing was run.")
 
 
-def _describe(error: Any) -> str:
+def _describe(error: Any, others: Collection[Any]) -> str:
     # `msg` states the rule and never the value; a list position is part of the place, not a value.
     places = [part for part in error["loc"] if isinstance(part, int) or re.fullmatch(r"[a-z][a-z0-9_]*", part)]
     where = ".".join(map(str, places))
     if error["type"] == "missing":
         return f"`{where}` is required"
     if error["type"] == "literal_error":
-        return f"`{where}` must be one of {error['ctx']['expected'].replace(' or ', ', ')}"
+        expected = error["ctx"]["expected"].replace(" or ", ", ")
+        # `others` are those with something else wrong, so for them a name is only one of the ways to be right.
+        return f"or it can be {expected}" if error["loc"][0] in others else f"`{where}` must be one of {expected}"
     return f"`{where}`: {error['msg'][:1].lower()}{error['msg'][1:]}"
 
 
@@ -328,8 +330,9 @@ def _refuse_invalid(tool: str, model: type[BaseModel], arguments: dict[str, Any]
         errors = exc.errors(include_url=False, include_input=False)
         # Where one of several names was expected, that the value is not a list of them either says nothing more.
         named = {error["loc"][0] for error in errors if error["type"] == "literal_error"}
-        errors = [error for error in errors if error["type"] == "literal_error" or error["loc"][0] not in named]
-        problems = list(dict.fromkeys(map(_describe, errors)))
+        errors = [error for error in errors if error["type"] != "list_type" or error["loc"][0] not in named]
+        others = {error["loc"][0] for error in errors if error["type"] != "literal_error"}
+        problems = list(dict.fromkeys(_describe(error, others) for error in errors))
     else:
         return
     # Outside the handler, so the validation error, which holds the values, is not chained to this one.

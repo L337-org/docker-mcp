@@ -290,6 +290,8 @@ and no obvious symptom.
 - **Pick the subclass by what the caller does next**, since that is the only thing the distinction
   buys: `ToolInputError` (fix the argument), `ToolRefusalError` (this server declined; do not retry
   as-is), `RemoteFailureError` (the far end failed and said why; may be transient),
+  `StateUnreadError` (it was done, but not what came of it; look, do not repeat),
+  `CommandFailedError` (a command ran and exited non-zero; read its output),
   `CapabilityError` (this host or install cannot, ever). Each type's docstring in
   `docker_mcp/exceptions.py` is the authority; a state error that says nothing a caller can use
   stays a builtin.

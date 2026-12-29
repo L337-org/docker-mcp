@@ -1,8 +1,7 @@
-"""What a prune will remove, kept from the call that reports it until the call that removes it.
+"""Removing what a prune found, and the plan a dry run of one leaves for a later call to carry out.
 
-Pruning takes two calls of the same action: the first returns a plan and removes nothing, and the second, given the
-plan's ID, removes only what it listed.  So nothing is removed that was not shown first, unless the caller asks to
-skip the plan.
+A prune removes what matches at once, as Docker's own does.  A dry run removes nothing and gives a plan, and a prune
+given the plan's ID removes only what was on it, so what somebody was shown and agreed to is what goes.
 """
 
 import secrets
@@ -86,7 +85,8 @@ def keep(of: str, host: str, made_at: datetime, listed: Iterable[Listed]) -> Pla
         Plan: the plan
     """
     with _lock:
-        while (name := f"p{secrets.token_hex(2)}") in _plans:
+        # Long enough that an ID forgotten here is not given to another plan while a caller still holds it.
+        while (name := f"p{secrets.token_hex(4)}") in _plans:
             pass
         _plans[name] = Plan(name, of, host, made_at, tuple(listed))
         while len(_plans) > _KEPT:

@@ -45,6 +45,14 @@ of that works, change the shared module, once.
    the one that reads it, the one that changes it, and any whose own object has some, as a Compose project has
    containers.  One object's module may use another's.
    `docker_mcp/objects/containers.py` is the example.
+
+   **A `diagnose` says what is wrong, and not only what it read.**  Docker's events have to be put together first: a
+   restart is up to six of them, and shown singly the first reads as somebody killing the container.
+   `docker_mcp/objects/container_diagnosis.py` does both, and says that a cause is not known where nothing shows it.
+   A `status` is the same findings in a line, on whatever shows or changes the object, so that a client need not ask
+   again.  Keep each to a few words, and leave out what another field says already.
+   What this server itself did comes from `docker_mcp/backend/_record.py`, so whatever changes a container is recorded
+   there.
 3. **What it does to state**: an entry in `OPERATIONS` (`docker_mcp/_operations.py`) for each action, named
    `<object>_<action>`: `remove` of `container_write` is `container_remove`.  The guard, the switches and the tables
    in `docker_mcp/redaction/` all go by that name, so an action named like the back-end operation it calls has its
@@ -107,6 +115,10 @@ Use these where they apply, and explain them nowhere else: the server's instruct
 | `match`, `regex`, `context` | Which rows or lines to keep |
 | `limit`, `cursor` | Paging |
 | `since`, `until` | `10m` for ten minutes ago, RFC 3339, or a unix time |
+
+A time in a result is UTC to the second, such as `2026-01-02T03:04:05Z`, in a field called `at` or ending in `_at`, and
+how long ago it was is in words.  `docker_mcp/_words.py` writes both.  Keep a time exact until then: one rounded early
+compares wrongly with one that was not.  Only what `raw` and `full` give is as Docker wrote it.
 | `host` | One label; several, or `*` for all, where the tool allows it |
 
 ## What every tool shares
@@ -117,11 +129,11 @@ Look here before writing a helper in a tool.  What two tools need goes in one of
 | Module | What it has |
 |---|---|
 | `docker_mcp/_list.py` | For a `list`: the `label`, `project` and `filters` parameters, `engine_filters`, `count_by`, and `with_fields` for more of each row |
-| `docker_mcp/_fields.py` | The `fields` parameter, the names it accepts, and `select` |
+| `docker_mcp/_fields.py` | The `fields` parameter, the names it accepts, in any case, and `select` |
 | `docker_mcp/_logs.py` | For log lines: the `Logs` shape, `shown`, which marks those from stderr, `errors_marked` and `shortened` |
 | `docker_mcp/backend/_log_lines.py` | For the back end: a log split into lines, redacted, its streams put in order by time, with whether there are earlier ones; and a command's output, which has no times, in the order it arrived |
 | `docker_mcp/_words.py` | Sizes, times, ages, short IDs, and what an object's labels say it belongs to |
-| `docker_mcp/_plans.py` | For a `prune`: the plan a first call returns and a second carries out, and removing what is on it one by one |
+| `docker_mcp/_plans.py` | For a `prune`: removing what it found one by one, and the plan a dry run gives for a later call to carry out |
 | `docker_mcp/_together.py` | Several calls to one host at the same time |
 
 ## What the shared code does with a result

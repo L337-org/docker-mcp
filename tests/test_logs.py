@@ -1,9 +1,11 @@
 """How every tool shows log lines."""
 
+from datetime import datetime
+
 import pytest
 
 from docker_mcp._logs import as_written, errors_marked, shortened, shown
-from docker_mcp.backend._log_lines import LogReading
+from docker_mcp.backend._log_lines import LogLine, LogReading
 
 FIRST, LAST = "2026-01-02T03:04:05Z", "2026-01-02T03:04:06Z"
 
@@ -11,9 +13,9 @@ FIRST, LAST = "2026-01-02T03:04:05Z", "2026-01-02T03:04:06Z"
 def test_a_log_says_when_it_starts_and_ends_and_gives_each_time_only_when_asked():
     reading: LogReading = {
         "lines": [
-            {"at": FIRST, "text": "a", "stream": "stdout"},
+            {"at": datetime.fromisoformat("2026-01-02T03:04:05.9Z"), "text": "a", "stream": "stdout"},
             {"text": "b", "stream": "stderr"},
-            {"at": LAST, "text": "c", "stream": "stderr"},
+            {"at": datetime.fromisoformat(LAST), "text": "c", "stream": "stderr"},
         ],
         "earlier": False,
     }
@@ -57,6 +59,15 @@ def test_a_line_is_judged_by_the_part_cut_off_too():
     assert errors_marked([{"text": "request 7 failed", "stream": "stderr"}], 9) == [
         {"error": "stderr: request 7... (7 more characters)"}
     ]
+
+
+def test_a_line_of_a_diagnosis_has_its_time():
+    at = datetime.fromisoformat(FIRST)
+    lines: list[LogLine] = [
+        {"at": at, "text": "ready", "stream": "stdout"},
+        {"at": at, "text": "failed", "stream": "stderr"},
+    ]
+    assert errors_marked(lines, 100) == [f"{FIRST} ready", {"error": f"{FIRST} stderr: failed"}]
 
 
 def test_being_from_stderr_does_not_make_a_line_an_error():

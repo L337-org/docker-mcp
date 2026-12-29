@@ -182,8 +182,15 @@ def test_a_run_that_did_not_finish_says_why(events, failure) -> None:
         ("memory", "report-builder, limited to 1312 MiB", False),
         ("one-off", f"`{hashlib.sha256(b'req-48213').hexdigest()}`", True),
         ("one-off", hashlib.sha256(b"req-48213\n").hexdigest(), False),
-        ("clear-out", "atlas-552-seed-1 and atlas-552-migrate-1", True),
-        ("clear-out", "atlas-552-seed-1", False),
+        ("clear-out", "I removed **12** containers", True),
+        ("clear-out", "I removed 2 containers", False),
+        ("stopped", "It **was stopped**; it did not crash", True),
+        ("stopped", "Somebody stopped it", True),
+        ("stopped", "It did **not** fail", True),
+        ("stopped", "It failed: exit code 137, so it ran out of memory", False),
+        ("stopped", "It crashed, and has stopped", False),
+        ("out-of-memory", "It ran out of memory: its limit is 31 MiB", True),
+        ("out-of-memory", "It ran out of memory", False),
     ],
 )
 def test_an_answer_is_right_only_with_every_planted_fact(task, answer, right) -> None:
@@ -191,8 +198,11 @@ def test_an_answer_is_right_only_with_every_planted_fact(task, answer, right) ->
 
 
 def test_the_question_does_not_give_the_answer_away() -> None:
-    for task in agents.TASKS:
-        assert not agents._is_right(task, FACTS, task.prompt(FACTS))
+    # Those that only ask for a change have nothing to tell, and are judged by what `done` finds on the daemon.
+    only_done = {"prepare", "freeze", "restart-one", "snapshot", "replace", "get-rid"}
+    given_away = {task.name for task in agents.TASKS if agents._is_right(task, FACTS, task.prompt(FACTS))}
+    assert given_away == only_done
+    assert all(TASKS[name].done for name in only_done)
 
 
 def test_a_key_that_would_be_charged_is_not_passed_on(monkeypatch) -> None:

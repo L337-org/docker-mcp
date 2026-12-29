@@ -2,6 +2,7 @@
 
 import pytest
 
+from docker_mcp._words import moment
 from docker_mcp.backend import _log_lines
 from docker_mcp.backend._log_lines import Stream, read_lines, to_ask_for
 from docker_mcp.redaction import settings
@@ -11,8 +12,8 @@ def test_lines_are_split_from_their_times():
     text = "2026-01-02T03:04:05.123456789Z one\r\n2026-07-02T12:00:00+01:00 \nplain\n"
     assert read_lines({"stdout": text}, None, None) == {
         "lines": [
-            {"at": "2026-01-02T03:04:05Z", "text": "one", "stream": "stdout"},
-            {"at": "2026-07-02T11:00:00Z", "text": "", "stream": "stdout"},
+            {"at": moment("2026-01-02T03:04:05.123456Z"), "text": "one", "stream": "stdout"},
+            {"at": moment("2026-07-02T11:00:00Z"), "text": "", "stream": "stdout"},
             {"text": "plain", "stream": "stdout"},
         ],
         "earlier": False,

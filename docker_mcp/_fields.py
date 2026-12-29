@@ -31,19 +31,45 @@ def summary_fields(shape: type) -> tuple[str, ...]:
     return tuple(key for key in shape.__annotations__ if key not in ("host", RAW))
 
 
-def refuse_unknown_summary_fields(fields: Iterable[str] | None, known: Iterable[str]) -> None:
-    """Refuse a field that is neither in the summary nor a path, before anything is read.
+def _spelt(name: str, known: Iterable[str]) -> str | None:
+    """A name as it is spelt where it is looked for, whatever case it was given in.
 
     Args:
-        fields: the fields asked for, or None
+        name: the name given
+        known: the names there are
+
+    Returns:
+        str or None: the name itself where there is one, or the only one that differs just in case, or None
+    """
+    known = list(known)
+    if name in known:
+        return name
+    same = [each for each in known if each.casefold() == name.casefold()]
+    return same[0] if len(same) == 1 else None
+
+
+def as_spelt(fields: Iterable[str] | None, known: Iterable[str], document_keys: Iterable[str]) -> list[str] | None:
+    """The fields asked for as the summary or the document spells them, before anything is read.
+
+    Args:
+        fields: the fields asked for, in any case, or None
         known: the summary's fields
+        document_keys: the top-level keys of Docker's own document
+
+    Returns:
+        list or None: a summary's field, or else a path, for each; None when none were asked for
 
     Raises:
         ToolInputError: a field is neither
     """
-    known = list(known)
-    for field in fields or ():
-        if field in known or _looks_raw(field):
+    if fields is None:
+        return None
+    known, document_keys, spelt = list(known), list(document_keys), []
+    for field in fields:
+        # `State` is Docker's own and `state` the summary's, so what is spelt right for either is that one.
+        found = field if field in document_keys else _spelt(field, known) or _spelt(field, document_keys)
+        if found or _looks_raw(field):
+            spelt.append(found or field)
             continue
         near = closest(field, known)
         hint = f"did you mean `{near}`? " if near else ""
@@ -51,6 +77,7 @@ def refuse_unknown_summary_fields(fields: Iterable[str] | None, known: Iterable[
             f"`fields` has an unknown name: {hint}Summary fields are {names(known)}; anything else is a path into "
             "Docker's own document, such as `State.Pid`."
         )
+    return spelt
 
 
 def _follow(node: Any, parts: list[str]) -> Any:
@@ -70,7 +97,7 @@ def _follow(node: Any, parts: list[str]) -> Any:
         return node
     if isinstance(node, dict):
         for size in range(len(parts), 0, -1):
-            if (key := ".".join(parts[:size])) in node:
+            if (key := _spelt(".".join(parts[:size]), node)) is not None:
                 return _follow(node[key], parts[size:])
         return _MISSING
     if isinstance(node, list):
@@ -86,10 +113,10 @@ def _near_miss(node: Any, parts: list[str]) -> str | None:
     for index, part in enumerate(parts):
         if not isinstance(node, dict):
             return None
-        if part not in node:
+        if (key := _spelt(part, node)) is None:
             near = closest(part, node, cutoff=0.8)
             return ".".join([*parts[:index], near, *parts[index + 1 :]]) if near else None
-        node = node[part]
+        node = node[key]
     return None
 
 
@@ -100,7 +127,7 @@ def _raw_value(document: dict[str, Any], path: str) -> Any:
         return value
     if near := _near_miss(document, parts):
         raise ToolInputError(f"`fields` has a path Docker's document does not: did you mean `{near}`?")
-    if parts[0] not in document:
+    if _spelt(parts[0], document) is None:
         raise ToolInputError(
             f"`fields` has a path Docker's document does not. Its top-level keys are {names(document)}."
         )

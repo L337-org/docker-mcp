@@ -1,6 +1,8 @@
 """How every tool writes what Docker sends: sizes, times, ages, IDs and labels.
 
 Common to all of them, so the same thing reads the same wherever it is shown.  A tool adds none of its own.
+
+A time is read with `moment`, kept exact while times are compared, and rounded only by `written`, as it is shown.
 """
 
 from datetime import UTC, datetime

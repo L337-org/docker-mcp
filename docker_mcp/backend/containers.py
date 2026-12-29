@@ -17,8 +17,11 @@ import requests.exceptions
 import urllib3.exceptions
 from docker.models.containers import Container
 
+from docker_mcp._failures import ANTICIPATED, reason
+from docker_mcp._words import moment
 from docker_mcp.backend._labels import with_provenance
 from docker_mcp.backend._log_lines import LogReading, Stream, arrived_lines, read_lines, to_ask_for
+from docker_mcp.backend._record import Done, done_to, note, recorded
 from docker_mcp.backend._utils import (
     MAX_PAYLOAD_BYTES,
     as_byte_chunks,
@@ -29,7 +32,7 @@ from docker_mcp.backend._utils import (
     stream_to_file,
 )
 from docker_mcp.backend.system import _event_time, _get_client, guard_not_self, system_events
-from docker_mcp.exceptions import ToolInputError
+from docker_mcp.exceptions import StateUnreadError, ToolInputError
 from docker_mcp.redaction.wire import redact_arrival
 
 # --- reading containers -------------------------------------------------------------------------------
@@ -202,31 +205,46 @@ _EVENTS_READ = 1000
 _EVENTS_SECONDS = 10.0
 
 
-def container_events(
-    id_or_name: str, since: str, events: list[str] | None = None, host: str | None = None
-) -> list[dict[str, Any]]:
+class Past(TypedDict):
+    """What happened to a container, or to all of them.
+
+    Attributes:
+        events: Docker's document for each event, oldest first
+        done: what this server did to it, by the clock those events have
+    """
+
+    events: list[dict[str, Any]]
+    done: list[Done]
+
+
+def container_past(full_id: str | None, since: str, events: list[str] | None = None, host: str | None = None) -> Past:
     """Read what the Engine remembers happening to a container; it keeps only its most recent events.
 
     Args:
-        id_or_name: the container
+        full_id: the container's whole ID, or None for every container on the host
         since: the earliest time to read from, RFC 3339
         events: only these events, or None for all
         host: the host label to target, or None for the default
 
     Returns:
-        list: Docker's document for each event, oldest first
+        Past: the events, and which of what happened this server did
     """
     # The daemon's own clock, because it waits for `until` to pass, and a stream over SSH cannot be cut short.
+    asked = time.time()
     now = _get_client(host).info().get("SystemTime")
+    answered = time.time()
     found = system_events(
         since=since,
         until=now or time.time(),
-        filters=drop_none(container=id_or_name, event=events),
+        filters=drop_none(type="container", container=full_id, event=events),
         limit=_EVENTS_READ,
         timeout_seconds=_EVENTS_SECONDS,
         host=host,
     )
-    return redact_arrival(found, host)
+    theirs = moment(now)
+    # Without that clock there is no telling which events are this server's doing, so none is said to be.
+    done = done_to(full_id, theirs.timestamp() - (asked + answered) / 2) if theirs else []
+    return {"events": redact_arrival(found, host), "done": done}
 
 
 # --- changing containers -----------------------------------------------------------------------------------
@@ -248,15 +266,20 @@ class Change(TypedDict):
     after: dict[str, Any] | None
 
 
-def _change(container: Container, host: str | None, act: Callable[[], Any]) -> Change:
+def _change(container: Container, host: str | None, action: str, act: Callable[[], Any]) -> Change:
     # Redacted before anything is done, so that failing to is not reported of something that was.
     before = redact_arrival(container.attrs, host)
-    act()
+    with recorded(cast(str, container.id), action):
+        act()
     try:
         container.reload()
     except docker.errors.NotFound:
         # What was asked for was done, so this is an answer and not a failure.
         return {"before": before, "after": None}
+    except ANTICIPATED as exc:
+        raise StateUnreadError(
+            f"it was done, but the state of {container.name!r} afterwards could not be read: {reason(exc)}"
+        ) from exc
     return {"before": before, "after": redact_arrival(container.attrs, host)}
 
 
@@ -289,14 +312,17 @@ def container_create(
     options = dict(extra_kwargs or {})
     options |= drop_none(labels=with_provenance(options.get("labels"), created_by))
     client = _get_client(host)
+    began = time.time()
     try:
         try:
             container = client.containers.create(image, command, **options)
         except docker.errors.ImageNotFound:
             client.images.pull(image, platform=options.get("platform"))
+            began = time.time()
             container = client.containers.create(image, command, **options)
     except TypeError as exc:
         raise ToolInputError(_NO_SUCH_OPTION.format(exc)) from exc
+    note(cast(str, container.id), "create", began)
     return redact_arrival(container.attrs, host)
 
 
@@ -311,7 +337,7 @@ def container_start(id_or_name: str, host: str | None = None) -> Change:
         Change: it before and after
     """
     container = _get_client(host).containers.get(id_or_name)
-    return _change(container, host, container.start)
+    return _change(container, host, "start", container.start)
 
 
 def _grace(container: Container, seconds: int | None) -> int:
@@ -335,7 +361,7 @@ def container_stop(id_or_name: str, stop_timeout_seconds: int | None = None, hos
     """
     container = _get_client(host).containers.get(id_or_name)
     guard_not_self(container, host=host)
-    return _change(container, host, lambda: container.stop(timeout=_grace(container, stop_timeout_seconds)))
+    return _change(container, host, "stop", lambda: container.stop(timeout=_grace(container, stop_timeout_seconds)))
 
 
 def container_restart(id_or_name: str, stop_timeout_seconds: int | None = None, host: str | None = None) -> Change:
@@ -351,7 +377,9 @@ def container_restart(id_or_name: str, stop_timeout_seconds: int | None = None, 
     """
     container = _get_client(host).containers.get(id_or_name)
     guard_not_self(container, host=host)
-    return _change(container, host, lambda: container.restart(timeout=_grace(container, stop_timeout_seconds)))
+    return _change(
+        container, host, "restart", lambda: container.restart(timeout=_grace(container, stop_timeout_seconds))
+    )
 
 
 def container_kill(id_or_name: str, signal: str | None = None, host: str | None = None) -> Change:
@@ -367,7 +395,7 @@ def container_kill(id_or_name: str, signal: str | None = None, host: str | None 
     """
     container = _get_client(host).containers.get(id_or_name)
     guard_not_self(container, host=host)
-    return _change(container, host, lambda: container.kill(signal=signal))
+    return _change(container, host, "kill", lambda: container.kill(signal=signal))
 
 
 def container_pause(id_or_name: str, host: str | None = None) -> Change:
@@ -382,7 +410,7 @@ def container_pause(id_or_name: str, host: str | None = None) -> Change:
     """
     container = _get_client(host).containers.get(id_or_name)
     guard_not_self(container, host=host)
-    return _change(container, host, container.pause)
+    return _change(container, host, "pause", container.pause)
 
 
 def container_unpause(id_or_name: str, host: str | None = None) -> Change:
@@ -396,7 +424,7 @@ def container_unpause(id_or_name: str, host: str | None = None) -> Change:
         Change: it before and after
     """
     container = _get_client(host).containers.get(id_or_name)
-    return _change(container, host, container.unpause)
+    return _change(container, host, "unpause", container.unpause)
 
 
 def container_rename(id_or_name: str, name: str, host: str | None = None) -> Change:
@@ -411,7 +439,7 @@ def container_rename(id_or_name: str, name: str, host: str | None = None) -> Cha
         Change: it before and after
     """
     container = _get_client(host).containers.get(id_or_name)
-    return _change(container, host, lambda: container.rename(name))
+    return _change(container, host, "rename", lambda: container.rename(name))
 
 
 def container_update(id_or_name: str, updates: dict[str, Any], host: str | None = None) -> Change:
@@ -430,7 +458,7 @@ def container_update(id_or_name: str, updates: dict[str, Any], host: str | None 
     """
     container = _get_client(host).containers.get(id_or_name)
     try:
-        return _change(container, host, lambda: container.update(**updates))
+        return _change(container, host, "update", lambda: container.update(**updates))
     except TypeError as exc:
         raise ToolInputError(_NO_SUCH_OPTION.format(exc)) from exc
 
@@ -482,9 +510,10 @@ def container_commit(
         dict: Docker's document for the image
     """
     container = _get_client(host).containers.get(id_or_name)
-    image = container.commit(
-        repository=repository, tag=tag, message=message, author=author, changes=changes, pause=pause
-    )
+    with recorded(cast(str, container.id), "commit"):
+        image = container.commit(
+            repository=repository, tag=tag, message=message, author=author, changes=changes, pause=pause
+        )
     return redact_arrival(image.attrs, host)
 
 

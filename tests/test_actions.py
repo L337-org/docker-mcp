@@ -21,7 +21,7 @@ from tests.test_container_tool import daemon, daemons  # noqa: F401 - fixtures
         ({"z" * 90: "x"}, "'" + "z" * 64 + "...'"),
         ({"action": "lst"}, "`action` must be one of 'list', 'inspect'"),
         ({"action": None}, "`action` must be one of"),
-        ({"status": "exitd"}, "`status` must be one of 'created'"),
+        ({"state": "exitd"}, "`state` must be one of 'created'"),
         ({"limit": 0}, "`limit`: input should be greater than or equal to 1."),
         ({"action": "logs"}, 'action "logs" needs `container`'),
         ({"action": "logs", "container": ""}, 'action "logs" needs `container`'),

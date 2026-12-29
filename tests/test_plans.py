@@ -19,7 +19,7 @@ def _none_kept():
 
 def test_a_plan_is_found_only_for_what_and_where_it_was_made():
     plan = _plans.keep("container", "dev", NOW, [A, B])
-    assert re.fullmatch(r"p[0-9a-f]{4}", plan.id)
+    assert re.fullmatch(r"p[0-9a-f]{8}", plan.id)
     assert _plans.find(plan.id, "container", "dev") == plan
     assert plan.listed == (A, B)
     assert _plans.find(plan.id, "container", "prod") is None

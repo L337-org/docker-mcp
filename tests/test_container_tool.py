@@ -149,7 +149,7 @@ def test_a_long_list_of_failures_is_cut_and_says_so(daemon, read):
     assert failed[-2:] == ["j19", "and 3 more"]
 
 
-@pytest.mark.parametrize("arguments", [{"all": True}, {"status": "exited"}, {"filters": {"exited": 3}}])
+@pytest.mark.parametrize("arguments", [{"all": True}, {"state": "exited"}, {"filters": {"exited": 3}}])
 def test_asking_for_stopped_containers_leaves_none_out(daemon, read, arguments):
     found = read("list", **arguments)
     assert len(found["containers"]) == 5
@@ -180,7 +180,7 @@ def test_every_way_to_choose_reaches_docker_as_its_filter(daemon, read):
         name="w.b",
         label="team",
         project="shop",
-        status=["exited", "dead"],
+        state=["exited", "dead"],
         created_after="a",
         created_before="b",
         filters={"label": "x=1", "network": ["n"], "is-task": True},
@@ -369,17 +369,77 @@ def test_what_chooses_rows_is_refused_for_one_container(daemon, refused):
     daemon.found["web"].stats.assert_not_called()
 
 
+# --- status --------------------------------------------------------------------------------------
+
+
+def _died(name, code, daemon):
+    web = daemon.found[name]
+    actor = {"ID": web.id, "Attributes": {"exitCode": str(code)}}
+    return [{"time": 1, "Action": "start", "Actor": {"ID": web.id}}, {"time": 2, "Action": "die", "Actor": actor}]
+
+
+def test_a_list_gives_the_status_of_each_from_one_read_of_the_events(daemon, read):
+    events = [*_died("job", 3, daemon), *_died("done", 0, daemon)]
+    for name, code in (("job", 3), ("done", 0)):
+        daemon.found[name].attrs["State"] |= {"ExitCode": code, "StartedAt": "2026-01-02T03:04:05Z"}
+    with patch("docker_mcp.backend.containers.system_events", return_value=events) as asked:
+        rows = read("list", all=True, fields=["Status"])["containers"]
+    found = {row["name"]: row["status"] for row in rows}
+    assert found["job"] == "Failed with exit code 3."
+    assert found["done"] == "Finished with exit code 0."
+    assert found["new"] == "Never started."
+    asked.assert_called_once()
+    assert asked.call_args.kwargs["filters"]["type"] == "container"
+    assert "container" not in asked.call_args.kwargs["filters"]
+
+
+def test_the_events_are_not_read_where_no_status_is_asked_for(daemon, read):
+    daemon.found["web"].attrs["State"]["Status"] = "exited"
+    with patch("docker_mcp.backend.containers.system_events", return_value=[]) as asked:
+        read("list", fields=["command"])
+        read("inspect", container="web", fields=["command"])
+        read("inspect", container="web", full=True)
+        read("list", name="nothing", fields=["status"], match="nothing")
+    assert asked.call_count == 1
+    with patch("docker_mcp.backend.containers.system_events", side_effect=docker.errors.DockerException("gone")):
+        found = read("inspect", container="web", fields=["status"])
+        assert "could not be read" in found["container"]["status"]
+        assert found["unavailable"]["events"].startswith("gone.")
+        assert read("list", fields=["status"])["unavailable"]["events"].startswith("gone.")
+
+
+def test_the_whole_log_may_be_asked_for_as_dockers_own_command_does(daemon, read, refused):
+    daemon.found["web"].logs.side_effect = lambda **asked: iter([b"x\n" * 300] if asked["stdout"] else [])
+    assert read("logs", container="web")["earlier_lines"] is True
+    found = read("logs", container="web", tail="all", limit=1000)
+    assert (len(found["lines"]), "earlier_lines" in found) == (300, False)
+    assert {call.kwargs["tail"] for call in daemon.found["web"].logs.call_args_list[-2:]} == {"all"}
+    text = refused("logs", container="web", tail=0)
+    assert "`tail`: input should be greater than or equal to 1; or it can be 'all'." in text
+    assert "or it can be 'all'" in refused("logs", container="web", tail="most")
+
+
 # --- diagnose ------------------------------------------------------------------------------------
 
 
 def test_diagnose_brings_everything_together(daemon, read):
-    events = [{"time": 1767323045 + n, "Action": "create" if n == 0 else "start"} for n in range(3)]
+    events = [{"time": 1767323045 + n, "Action": action} for n, action in enumerate(["create", "start"])]
     with patch("docker_mcp.backend.containers.system_events", return_value=events):
         found = read("diagnose", container="web")
-    assert found["container"] == read("inspect", container="web")["container"]
+    inspected = read("inspect", container="web")["container"]
+    # The status is what is found without the log.
+    assert inspected.pop("status") == "  ".join(found["findings"][:-1])
+    assert found["container"] == inspected
     assert [check["output"] for check in found["health_checks"]] == ["check 2", "check 3", "check 4"]
-    assert [event["event"] for event in found["events"]] == ["create", "start", "start"]
-    assert found["lines"] == ["ready", {"error": "stderr: Error: boom"}]
+    assert [event["event"] for event in found["events"]] == ["created", "started"]
+    assert found["findings"][1:] == [
+        'Health check failed once running: "check 4".',
+        'Last line logged like an error: "Error: boom".',
+    ]
+    assert found["lines"] == [
+        "2026-01-02T03:04:05Z ready",
+        {"error": "2026-01-02T03:04:06Z stderr: Error: boom"},
+    ]
     assert found["usage"]["memory_percent"] == 50.0
     assert not {"unavailable", "earlier_events", "earlier_lines", "no_mounts"} & set(found)
 
@@ -389,7 +449,10 @@ def test_diagnose_says_when_nothing_is_mounted(daemon, read):
     assert read("diagnose", container="web")["no_mounts"] is True
 
 
-@pytest.mark.parametrize("events", [[], [{"time": 1, "Action": "start"}], [{"time": 1, "Action": "create"}] * 21])
+_MANY = [{"time": n, "Action": action} for n, action in enumerate(["create", *["pause", "unpause"] * 10])]
+
+
+@pytest.mark.parametrize("events", [[], [{"time": 1, "Action": "start"}], _MANY])
 def test_diagnose_says_when_events_are_missing(daemon, read, events):
     with patch("docker_mcp.backend.containers.system_events", return_value=events):
         found = read("diagnose", container="web")
@@ -404,6 +467,25 @@ def test_a_part_that_cannot_be_read_does_not_lose_the_others(daemon, read):
     assert found["container"]["name"] == "web"
     assert found["unavailable"]["lines"].startswith("logging driver does not support reading. ")
     assert found["unavailable"]["usage"].startswith("gone. Check that Docker is running")
+
+
+def test_a_diagnosis_uses_what_it_read_of_the_log_and_of_the_memory(daemon, read):
+    web = daemon.found["web"]
+    web.stats.return_value["memory_stats"]["usage"] = web.stats.return_value["memory_stats"]["limit"]
+    web.logs.side_effect = wrote(b"ready\n")
+    findings = read("diagnose", container="web")["findings"]
+    assert "Using 100.0% of its memory." in findings
+    assert "Nothing like an error logged." in findings
+    web.logs.side_effect = docker.errors.DockerException("no log")
+    assert "Its log could not be read." in read("diagnose", container="web")["findings"]
+    web.attrs["State"] |= {"Status": "exited", "ExitCode": 3}
+    web.logs.side_effect = wrote()
+    assert "Cause not found: its log is empty." in read("diagnose", container="web")["findings"]
+
+
+def test_a_list_is_refused_whole_when_its_events_cannot_be_redacted(daemon, refused):
+    with patch("docker_mcp.backend.containers.system_events", side_effect=RedactionResetError("start again")):
+        assert "start again" in refused("list", all=True, fields=["status"])
 
 
 @pytest.mark.parametrize("failure", [KeyError("Id"), RedactionResetError("start again")])
@@ -423,6 +505,22 @@ def test_diagnose_says_when_the_log_has_more(daemon, read):
     daemon.found["web"].logs.side_effect = wrote(b"x\n" * 31)
     found = read("diagnose", container="web")
     assert (len(found["lines"]), found["earlier_lines"]) == (30, True)
+
+
+def test_diagnose_finds_an_error_that_is_earlier_than_the_lines_it_shows(daemon, read):
+    daemon.found["web"].logs.side_effect = wrote(
+        b"2026-01-02T03:04:06Z x\n" * 499, b"2026-01-02T03:04:05Z Error: boom\n"
+    )
+    found = read("diagnose", container="web")
+    assert found["lines"] == ["2026-01-02T03:04:06Z x"] * 30
+    assert found["findings"][-1] == 'Last line logged like an error: "Error: boom".'
+
+
+def test_an_error_in_the_first_second_is_found_by_its_exact_time(daemon, read):
+    daemon.found["web"].attrs["State"]["StartedAt"] = "2026-01-02T03:04:05.019315882Z"
+    daemon.found["web"].logs.side_effect = wrote(b"2026-01-02T03:04:05.126788387Z Error: boom\n", b"")
+    assert read("diagnose", container="web")["findings"][-1] == 'Last line logged like an error: "Error: boom".'
+    assert read("logs", container="web")["first_at"] == "2026-01-02T03:04:05Z"
 
 
 def test_diagnose_shortens_a_long_line_and_says_by_how_much(daemon, read):

@@ -69,6 +69,13 @@ class RemoteFailureError(DockerMcpError):
     """
 
 
+class StateUnreadError(RemoteFailureError):
+    """What was asked for was done, but what it led to could not be read.
+
+    Apart from `RemoteFailureError` because doing it again would do it twice: the caller should look first.
+    """
+
+
 class CommandFailedError(DockerMcpError):
     """A command run in a container finished with an exit code other than 0.
 

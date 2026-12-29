@@ -30,7 +30,7 @@ from docker_mcp.backend.containers import (
     container_update,
     container_wait,
 )
-from docker_mcp.exceptions import RemoteFailureError, ToolInputError
+from docker_mcp.exceptions import RemoteFailureError, StateUnreadError, ToolInputError
 
 
 def wait_container(
@@ -134,6 +134,15 @@ def test_a_container_gone_after_the_change_is_an_answer_and_a_change_that_failed
     getattr(container, name).side_effect = APIError("refused")
     with pytest.raises(APIError, match="refused"):
         call()
+
+
+@pytest.mark.parametrize("name", CHANGES)
+def test_a_change_whose_result_cannot_be_read_is_not_said_to_have_failed(container, name):
+    # Told that it failed, an agent would do it again.
+    container.reload.side_effect = ConnectionResetError(54, "reset")
+    with pytest.raises(StateUnreadError, match="it was done, but the state of 'web' afterwards could not be read"):
+        CHANGES[name][0]()
+    getattr(container, name).assert_called_once()
 
 
 @pytest.mark.parametrize(("own", "asked", "given"), [(None, None, 10), (90, None, 90), (90, 5, 5), (90, 0, 0)])

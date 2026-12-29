@@ -3,7 +3,7 @@
 import re
 import shlex
 from collections.abc import Iterable
-from datetime import UTC, datetime
+from datetime import datetime
 from typing import Annotated, Any, Literal, NotRequired, Required, TypedDict, cast
 
 from pydantic import Field
@@ -18,6 +18,7 @@ class Limits(TypedDict, total=False):  # noqa: DOC601,DOC603
 
     memory_bytes: int
     memory: str
+    memory_and_swap: Annotated[str, Field(description="The two together")]
     cpus: float
     cpuset: str
     pids: int
@@ -32,6 +33,7 @@ class Container(TypedDict, total=False):  # noqa: DOC601,DOC603
     image: str
     state: Annotated[str, Field(description="created, running, paused, restarting, removing, exited or dead")]
     state_age: Annotated[str, Field(description="How long it has been running, or stopped")]
+    status: Annotated[str, Field(description="How it is, and why, in words")]
     exit_code: Annotated[int, Field(description="Of the last run, when it is not running")]
     health: str
     ports: Annotated[list[str], Field(description="Published as address:port->port/protocol")]
@@ -93,9 +95,16 @@ class ContainerEvent(TypedDict, total=False):  # noqa: DOC601,DOC603
 
     at: Required[str]
     event: Required[str]
-    exit_code: int
+    times: Annotated[int, Field(description="How many times running, the last at `last_at`")]
+    last_at: str
 
 
+# What Docker's own document has at the top, so that a path into it can be told from a name that is wrong.
+DOCUMENT_KEYS = tuple(
+    "Id Created Path Args State Image ResolvConfPath HostnamePath HostsPath LogPath Name RestartCount Driver Platform "
+    "MountLabel ProcessLabel AppArmorProfile ExecIDs HostConfig GraphDriver SizeRw SizeRootFs Mounts Config "
+    "NetworkSettings ImageManifestDescriptor".split()
+)
 # The Engine's filters for a container list (its API reference, `ContainerList`), and the states it accepts.
 LIST_FILTERS = frozenset(
     "ancestor annotation before expose exited health id isolation is-task label name network publish since status "
@@ -171,6 +180,9 @@ def _limits(config: dict[str, Any]) -> Limits:
     limits: dict[str, Any] = {}
     if memory := config.get("Memory"):
         limits |= {"memory_bytes": memory, "memory": readable_size(memory)}
+        # Shown because Docker refuses to raise the memory above it.  0 is a host that does not limit swap.
+        if swap := config.get("MemorySwap"):
+            limits["memory_and_swap"] = "unlimited" if swap < 0 else readable_size(swap)
     if nano := config.get("NanoCpus"):
         limits["cpus"] = nano / 1e9
     elif (quota := config.get("CpuQuota") or 0) > 0:
@@ -405,31 +417,3 @@ def changes(found: list[dict[str, Any]]) -> list[str]:
         list: "added", "changed" or "deleted", then the path, for each
     """
     return [f"{_CHANGES[change['Kind']]} {change['Path']}" for change in found]
-
-
-# What says how a container got to where it is.  The rest, chiefly the exec events of each health check, would
-# push these out.
-TELLING_EVENTS = [
-    *("create", "start", "restart", "die", "oom", "kill", "stop"),
-    *("pause", "unpause", "health_status", "update", "rename", "destroy"),
-]
-
-
-def events(found: list[dict[str, Any]]) -> list[ContainerEvent]:
-    """What happened to a container.
-
-    Args:
-        found: Docker's document for each event
-
-    Returns:
-        list: the events, in the order given
-    """
-    told: list[ContainerEvent] = []
-    for event in found:
-        at = written(datetime.fromtimestamp(event["time"], UTC)) or ""
-        entry: ContainerEvent = {"at": at, "event": event.get("Action") or event.get("status") or "unknown"}
-        code = ((event.get("Actor") or {}).get("Attributes") or {}).get("exitCode")
-        if code is not None:
-            entry["exit_code"] = int(code)
-        told.append(entry)
-    return told
