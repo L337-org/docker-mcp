@@ -1,27 +1,20 @@
 """Every action of the `container` tool against a real daemon, and over SSH where a host is given to test with."""
 
-import os
+import re
 import uuid
 
 import pytest
 import requests
 
-from docker_mcp.backend.containers import container_diff, container_inspect, container_remove, container_run
+from docker_mcp.backend.containers import container_diff, container_inspect, container_remove
 from docker_mcp.backend.system import system_wait
+from docker_mcp.objects import containers as model
 from docker_mcp.server import _tool_registry
-from tests.integration.conftest import fail_unless_environmental_error
+from tests.integration.conftest import SSH_HOST, start_container
 
-_SSH_HOST = os.environ.get("DOCKER_MCP_TEST_SSH_HOST")
 # Written so the test's own source and the container's command line do not hold the line it logs.
 # The pause is because Docker times each stream apart, and so may swap lines written at the same moment.
 _SCRIPT = 'echo starting; sleep 0.2; printf "%s: no database\\n" ERROR >&2; touch /made; sleep 300'
-
-
-@pytest.fixture(params=["local", pytest.param("remote", marks=pytest.mark.skipif(not _SSH_HOST, reason="no SSH host"))])
-def host(request, configure_hosts):
-    """Each host in turn, with both configured when there are two."""
-    configure_hosts("local=local" + (f", remote={_SSH_HOST}" if _SSH_HOST else ""))
-    return request.param if _SSH_HOST else None
 
 
 @pytest.fixture
@@ -29,17 +22,8 @@ def running(host):
     """A container that logs a line and an error, changes a file and fails its health check."""
     name = f"docker-mcp-it-read-{uuid.uuid4().hex[:8]}"
     check = {"test": ["CMD-SHELL", "echo refused; exit 1"], "interval": 1_000_000_000, "retries": 1}
-    try:
-        container_run(
-            "alpine:3",
-            command=["sh", "-c", _SCRIPT],
-            name=name,
-            environment={"LEVEL": "debug"},
-            extra_kwargs={"healthcheck": check, "mem_limit": "64m"},
-            host=host,
-        )
-    except Exception as exc:  # noqa: BLE001 - narrowed below: only a named environmental cause skips
-        fail_unless_environmental_error(exc, what="starting the container to read")
+    options = {"environment": {"LEVEL": "debug"}, "healthcheck": check, "mem_limit": "64m"}
+    start_container(name, ["sh", "-c", _SCRIPT], host, **options)
     system_wait(kind="container", target=name, until="healthy", timeout_seconds=20, poll_interval=0.5, host=host)
     yield name
     container_remove(name, force=True, host=host)
@@ -65,9 +49,26 @@ def test_list_and_inspect_agree(read, running):
     assert {key: container[key] for key in row if key != "state_age"} == {
         key: value for key, value in row.items() if key != "state_age"
     }
+    assert container["status"].startswith("Running for ")
+    assert "Health check failed " in container["status"]
+    [row] = read("list", name=running, fields=["Status", "hostconfig.memory"])["containers"]
+    assert "Health check failed " in row["status"]
+    assert row["raw"] == {"hostconfig.memory": 64 * 1024 * 1024}
     assert "LEVEL=debug" in container["environment"]
-    assert container["limits"] == {"memory_bytes": 64 * 1024 * 1024, "memory": "64 MiB"}
-    assert len(read("inspect", container=running, full=True)["container"]["raw"]["Id"]) == 64
+    assert container["limits"]["memory"] == "64 MiB"
+    document = read("inspect", container=running, full=True)["container"]["raw"]
+    assert len(document["Id"]) == 64
+    known = {name.casefold() for name in model.Container.__annotations__}
+    assert {key for key in document if key.casefold() in known} == set(model.IN_BOTH)
+    # Each of Docker's own names is found in any case, whatever this Docker has.
+    others = {key.lower(): value for key, value in document.items() if key not in model.IN_BOTH}
+    found = read("inspect", container=running, fields=list(others))["container"]["raw"]
+    found = {key.lower(): value for key, value in found.items()}
+    # Its check runs every second, and is among these only while it does.
+    assert "execids" in found
+    assert found | {"execids": None} == others | {"execids": None}
+    [row] = read("list", name=["no-such-container", running])["containers"]
+    assert row["name"] == running
     [row] = read("list", name=running, fields=["State.Pid", "limits"])["containers"]
     assert row["raw"]["State.Pid"] > 0
     assert row["limits"] == container["limits"]
@@ -85,6 +86,7 @@ def test_logs(read, running):
     assert read("logs", container=running, stream="stdout")["lines"] == ["starting"]
     assert read("logs", container=running, stream="stderr")["lines"] == ["ERROR: no database"]
     assert read("logs", container=running, tail=1)["earlier_lines"] is True
+    assert len(read("logs", container=running, tail="all")["lines"]) == 2
 
 
 def test_stats_top_and_diff(read, running):
@@ -103,16 +105,24 @@ def test_diagnose(read, running):
     assert found["no_mounts"] is True
     assert found["container"]["health"] == "unhealthy"
     assert found["health_checks"][-1]["output"] == "refused"
-    assert {"create", "start", "health_status: unhealthy"} <= {event["event"] for event in found["events"]}
-    assert {"error": "stderr: ERROR: no database"} in found["lines"]
+    events = [event["event"] for event in found["events"]]
+    assert [event.removesuffix(" by `container_write`") for event in events][:3] == [
+        *("created", "started", "became unhealthy")
+    ]
+    assert found["findings"][1].startswith("Health check failed ")
+    assert found["findings"][1].endswith(' running: "refused".')
+    [error] = [line["error"] for line in found["lines"] if isinstance(line, dict)]
+    assert re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ stderr: ERROR: no database", error)
     assert found["usage"]["processes"] >= 1
 
 
 def test_reading_changes_nothing(read, running, host, monkeypatch):
     def state():
         document = container_inspect(running, host=host)
-        document["State"].pop("Health")  # its check runs every second, whoever is looking
-        return document, container_diff(running, host=host)
+        # Its check runs every second, whoever is looking, and is listed in the second while it does.
+        document["State"].pop("Health")
+        document.pop("ExecIDs")
+        return document, container_diff(running, host=host)["changes"]
 
     # What else is on the daemon may change under other hands, so what is asked of it is checked instead.
     asked = []
@@ -131,7 +141,7 @@ def test_reading_changes_nothing(read, running, host, monkeypatch):
     assert state() == before
 
 
-@pytest.mark.skipif(not _SSH_HOST, reason="no SSH host")
+@pytest.mark.skipif(not SSH_HOST, reason="no SSH host")
 def test_several_hosts_in_one_call(ask, host, running):
     found = ask("container", action="list", host="*", name=running).structured_content
     assert [row["host"] for row in found["containers"]] == [host]

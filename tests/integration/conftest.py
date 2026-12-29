@@ -12,15 +12,18 @@ deterministic product defect was indistinguishable from being offline. Skipping
 is only legitimate for a cause we can name and recognise.
 """
 
+import os
 from pathlib import Path
-from typing import NoReturn
+from typing import Any, NoReturn
 
 import pytest
 from docker.errors import DockerException
 
+from docker_mcp.backend.containers import container_create, container_start
 from docker_mcp.backend.system import system_info, system_ping
 
 _INTEGRATION_DIR = Path(__file__).parent
+SSH_HOST = os.environ.get("DOCKER_MCP_TEST_SSH_HOST")
 
 # Substrings identifying a genuinely environmental failure: the host is offline, a registry is
 # unreachable or throttling, or the call needs credentials this machine does not have. Matched
@@ -119,3 +122,26 @@ def skip_if_no_swarm():
     info = system_info()
     if (info.get("Swarm") or {}).get("LocalNodeState") != "active":
         pytest.skip("Docker daemon is not a swarm manager (run `docker swarm init` first)")
+
+
+@pytest.fixture(params=["local", pytest.param("remote", marks=pytest.mark.skipif(not SSH_HOST, reason="no SSH host"))])
+def host(request, configure_hosts):
+    """Each host in turn, with both configured when there are two; None when there is one, which needs no naming."""
+    configure_hosts("local=local" + (f", remote={SSH_HOST}" if SSH_HOST else ""))
+    return request.param if SSH_HOST else None
+
+
+def start_container(name: str, command: list[str], host: str | None = None, **options: Any) -> None:
+    """Start a small container for a test to use, skipping the test if this machine cannot get the image.
+
+    Args:
+        name: its name
+        command: what it runs
+        host: the host label to start it on, or None for the default
+        options: docker-py's options for it
+    """
+    try:
+        container_create("alpine:3", command, {"name": name, **options}, host=host)
+    except Exception as exc:  # noqa: BLE001 - narrowed here: only a named environmental cause skips
+        fail_unless_environmental_error(exc, what="creating a container")
+    container_start(name, host=host)

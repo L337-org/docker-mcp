@@ -21,7 +21,7 @@ from tests.test_container_tool import daemon, daemons  # noqa: F401 - fixtures
         ({"z" * 90: "x"}, "'" + "z" * 64 + "...'"),
         ({"action": "lst"}, "`action` must be one of 'list', 'inspect'"),
         ({"action": None}, "`action` must be one of"),
-        ({"status": "exitd"}, "`status` must be one of 'created'"),
+        ({"state": "exitd"}, "`state` must be one of 'created'"),
         ({"limit": 0}, "`limit`: input should be greater than or equal to 1."),
         ({"action": "logs"}, 'action "logs" needs `container`'),
         ({"action": "logs", "container": ""}, 'action "logs" needs `container`'),
@@ -65,7 +65,7 @@ def test_an_unknown_host_is_refused_with_the_ones_there_are(daemons, ask):  # no
 
 def test_a_tool_that_changes_things_acts_on_one_host_at_a_time(configure_hosts):
     configure_hosts("dev=ssh://dev, prod=ssh://prod")
-    tool = Tool("container_write", "", {"stop": acts})
+    tool = Tool("container_write", "", "", {"stop": acts})
     for host in ("*", ["dev", "prod"]):
         with pytest.raises(ToolInputError, match="one host at a time"):
             _actions._refuse_hosts(tool, host)
@@ -98,15 +98,15 @@ def test_an_action_says_what_it_takes_needs_and_gives_by_its_function_alone():
 
 
 def test_a_tool_shows_every_actions_parameters_once_and_needs_only_what_they_all_do():
-    both = Tool("container", "About.", {"list": lists, "inspect": acts}, target="container").signature.parameters
+    both = Tool("container", "", "About.", {"list": lists, "inspect": acts}, target="container").signature.parameters
     assert list(both) == ["action", "container", "force", "name", "match", "regex", "limit", "cursor", "host"]
     assert both["container"].default is None
-    alone = Tool("container", "", {"inspect": acts}).signature.parameters
+    alone = Tool("container", "", "", {"inspect": acts}).signature.parameters
     assert alone["container"].default is alone["container"].empty
 
 
 def test_a_tool_is_described_by_a_line_for_each_action():
-    described = Tool("container", "About.", {"list": lists, "inspect": acts}).description
+    described = Tool("container", "", "About.", {"list": lists, "inspect": acts}).description
     assert described == (
         "About.\n\n"
         "- list: Lists them.\n  Takes name, match, regex, limit, cursor.\n"
@@ -136,19 +136,19 @@ def test_a_parameter_cannot_mean_two_things():
         return Rows()
 
     with pytest.raises(TypeError, match="`name` does not mean the same"):
-        _ = Tool("container", "", {"list": lists, "inspect": other}).signature
+        _ = Tool("container", "", "", {"list": lists, "inspect": other}).signature
     with pytest.raises(TypeError, match="`limit` does not mean what it does on every other tool"):
-        _ = Tool("container", "", {"list": own_limit}).signature
-    assert "match" in Tool("container", "", {"list": same_match}).signature.parameters
+        _ = Tool("container", "", "", {"list": own_limit}).signature
+    assert "match" in Tool("container", "", "", {"list": same_match}).signature.parameters
 
 
 def test_an_action_nobody_has_said_the_effect_of_cannot_be_in_a_tool():
     with pytest.raises(KeyError, match="container_explode"):
-        _ = Tool("container_write", "", {"explode": acts}).effect
+        _ = Tool("container_write", "", "", {"explode": acts}).effect
 
 
 def test_rows_about_no_one_object_are_what_several_hosts_join():
-    tool = Tool("container", "", {"list": lists, "inspect": acts}, target="container")
+    tool = Tool("container", "", "", {"list": lists, "inspect": acts}, target="container")
     assert tool.joins("list")
     assert not tool.joins("inspect")
 
@@ -170,10 +170,10 @@ def test_one_action_may_need_what_another_can_do_without():
         return Result()
 
     for actions in ({"remove": remove, "create": create}, {"create": create, "remove": remove}):
-        assert Tool("volume_write", "", actions).signature.parameters["volume"].default is None
+        assert Tool("volume_write", "", "", actions).signature.parameters["volume"].default is None
     # The tool would advertise None, which an action expecting a name would then be given.
     with pytest.raises(TypeError, match="`volume` does not mean the same"):
-        _ = Tool("volume_write", "", {"remove": remove, "create": other}).signature
+        _ = Tool("volume_write", "", "", {"remove": remove, "create": other}).signature
 
 
 def test_a_refused_argument_is_named_whatever_is_in_its_name():
@@ -183,4 +183,6 @@ def test_a_refused_argument_is_named_whatever_is_in_its_name():
 
     model = create_model("Arguments", action=(str, ...), enable_ipv6=(bool, False))
     with pytest.raises(ToolInputError, match="`enable_ipv6`: input should be a valid boolean"):
-        check_arguments(Tool("network_write", "", {"create": create}), model, {"action": "create", "enable_ipv6": "x"})
+        check_arguments(
+            Tool("network_write", "", "", {"create": create}), model, {"action": "create", "enable_ipv6": "x"}
+        )

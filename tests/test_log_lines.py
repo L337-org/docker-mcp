@@ -2,6 +2,8 @@
 
 import pytest
 
+from docker_mcp._words import moment
+from docker_mcp.backend import _log_lines
 from docker_mcp.backend._log_lines import Stream, read_lines, to_ask_for
 from docker_mcp.redaction import settings
 
@@ -10,8 +12,8 @@ def test_lines_are_split_from_their_times():
     text = "2026-01-02T03:04:05.123456789Z one\r\n2026-07-02T12:00:00+01:00 \nplain\n"
     assert read_lines({"stdout": text}, None, None) == {
         "lines": [
-            {"at": "2026-01-02T03:04:05Z", "text": "one", "stream": "stdout"},
-            {"at": "2026-07-02T11:00:00Z", "text": "", "stream": "stdout"},
+            {"at": moment("2026-01-02T03:04:05.123456Z"), "text": "one", "stream": "stdout"},
+            {"at": moment("2026-07-02T11:00:00Z"), "text": "", "stream": "stdout"},
             {"text": "plain", "stream": "stdout"},
         ],
         "earlier": False,
@@ -80,3 +82,54 @@ def test_a_key_is_redacted_though_another_stream_wrote_between_its_lines(monkeyp
     lines = told(read_lines(texts, None, None))
     assert "MIIEvQ" not in str(lines)
     assert lines.count("tick") == 4
+
+
+# --- output with no times ---------------------------------------------------------------------------
+
+
+def _arrived(*chunks):
+    return [(line["stream"], line["text"]) for line in _log_lines.arrived_lines(chunks, None)["lines"]]
+
+
+def test_output_is_split_into_lines_wherever_its_pieces_end():
+    assert _arrived() == []
+    assert _arrived(("stdout", b"a\nb"), ("stdout", b"c\r\n\nd")) == [
+        ("stdout", "a"),
+        ("stdout", "bc"),
+        ("stdout", ""),
+        ("stdout", "d"),
+    ]
+    # A character split between two pieces.
+    assert _arrived(("stdout", b"\xc3"), ("stdout", b"\xa9\n")) == [("stdout", "\u00e9")]
+
+
+def test_lines_of_two_streams_are_in_the_order_each_began():
+    chunks = [
+        ("stdout", b"one\ntw"),
+        ("stderr", b"bad\n"),
+        ("stdout", b"o\n"),
+        ("stdout", b"three\n"),
+        ("stderr", b"worse"),
+    ]
+    assert _arrived(*chunks) == [
+        ("stdout", "one"),
+        ("stdout", "two"),
+        ("stderr", "bad"),
+        ("stdout", "three"),
+        ("stderr", "worse"),
+    ]
+
+
+def test_a_key_in_output_is_redacted_though_another_stream_wrote_between_its_lines(monkeypatch):
+    whole = []
+
+    def redact(lines, host):
+        whole.append(lines)
+        return [(0, "[REDACTED]")] if lines[0] == "KEY" else list(enumerate(lines))
+
+    monkeypatch.setattr(_log_lines, "redact_arriving_lines", redact)
+    assert _arrived(("stdout", b"KEY\n"), ("stderr", b"note\n"), ("stdout", b"abc\n")) == [
+        ("stdout", "[REDACTED]"),
+        ("stderr", "note"),
+    ]
+    assert whole == [["KEY", "abc"], ["note"]]

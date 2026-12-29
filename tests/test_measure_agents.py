@@ -5,6 +5,7 @@ fields the script reads.  Planting containers and running an agent need Docker a
 are checked by running the script.
 """
 
+import hashlib
 import importlib.util
 import json
 import subprocess
@@ -114,6 +115,25 @@ def test_a_task_reads_the_same_for_every_version() -> None:
     assert run.other == ['container_exec {"id_or_name": "orders"}']
 
 
+def test_a_tool_that_changes_things_and_the_one_that_reads_them_are_named_alike() -> None:
+    run = _read(
+        _init(),
+        _use("m1", "t1", "mcp__docker__container_run", image="alpine"),
+        _use("m1", "t2", "mcp__docker__container_write", action="run", image="alpine"),
+        _use("m1", "t3", "mcp__docker__container", action="logs", container="x"),
+        _use("m1", "t4", "mcp__docker__container_write", action="exec", container="x"),
+        _result(),
+        task=TASKS["one-off"],
+    )
+    assert run.other == ['container_write {"action": "exec", "container": "x"}']
+
+
+def test_a_tools_tasks_all_change_things_or_none_do() -> None:
+    # Those that only read share a daemon, so one that changed it would spoil the others.
+    for tool in agents._PLANTS:
+        assert {task.done is not None for task in agents.TASKS if task.tool == tool} == {tool.endswith("_write")}
+
+
 def test_reading_a_saved_result_is_counted_apart_from_the_servers_tools() -> None:
     run = _read(_init(), _use("m1", "t1", "Grep", pattern="upstream", path="/saved.txt"), _result())
     assert (run.calls, run.other) == ([], [])
@@ -160,6 +180,17 @@ def test_a_run_that_did_not_finish_says_why(events, failure) -> None:
         ("memory", "report-builder: 327.2 MB", True),
         ("memory", "image-resizer, limited to 412 MiB", False),
         ("memory", "report-builder, limited to 1312 MiB", False),
+        ("one-off", f"`{hashlib.sha256(b'req-48213').hexdigest()}`", True),
+        ("one-off", hashlib.sha256(b"req-48213\n").hexdigest(), False),
+        ("clear-out", "I removed **12** containers", True),
+        ("clear-out", "I removed 2 containers", False),
+        ("stopped", "It **was stopped**; it did not crash", True),
+        ("stopped", "Somebody stopped it", True),
+        ("stopped", "It did **not** fail", True),
+        ("stopped", "It failed: exit code 137, so it ran out of memory", False),
+        ("stopped", "It crashed, and has stopped", False),
+        ("out-of-memory", "It ran out of memory: its limit is 31 MiB", True),
+        ("out-of-memory", "It ran out of memory", False),
     ],
 )
 def test_an_answer_is_right_only_with_every_planted_fact(task, answer, right) -> None:
@@ -167,8 +198,11 @@ def test_an_answer_is_right_only_with_every_planted_fact(task, answer, right) ->
 
 
 def test_the_question_does_not_give_the_answer_away() -> None:
-    for task in agents.TASKS:
-        assert not agents._is_right(task, FACTS, task.prompt(FACTS))
+    # Those that only ask for a change have nothing to tell, and are judged by what `done` finds on the daemon.
+    only_done = {"prepare", "freeze", "restart-one", "snapshot", "replace", "get-rid"}
+    given_away = {task.name for task in agents.TASKS if agents._is_right(task, FACTS, task.prompt(FACTS))}
+    assert given_away == only_done
+    assert all(TASKS[name].done for name in only_done)
 
 
 def test_a_key_that_would_be_charged_is_not_passed_on(monkeypatch) -> None:

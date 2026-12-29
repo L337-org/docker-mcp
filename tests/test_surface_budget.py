@@ -28,28 +28,44 @@ from unittest.mock import patch
 
 from tests.conftest import docker_clients
 from tests.test_container_tool import Docker, made
-from tests.test_tool_contract import CALLS
+from tests.test_tool_contract import CALLS, EXAMPLES
 
 # Each tool, prompt or resource added raises its ceiling to what it measures plus about two per cent: enough that
 # ordinary rewording does not trip the gate, little enough that real growth does.
-MAX_SINGLE_TOOL_WIRE_BYTES = 15_400
-MAX_TOOL_WIRE_BYTES = 15_400
+MAX_SINGLE_TOOL_WIRE_BYTES = 16_360
+MAX_TOOL_WIRE_BYTES = 28_690
 MAX_PROMPT_WIRE_BYTES = 0
 MAX_RESOURCE_WIRE_BYTES = 0  # resources and templates together
 # The default rendering only: the host caveat adds to it, and `tests/test_server.py` checks the longest
 # rendering against `INSTRUCTIONS_CHAR_LIMIT`, so this ceiling only has to stop the default creeping up.
-MAX_INSTRUCTIONS_BYTES = 650
-MAX_TOTAL_WIRE_BYTES = 16_050
+MAX_INSTRUCTIONS_BYTES = 660
+MAX_TOTAL_WIRE_BYTES = 29_340
 # What each action's default result may take on the sample objects below, held to the same two per cent.
 MAX_DEFAULT_RESULT_BYTES = {
-    "container list": 5_040,
-    "container inspect": 780,
-    "container logs": 10_100,
+    "container list": 5_039,
+    "container inspect": 955,
+    "container logs": 10_097,
     "container stats": 361,
     "container stats of all": 7_880,
     "container top": 602,
-    "container diff": 615,
-    "container diagnose": 3_370,
+    "container diff": 650,
+    "container diagnose": 3_745,
+    "container_write run": 290,
+    "container_write run with wait": 20_068,
+    "container_write create": 194,
+    "container_write start": 311,
+    "container_write stop": 220,
+    "container_write restart": 316,
+    "container_write kill": 252,
+    "container_write pause": 220,
+    "container_write unpause": 226,
+    "container_write exec": 117,
+    "container_write update": 285,
+    "container_write rename": 228,
+    "container_write commit": 242,
+    "container_write remove": 135,
+    "container_write prune": 1_299,
+    "container_write prune with dry_run": 2_870,
 }
 
 # Measured in a child, because this process also has the tools `tests/stand_in.py` registers.
@@ -176,7 +192,7 @@ def _busy_container(number: int):
         f"2026-01-02T03:04:05.000000000Z INFO request {line:04} handled in 12 ms, status 200" for line in range(400)
     ]
     container.logs.side_effect = lambda **asked: iter(
-        ["\n".join(lines[-asked["tail"] :]).encode()] if asked["stdout"] else []
+        ["\n".join(lines if asked["tail"] == "all" else lines[-asked["tail"] :]).encode()] if asked["stdout"] else []
     )
     container.top.return_value = {
         "Titles": ["UID", "PID", "PPID", "C", "STIME", "TTY", "TIME", "CMD"],
@@ -203,7 +219,10 @@ def test_default_results_stay_within_budget(ask) -> None:
             result = ask(tool, action=action, **named)
             assert not result.is_error, result.content[0].text
             call = f"{tool} {action}"
-            sizes[f"{call} of all" if call in sizes else call] = len(result.content[0].text.encode())
+            if call in sizes:
+                asked = ", ".join(key for key in arguments if key not in EXAMPLES[tool][action])
+                call += f" with {asked}" if asked else " of all"
+            sizes[call] = len(result.content[0].text.encode())
     assert set(sizes) == set(MAX_DEFAULT_RESULT_BYTES), "every action needs a ceiling, and only actions there are"
     over = {call: size for call, size in sizes.items() if size > MAX_DEFAULT_RESULT_BYTES[call]}
     assert not over, f"default results over their ceilings: {over}"

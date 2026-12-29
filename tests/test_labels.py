@@ -1,3 +1,4 @@
+import re
 from unittest.mock import patch
 
 from docker_mcp.backend._labels import (
@@ -16,7 +17,7 @@ def test_provenance_labels_on_by_default():
     assert labels[MANAGED_LABEL] == "true"
     assert labels[f"{LABEL_PREFIX}.tool"] == "container_run"
     assert f"{LABEL_PREFIX}.version" in labels
-    assert f"{LABEL_PREFIX}.created" in labels
+    assert re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ", labels[f"{LABEL_PREFIX}.created"])
 
 
 def test_provenance_labels_disabled_via_env():

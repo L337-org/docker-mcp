@@ -65,7 +65,6 @@ ARGUMENTS: dict[str, Kind] = {
             "builder",
             "container",
             "docker_host",
-            "hostname",
             "id_or_name",
             "image",
             "links",
@@ -74,6 +73,8 @@ ARGUMENTS: dict[str, Kind] = {
             "names",
             "network",
             "node_name",
+            "plan",
+            "project",
             "project_name",
             "registry",
             "remote",
@@ -103,10 +104,8 @@ ARGUMENTS: dict[str, Kind] = {
             "cache_from",
             "cache_to",
             "changes",
-            "cmd",
             "command",
             "compose_files",
-            "conf",
             "config",
             "container_limits",
             "context",
@@ -139,6 +138,7 @@ ARGUMENTS: dict[str, Kind] = {
             "isolation",
             "join_token",
             "key",
+            "label",
             "labels",
             "link_local_ips",
             "listen_addr",
@@ -174,6 +174,7 @@ ARGUMENTS: dict[str, Kind] = {
             "tls_ca",
             "tls_cert",
             "tls_key",
+            "until",
             "updates",
             "user",
             "username",
@@ -198,10 +199,8 @@ _TOOL_ARGUMENTS: dict[tuple[str, str], Kind] = {
 # marker under one of these keys is refused as the matching top-level argument would be.
 # Derived from the refused arguments, so a key refused at the top level is refused inside these too,
 # plus the docker-py keys with no top-level argument of their own and the Engine spec's capitalised
-# forms (`Name`, `Networks`).  `container_commit`'s `conf` is the committed image's own configuration,
-# so its labels are image metadata; labels in `extra_kwargs` and `updates` are the container's or
-# service's own, and are swapped back.
-_EXTRA_NESTED_KEYS = {"domainname": Kind.NAME, "networks": Kind.NAME}
+# forms (`Name`, `Networks`).  Labels in them are the container's or service's own, and are swapped back.
+_EXTRA_NESTED_KEYS = {"domainname": Kind.NAME, "hostname": Kind.NAME, "networks": Kind.NAME}
 _NESTED_KEYS: dict[str, Kind] = {
     spelling: kind
     for key, kind in {
@@ -211,7 +210,6 @@ _NESTED_KEYS: dict[str, Kind] = {
     for spelling in (key, key.capitalize())
 }
 _NESTED_KEYS_BY_ARGUMENT: dict[str, dict[str, Kind]] = {
-    "conf": {**_NESTED_KEYS, "labels": Kind.IMAGE_LABEL, "Labels": Kind.IMAGE_LABEL},
     "extra_kwargs": _NESTED_KEYS,
     "updates": _NESTED_KEYS,
 }

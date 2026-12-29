@@ -16,6 +16,7 @@ from docker_mcp.exceptions import (
     CapabilityError,
     DockerMcpError,
     RemoteFailureError,
+    StateUnreadError,
     ToolInputError,
     ToolRefusalError,
 )
@@ -68,6 +69,8 @@ LIBRARY_FAILURES: tuple[tuple[type[BaseException], type[DockerMcpError]], ...] =
     (requests.exceptions.RequestException, RemoteFailureError),
     # The same while a log or event stream is being read, which docker-py does without `requests`.
     (urllib3.exceptions.HTTPError, RemoteFailureError),
+    # A connection reset or closed under a socket that docker-py or paramiko reads directly.
+    (ConnectionError, RemoteFailureError),
 )
 
 LIBRARY_FAILURE_TYPES: tuple[type[BaseException], ...] = tuple(exc for exc, _ in LIBRARY_FAILURES)
@@ -113,10 +116,25 @@ def _next_step(exc: BaseException, not_found: str) -> str:
         return "Trying again will not help: tell the user what is missing."
     if isinstance(exc, ToolRefusalError):
         return "Trying again will not help: tell the user why it was refused."
+    if isinstance(exc, StateUnreadError):
+        return "Do not repeat it: read its state first."
     if isinstance(exc, RemoteFailureError):
         return "Try again if the reason may pass; otherwise tell the user."
     # An argument the caller can correct, whose message says how.
     return ""
+
+
+def reason(exc: BaseException) -> str:
+    """An anticipated failure's reason alone, for a message that says itself what to do.
+
+    Args:
+        exc: a `DockerMcpError` or one of `LIBRARY_FAILURE_TYPES`
+
+    Returns:
+        str: the reason, as a sentence
+    """
+    text = str(exc if isinstance(exc, DockerMcpError) else as_project_failure(exc)).strip()
+    return text if text.endswith((".", "!", "?")) else f"{text}."
 
 
 def explain(exc: BaseException, not_found: str = "") -> str:
@@ -129,11 +147,10 @@ def explain(exc: BaseException, not_found: str = "") -> str:
     Returns:
         str: the reason, then the next step
     """
-    reason = str(exc if isinstance(exc, DockerMcpError) else as_project_failure(exc)).strip()
     step = _next_step(exc, not_found)
     if not step:
-        return reason
-    return f"{reason}{'' if reason.endswith(('.', '!', '?')) else '.'} {step}"
+        return str(exc if isinstance(exc, DockerMcpError) else as_project_failure(exc)).strip()
+    return f"{reason(exc)} {step}"
 
 
 # What a read may tolerate and report rather than fail on.

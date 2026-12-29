@@ -87,7 +87,7 @@ _BANNED_PARAMS = frozenset(
         "v",
         "timeout",  # always timeout_seconds (or stop_timeout_seconds for Docker's stop grace)
         "filter",  # always plural
-        "node_spec",  # node_update takes `updates`, as container_update and swarm_update do
+        "node_spec",  # node_update takes `updates`, as swarm_update does
         "remote_name",  # plugin tools take `remote`
     }
 )
@@ -138,7 +138,6 @@ _ECHO_EXCEPTIONS = {
     ("compose_port", "protocol"): "a plain string: gives the accepted values",
     ("container_archive_get", "path"): "inside the container, not on the server host",
     ("container_archive_get_to_file", "path"): "inside the container, not on the server host",
-    ("container_commit", "tag"): "the daemon's default, which the schema cannot show",
     ("image_history", "id_or_name"): "accepts a tag or digest",
     ("image_inspect", "id_or_name"): "accepts a tag or digest",
     ("image_registry_data", "repository"): "a full reference, not a repository name",

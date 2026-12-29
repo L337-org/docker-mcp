@@ -5,398 +5,38 @@ Their lifecycle, and reaching inside a running one for logs, execution, stats an
 
 # library of mcp tools relating to container management
 
+import contextlib
 import math
 import re
 import threading
 import time
-from collections.abc import Iterable
-from typing import Any, Literal, TypedDict, cast
+from collections.abc import Callable, Iterable
+from datetime import datetime
+from typing import Any, Literal, NotRequired, TypedDict, cast
 
 import docker.errors
-import docker.models.containers
 import requests.exceptions
 import urllib3.exceptions
+from docker.models.containers import Container
+from docker.utils import parse_bytes
 
+from docker_mcp._failures import ANTICIPATED, reason
+from docker_mcp._words import moment
 from docker_mcp.backend._labels import with_provenance
-from docker_mcp.backend._log_lines import LogReading, Stream, read_lines, to_ask_for
+from docker_mcp.backend._log_lines import LogReading, Stream, arrived_lines, read_lines, to_ask_for
+from docker_mcp.backend._record import Done, done_to, note, recorded
 from docker_mcp.backend._utils import (
     MAX_PAYLOAD_BYTES,
     as_byte_chunks,
     close_stream_quietly,
     drop_none,
     join_bounded,
-    keep_up_to,
     open_host_read_file,
     stream_to_file,
 )
-from docker_mcp.backend.system import _MAX_WAIT_SECONDS, _event_time, _get_client, guard_not_self, system_events
-from docker_mcp.exceptions import RemoteFailureError, ToolInputError
+from docker_mcp.backend.system import _event_time, _get_client, guard_not_self, system_events
+from docker_mcp.exceptions import StateUnreadError, ToolInputError
 from docker_mcp.redaction.wire import redact_arrival
-
-
-class RestartPolicy(TypedDict, total=False):  # noqa: DOC601,DOC603
-    """Restart policy for container_run, mirroring the `docker` module's expected dict shape.
-
-    Attributes:
-        Name: the policy name the docker module expects.
-        MaximumRetryCount: how many restarts to attempt, where the policy uses one.
-    """
-
-    Name: Literal["no", "always", "on-failure", "unless-stopped"]
-    MaximumRetryCount: int  # only meaningful with Name="on-failure"
-
-
-def _reread(container: docker.models.containers.Container) -> dict:
-    """Re-read a container after acting on it, allowing for one that `auto_remove` has already deleted.
-
-    Docker deletes an `auto_remove` container as soon as it stops, so a re-read straight after starting,
-    stopping or signalling one can find it gone although the action worked. Reporting `NotFound` then
-    would tell the agent the action failed and invite it to try again.
-
-    Args:
-        container: the docker-py Container acted on, as fetched before the action
-
-    Returns:
-        dict: the inspect payload after the action; for an `auto_remove` container already gone, the one
-            fetched before it, with `removed_on_exit: true`
-
-    Raises:
-        docker.errors.NotFound: the container is gone and was not `auto_remove`, so something else removed it
-    """
-    try:
-        container.reload()
-    except docker.errors.NotFound:
-        if not (container.attrs.get("HostConfig") or {}).get("AutoRemove"):
-            raise
-        return {**container.attrs, "removed_on_exit": True}
-    return container.attrs
-
-
-def container_run(  # noqa: DOC101,DOC103,DOC501,DOC503
-    image: str,
-    command: str | list | None = None,
-    name: str | None = None,
-    environment: dict | list | None = None,
-    ports: dict | None = None,
-    volumes: dict | list | None = None,
-    network: str | None = None,
-    hostname: str | None = None,
-    user: str | None = None,
-    working_dir: str | None = None,
-    entrypoint: str | list | None = None,
-    restart_policy: RestartPolicy | None = None,
-    labels: dict | list | None = None,
-    auto_remove: bool = False,
-    privileged: bool = False,
-    tty: bool = False,
-    stdin_open: bool = False,
-    mem_limit: int | str | None = None,
-    cpu_count: int | None = None,
-    timeout_seconds: float | None = None,
-    extra_kwargs: dict | None = None,
-    host: str | None = None,
-) -> dict:
-    """
-    Run a container from an image (create and start in one call, like `docker run`).
-
-    Returns once the container has started. For a one-shot command set `timeout_seconds` (with `auto_remove`,
-    like `docker run --rm`) to wait for it to exit and get its exit code and output; one still running then
-    is reported `timed_out` and left, never auto-removed: remove it with `container_remove(force=True)`. For
-    a long job, wait with `system_wait` instead. `container_create` prepares one without starting it;
-    `container_exec` runs a command in an existing one. Created containers get provenance labels.
-
-    Args:
-        environment: Environment variables, as `{"KEY": "value"}` or a list of "KEY=value" strings
-        ports: Port mappings, e.g. {'2222/tcp': 3333}
-        volumes: Volumes to mount, as `{"/host/path": {"bind": "/in/container", "mode": "rw"}}`
-            or a list of "host:container:mode" strings
-        user: Username or UID to run as
-        restart_policy: Restart policy, e.g. {'Name': 'on-failure', 'MaximumRetryCount': 3}
-        labels: Labels to set on the container
-        auto_remove: Delete the container on exit, logs and exit code included; with `timeout_seconds`, after
-            they are read. Not with a restart policy
-        privileged: Give extended privileges to the container
-        mem_limit: Memory limit: bytes as an int, or a units string ("100000b", "1000k", "128m", "1g")
-        cpu_count: Usable CPUs, on a Windows daemon only
-        timeout_seconds: Seconds to wait for exit before returning with timed_out=true
-        extra_kwargs: Additional keyword arguments forwarded to ContainerCollection.run (call
-            `docs_lookup(section="containers")` for the full accepted set)
-
-    Returns:
-        dict: Without `timeout_seconds`, the started container's full inspect payload; an `auto_remove` container
-            already gone returns the payload from before the start, with `removed_on_exit: true`. With it,
-            {"id", "name", "exit_code", "stdout", "stderr", "timed_out", "truncated", "removed", "error"}: each
-            stream cut at 32 MiB (truncated=true); tty=True puts all in stdout; exit_code null if timed_out;
-            error says why a stream is null or why a requested removal did not happen
-    """
-    # Checked before anything runs, so a bad bound never leaves a started container behind. The ceiling is
-    # system_wait's: past it the socket timeout the wait sets overflows.
-    if timeout_seconds is not None and not (
-        math.isfinite(timeout_seconds) and 0 < timeout_seconds <= _MAX_WAIT_SECONDS
-    ):
-        raise ToolInputError(
-            f"timeout_seconds must be a finite number above 0 and at most {_MAX_WAIT_SECONDS}, got {timeout_seconds}."
-        )
-    # Always detached: docker-py's blocking run waits for the image to finish with no bound, so an image that
-    # never exits would hang the call for good. `timeout_seconds` waits through system_wait's bounded helper
-    # instead - the one blocking option an action tool has (architecture/server.md, "Waiting").
-    kwargs: dict = {
-        "detach": True,
-        **drop_none(
-            command=command,
-            name=name,
-            environment=environment,
-            ports=ports,
-            volumes=volumes,
-            network=network,
-            hostname=hostname,
-            user=user,
-            working_dir=working_dir,
-            entrypoint=entrypoint,
-            restart_policy=restart_policy,
-            labels=labels,
-            mem_limit=mem_limit,
-            cpu_count=cpu_count,
-        ),
-    }
-    for key, value in {
-        "auto_remove": auto_remove,
-        "privileged": privileged,
-        "tty": tty,
-        "stdin_open": stdin_open,
-    }.items():
-        if value:
-            kwargs[key] = value
-    if extra_kwargs:
-        # Forwarded after the defaults, so these two would bring back docker-py's unbounded blocking run.
-        blocked = sorted({"detach", "remove"} & set(extra_kwargs))
-        if blocked:
-            raise ToolInputError(
-                f"container_run does not take {blocked} in extra_kwargs. For a one-shot command set timeout_seconds, "
-                "with auto_remove=True to clean up; otherwise wait with system_wait(kind='container'), read the "
-                "output with container_logs, and clean up with container_remove."
-            )
-        kwargs.update(extra_kwargs)
-    remove_after = False
-    if timeout_seconds is not None:
-        # The daemon's own auto-remove would delete the logs and exit code the moment the container exits,
-        # racing the read below. Removal is done here instead, once both have been read.
-        remove_after = bool(kwargs.pop("auto_remove", False))
-        # Taking auto_remove off the daemon also takes away the daemon's refusal of auto-remove with a restart
-        # policy, and the removal below would then meet a container the daemon is restarting. Refused here
-        # instead, in the daemon's terms, before anything starts.
-        restart = kwargs.get("restart_policy")
-        policy = restart.get("Name") if isinstance(restart, dict) else restart
-        if remove_after and policy not in (None, "", "no"):
-            raise ToolInputError(
-                f"auto_remove cannot be combined with restart policy {policy!r}: the daemon refuses an auto-removed "
-                "container with a restart policy. Drop one of them."
-            )
-    # Stamped after extra_kwargs, matching container_create/service_create. Stamping before the
-    # update let extra_kwargs={"labels": ...} replace the whole dict and drop the managed labels,
-    # which silently hid the container from managed_only listings. A caller still
-    # wins on an individual key collision, which is the documented behaviour of with_provenance.
-    provenance = with_provenance(kwargs.get("labels"), "container_run")
-    if provenance is not None:
-        kwargs["labels"] = provenance
-    client = _get_client(host)
-    if timeout_seconds is None:
-        container = client.containers.run(image, **kwargs)
-        # docker-py's run returns the object it fetched before starting it, so its attrs still say "created";
-        # re-read it, as container_start does, so the payload describes the started container.
-        return _reread(container)
-    return _run_to_completion(_start_one_shot(client, image, kwargs, remove_after), timeout_seconds, remove_after, host)
-
-
-# DOC503: the bare `raise` re-raises whichever of _DAEMON_FAILURES the start raised, which pydoclint cannot name.
-def _start_one_shot(client: Any, image: str, kwargs: dict, remove_after: bool) -> Any:  # noqa: DOC503
-    """Create and start a one-shot container, removing it again if it was to be removed and cannot start.
-
-    docker-py's `run` is create-then-start and does not clean up when the start fails, which the daemon's
-    own auto-remove would have done (a missing command fails exactly there). With `timeout_seconds` the daemon
-    is not given auto-remove, so this does the same three steps `run` does - create, pulling the image first
-    if it is missing, then start - and removes the container itself when the start fails.
-
-    Args:
-        client: the Docker client for the target host
-        image: the image to run
-        kwargs: the container options, as for `ContainerCollection.run`
-        remove_after: whether the caller asked for the container to be removed
-
-    Returns:
-        Any: the started container
-
-    Raises:
-        RemoteFailureError: the start failed and the container is still there; the message names it
-        docker.errors.DockerException: the start failed and the container was removed; the start's own error
-    """
-    try:
-        container = client.containers.create(image, **kwargs)
-    except docker.errors.ImageNotFound:
-        # What docker-py's run does on a missing image: pull it, then create again.
-        client.images.pull(image, platform=kwargs.get("platform"))
-        container = client.containers.create(image, **kwargs)
-    try:
-        container.start()
-    except _DAEMON_FAILURES as exc:
-        if remove_after:
-            try:
-                container.remove(force=True, v=True)
-            except _DAEMON_FAILURES as cleanup:
-                raise RemoteFailureError(
-                    f"Container {container.name!r} ({container.id[:12]}) could not start ({exc}), and removing it "
-                    f"failed too ({cleanup}). Remove it with container_remove(force=True)."
-                ) from exc
-            # Removed, as the daemon's auto-remove would have done; the start failure says what went wrong.
-            raise
-        raise RemoteFailureError(
-            f"Created container {container.name!r} ({container.id[:12]}), but it could not start ({exc}). It is "
-            "still there: remove it with container_remove."
-        ) from exc
-    return container
-
-
-# What a daemon call can fail with once the container has started. docker-py reads a log stream straight off
-# the raw urllib3 response, with the socket timeout disabled, so a dropped connection mid-read surfaces as a
-# urllib3 or socket error rather than one of docker-py's own; requests' errors are OSErrors too.
-_DAEMON_FAILURES = (docker.errors.DockerException, OSError, urllib3.exceptions.HTTPError)
-
-
-def _run_to_completion(container: Any, timeout_seconds: float, remove_after: bool, host: str | None) -> dict:
-    """Wait a bounded time for a started container to exit, then collect its output and optionally remove it.
-
-    Returns rather than raises on a timeout, because the output so far is still worth having: a container
-    still running at the bound is reported with `timed_out: true` and a null exit code, and left running
-    (and not removed) for the caller to deal with. Once the wait has an answer, a failure to read a stream or
-    to remove the container is reported in the result rather than raised, so the exit code survives it, and
-    a container whose output could not be read is kept so the output can still be fetched.
-
-    Args:
-        container: the container `container_run` just started
-        timeout_seconds: how long to wait for it to exit
-        remove_after: remove it, with its anonymous volumes, once its output has been read
-        host: the host label to target, or None for the default
-
-    Returns:
-        dict: {"id", "name", "exit_code", "stdout", "stderr", "timed_out", "truncated", "removed", "error"}
-
-    Raises:
-        RemoteFailureError: the wait itself failed; the message names the container, which is still there
-    """
-    try:
-        waited = _wait_container(container.id, "not-running", timeout_seconds, poll_interval=1.0, host=host)
-    except _DAEMON_FAILURES as exc:
-        # Without this the caller would not learn the id of a container that may now be running unattended.
-        raise RemoteFailureError(
-            f"Started container {container.name!r} ({container.id[:12]}), but waiting for it to exit failed "
-            f"({exc}). It is still there: check it with container_inspect, and remove it with "
-            "container_remove(force=True)."
-        ) from exc
-    errors: list[str] = []
-    if waited["error"]:
-        # The daemon's own explanation from the wait response, e.g. why the container could not run.
-        errors.append(f"the daemon reported: {waited['error']}")
-    # One read per stream: Docker logs the two through separate pipes, so a combined read can return lines
-    # from different streams out of order and gives no way to tell which stream a line came from. Each is
-    # read and reported on its own, so a failure reading one does not throw away the other.
-    streams: dict[str, str | None] = {}
-    truncated = False
-    for which in ("stdout", "stderr"):
-        try:
-            text, cut = _read_capped_output(container, stdout=which == "stdout", stderr=which == "stderr")
-        except _DAEMON_FAILURES as exc:
-            # Reported in the result rather than raised, because the exit code is already known and still worth
-            # having - e.g. a container on the `none` log driver, which "does not support reading".
-            streams[which] = None
-            errors.append(f"reading {which} failed: {exc}")
-        else:
-            streams[which] = text
-            truncated = truncated or cut
-    removed = False
-    if remove_after and not waited["timed_out"]:
-        if None in streams.values():
-            # Removing it now would destroy the only copy of output that may yet be readable, if the failure
-            # was transient. Kept, and said so.
-            errors.append("not removed, in case a later container_logs read succeeds; remove it with container_remove")
-        else:
-            try:
-                # v=True matches `docker run --rm`, which also removes the container's anonymous volumes.
-                container.remove(v=True)
-                removed = True
-            except _DAEMON_FAILURES as exc:
-                # Reported in the result for the same reason; removed=false tells the caller it is still there.
-                errors.append(f"removing the container failed: {exc}")
-    return {
-        "id": container.id,
-        "name": container.name,
-        "exit_code": None if waited["timed_out"] else waited["status_code"],
-        "stdout": streams["stdout"],
-        "stderr": streams["stderr"],
-        "timed_out": waited["timed_out"],
-        "truncated": truncated,
-        "removed": removed,
-        "error": "; ".join(errors) or None,
-    }
-
-
-def _read_capped_output(container: Any, *, stdout: bool, stderr: bool) -> tuple[str, bool]:
-    """Read a container's logs so far, keeping at most MAX_PAYLOAD_BYTES and saying whether it cut them.
-
-    Unlike `_read_bounded_container_logs`, which refuses an over-cap read, this keeps the first part: a
-    one-shot run has already happened, so its output is worth returning even when it is too long to keep
-    whole, as `container_exec` does.
-
-    Args:
-        container: the container to read from
-        stdout: include the container's stdout
-        stderr: include the container's stderr
-
-    Returns:
-        tuple[str, bool]: the decoded output, and whether it was cut at the cap
-    """
-    stream = container.logs(stdout=stdout, stderr=stderr, stream=True, follow=False)
-    kept = bytearray()
-    truncated = False
-    try:
-        for chunk in as_byte_chunks(stream):
-            if keep_up_to(kept, chunk, MAX_PAYLOAD_BYTES):
-                truncated = True
-                break
-    finally:
-        close_stream_quietly(stream)
-    return kept.decode("utf-8", errors="replace"), truncated
-
-
-def container_create(  # noqa: DOC101,DOC103
-    image: str, command: str | list | None = None, extra_kwargs: dict | None = None, host: str | None = None
-) -> dict:
-    """
-    Create a container from an image without starting it.
-
-    Use this when you need to configure a container (with `extra_kwargs`) before its first
-    start, or want creation and start as separate observable steps. For the common case of
-    create-then-start-immediately use `container_run` instead - it does both in one call.
-    Start the created container with `container_start`. Common `extra_kwargs` keys: `name`
-    (str), `environment` (list of "KEY=VAL" or dict), `ports` (dict, e.g. `{"80/tcp": 8080}`),
-    `volumes` (dict, e.g. `{"/host/path": {"bind": "/container/path", "mode": "rw"}}`), `labels`
-    (dict). For anything else docker-py's `ContainerCollection.create` accepts, call
-    `docs_lookup(section="containers")` rather than guessing a key name.
-
-    Args:
-        image: Image to create the container from, e.g. "nginx:alpine"
-        command: Override the image's default command; string or list of strings
-        extra_kwargs: Additional docker-py ContainerCollection.create keyword arguments
-
-    Returns:
-        dict: The created container's full inspect payload (not yet running)
-    """
-    kwargs = dict(extra_kwargs or {})
-    labels = with_provenance(kwargs.get("labels"), "container_create")
-    if labels is not None:
-        kwargs["labels"] = labels
-    container = _get_client(host).containers.create(image, command=command, **kwargs)
-    return container.attrs
-
 
 # --- reading containers -------------------------------------------------------------------------------
 #
@@ -549,18 +189,32 @@ def container_top(id_or_name: str, ps_args: str | None = None, host: str | None 
     return redact_arrival(cast(dict, container.top(ps_args=ps_args)), host)
 
 
-def container_diff(id_or_name: str, host: str | None = None) -> list[dict[str, Any]]:
-    """List what a container has changed in its own file system since it was created; volumes are not part of it.
+class Difference(TypedDict):
+    """What a container has changed in its own file system.
+
+    Attributes:
+        changes: the `Path` of each change and its `Kind`: 0 changed, 1 added, 2 deleted
+        document: the container's inspect document
+    """
+
+    changes: list[dict[str, Any]]
+    document: dict[str, Any]
+
+
+def container_diff(id_or_name: str, host: str | None = None) -> Difference:
+    """List what a container has changed in its own file system since it was created; no mount is part of it.
 
     Args:
         id_or_name: the container
         host: the host label to target, or None for the default
 
     Returns:
-        list: the `Path` of each change and its `Kind`: 0 changed, 1 added, 2 deleted
+        Difference: the changes, and the container they are of
     """
+    container = _get_client(host).containers.get(id_or_name)
     # docker-py's stubs type `Kind` as text or a number; the Engine sends the number.
-    return redact_arrival(cast(list[dict[str, Any]], _get_client(host).containers.get(id_or_name).diff() or []), host)
+    changes = cast(list[dict[str, Any]], container.diff() or [])
+    return {"changes": redact_arrival(changes, host), "document": redact_arrival(container.attrs, host)}
 
 
 # More than the Engine keeps, so the newest are never the ones cut off.
@@ -568,308 +222,593 @@ _EVENTS_READ = 1000
 _EVENTS_SECONDS = 10.0
 
 
-def container_events(
-    id_or_name: str, since: str, events: list[str] | None = None, host: str | None = None
-) -> list[dict[str, Any]]:
+class Past(TypedDict):
+    """What happened to a container, or to all of them.
+
+    Attributes:
+        events: Docker's document for each event, oldest first
+        done: what this server did to it, by the clock those events have
+        read_at: when that was read, by the same clock, or None when the daemon did not say
+    """
+
+    events: list[dict[str, Any]]
+    done: list[Done]
+    read_at: datetime | None
+
+
+def container_past(full_id: str | None, since: str, events: list[str] | None = None, host: str | None = None) -> Past:
     """Read what the Engine remembers happening to a container; it keeps only its most recent events.
 
     Args:
-        id_or_name: the container
+        full_id: the container's whole ID, or None for every container on the host
         since: the earliest time to read from, RFC 3339
         events: only these events, or None for all
         host: the host label to target, or None for the default
 
     Returns:
-        list: Docker's document for each event, oldest first
+        Past: the events, and which of what happened this server did
     """
     # The daemon's own clock, because it waits for `until` to pass, and a stream over SSH cannot be cut short.
+    asked = time.time()
     now = _get_client(host).info().get("SystemTime")
+    answered = time.time()
     found = system_events(
         since=since,
         until=now or time.time(),
-        filters=drop_none(container=id_or_name, event=events),
+        filters=drop_none(type="container", container=full_id, event=events),
         limit=_EVENTS_READ,
         timeout_seconds=_EVENTS_SECONDS,
         host=host,
     )
-    return redact_arrival(found, host)
+    theirs = moment(now)
+    # Without that clock there is no telling which events are this server's doing, so none is said to be.
+    done = done_to(full_id, theirs.timestamp() - (asked + answered) / 2) if theirs else []
+    return {"events": redact_arrival(found, host), "done": done, "read_at": theirs}
 
 
-def container_prune(filters: dict | None = None, host: str | None = None) -> dict:  # noqa: DOC101,DOC103
+# --- changing containers -----------------------------------------------------------------------------------
+#
+# Each does one thing to a container and gives Docker's documents from either side of it, redacted.  Which of
+# them make up an action, and what a client is told, is decided in `docker_mcp/tools/containers.py`.
+
+
+class Change(TypedDict):
+    """A container before and after something was done to it.
+
+    Attributes:
+        before: Docker's document from just before
+        after: the document from just after, or None when the container is gone, as one that removes itself is
+            once it stops
     """
-    Remove all stopped containers to reclaim disk space.
 
-    Only removes containers that are not running - running containers are never affected.
-    Use `container_list(all=True)` to preview what would be removed before calling this.
-    Valid filter keys: `until` (RFC3339 timestamp or duration like "24h" - removes containers
-    stopped before that point), `label` (key or key=value). For a broader cleanup of
-    containers plus unused images, networks, and volumes see the `prune_managed` prompt.
+    before: dict[str, Any]
+    after: dict[str, Any] | None
+
+
+def _change(container: Container, host: str | None, action: str, act: Callable[[], Any]) -> Change:
+    # Redacted before anything is done, so that failing to is not reported of something that was.
+    before = redact_arrival(container.attrs, host)
+    with recorded(cast(str, container.id), action):
+        act()
+    try:
+        container.reload()
+    except docker.errors.NotFound:
+        # What was asked for was done, so this is an answer and not a failure.
+        return {"before": before, "after": None}
+    except ANTICIPATED as exc:
+        raise StateUnreadError(
+            f"it was done, but the state of {container.name!r} afterwards could not be read: {reason(exc)}"
+        ) from exc
+    return {"before": before, "after": redact_arrival(container.attrs, host)}
+
+
+class _Through:
+    # Something of docker-py's with a few of its attributes replaced, for one call and nobody else's.
+    def __init__(self, target: Any, **replaced: Any) -> None:
+        self.__dict__ |= replaced | {"_target": target}
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._target, name)
+
+
+def _hearing(client: Any, warnings: list[str]) -> Any:
+    """The client's containers, whose `create` also notes what Docker warned of.
+
+    docker-py's own `create` drops it, and with it that Docker ignored a setting.
 
     Args:
-        filters: Narrow which stopped containers to remove; omit to remove all stopped
+        client: docker-py's client
+        warnings: where to add each warning
 
     Returns:
-        dict: {"ContainersDeleted": [...], "SpaceReclaimed": <bytes>}
+        Any: docker-py's `ContainerCollection`
     """
-    return _get_client(host).containers.prune(filters=filters)
+
+    def create_container(**options: Any) -> dict[str, Any]:
+        answer = client.api.create_container(**options)
+        warnings.extend(answer.get("Warnings") or [])
+        return answer
+
+    # docker-py makes a new one each time it is asked, so this one is not shared.
+    containers = client.containers
+    containers.client = _Through(client, api=_Through(client.api, create_container=create_container))
+    return containers
 
 
-def container_start(id_or_name: str, host: str | None = None) -> dict:  # noqa: DOC101,DOC103
+class Created(TypedDict):
+    """A container just made.
+
+    Attributes:
+        document: Docker's document for it
+        warnings: what Docker warned of, such as a setting it ignored
     """
-    Start an existing stopped container.
 
-    Use this to restart a container that was previously created or stopped without removing it.
-    To create and start a new container in one step use `container_run` instead. Calling on
-    an already-running container has no effect (the daemon returns 304 and no error is
-    raised). To stop then start a running container use `container_restart`.
-
-    Returns:
-        dict: The container's full inspect payload after starting; for an `auto_remove` container already
-            gone, the one from before, with `removed_on_exit: true`
-    """
-    container = _get_client(host).containers.get(id_or_name)
-    container.start()
-    return _reread(container)
+    document: dict[str, Any]
+    warnings: list[str]
 
 
-def container_stop(  # noqa: DOC101,DOC103
-    id_or_name: str,
-    stop_timeout_seconds: int = 10,
+# docker-py refuses an option it does not have with a bare TypeError, which would pass for a fault here.
+_NO_SUCH_OPTION = "`extra_kwargs` has an option docker-py does not: {}"
+
+
+def container_create(
+    image: str,
+    command: str | list[str] | None = None,
+    extra_kwargs: dict[str, Any] | None = None,
+    created_by: str = "container_create",
     host: str | None = None,
-) -> dict:
-    """
-    Gracefully stop a running container (its configured stop signal, then SIGKILL after a timeout).
-
-    Prefer this over `container_kill` for a clean shutdown: the main process receives the
-    container's stop signal (`STOPSIGNAL`, default SIGTERM) and has stop_timeout_seconds to exit
-    before the daemon force-kills it. Use `container_restart` to stop and start again in one call,
-    or `container_pause` to freeze processes without stopping. When the server runs containerized
-    it refuses to stop its own container.
+) -> Created:
+    """Create a container without starting it, pulling its image first if the host does not have it.
 
     Args:
-        stop_timeout_seconds: Seconds between the stop signal and SIGKILL
+        image: the image
+        command: what to run in place of the image's own command; docker-py splits a string into words, with no shell
+        extra_kwargs: any other argument of docker-py's `ContainerCollection.create`
+        created_by: the operation its provenance label names
+        host: the host label to target, or None for the default
 
     Returns:
-        dict: The container's full inspect payload after the stop (exit code under State.ExitCode); for an
-            `auto_remove` container, which the stop deletes, the one from before, with `removed_on_exit: true`
+        Created: it, and what Docker warned of
+
+    Raises:
+        ToolInputError: docker-py has no such option
+    """
+    options = dict(extra_kwargs or {})
+    options |= drop_none(labels=with_provenance(options.get("labels"), created_by))
+    client = _get_client(host)
+    warnings: list[str] = []
+    containers = _hearing(client, warnings)
+    began = time.time()
+    try:
+        try:
+            container = containers.create(image, command, **options)
+        except docker.errors.ImageNotFound:
+            client.images.pull(image, platform=options.get("platform"))
+            began = time.time()
+            container = containers.create(image, command, **options)
+    except TypeError as exc:
+        raise ToolInputError(_NO_SUCH_OPTION.format(exc)) from exc
+    note(cast(str, container.id), "create", began)
+    return {"document": redact_arrival(container.attrs, host), "warnings": redact_arrival(warnings, host)}
+
+
+def container_start(id_or_name: str, host: str | None = None) -> Change:
+    """Start a container; one already running is left as it is.
+
+    Args:
+        id_or_name: the container
+        host: the host label to target, or None for the default
+
+    Returns:
+        Change: it before and after
+    """
+    container = _get_client(host).containers.get(id_or_name)
+    return _change(container, host, "start", container.start)
+
+
+def _grace(container: Container, seconds: int | None) -> int:
+    # docker-py would have Docker wait 10 seconds in a restart whatever the container is set to, and would give up
+    # on a stop that takes longer than that and its own timeout.
+    if seconds is None:
+        seconds = (container.attrs.get("Config") or {}).get("StopTimeout")
+    return 10 if seconds is None else seconds
+
+
+def container_stop(id_or_name: str, stop_timeout_seconds: int | None = None, host: str | None = None) -> Change:
+    """Stop a container: its stop signal, then SIGKILL if it is still running after a time.
+
+    Args:
+        id_or_name: the container
+        stop_timeout_seconds: how long to give it, or None for as long as it is set to have
+        host: the host label to target, or None for the default
+
+    Returns:
+        Change: it before and after
     """
     container = _get_client(host).containers.get(id_or_name)
     guard_not_self(container, host=host)
-    container.stop(timeout=stop_timeout_seconds)
-    return _reread(container)
+    return _change(container, host, "stop", lambda: container.stop(timeout=_grace(container, stop_timeout_seconds)))
 
 
-def container_restart(  # noqa: DOC101,DOC103
+def container_restart(id_or_name: str, stop_timeout_seconds: int | None = None, host: str | None = None) -> Change:
+    """Stop a container, as `container_stop` does, and start it again.
+
+    Args:
+        id_or_name: the container
+        stop_timeout_seconds: how long to give it to stop, or None for as long as it is set to have
+        host: the host label to target, or None for the default
+
+    Returns:
+        Change: it before and after
+    """
+    container = _get_client(host).containers.get(id_or_name)
+    guard_not_self(container, host=host)
+    return _change(
+        container, host, "restart", lambda: container.restart(timeout=_grace(container, stop_timeout_seconds))
+    )
+
+
+def container_kill(id_or_name: str, signal: str | None = None, host: str | None = None) -> Change:
+    """Send a signal to a running container.
+
+    Args:
+        id_or_name: the container
+        signal: its name or number, or None for SIGKILL
+        host: the host label to target, or None for the default
+
+    Returns:
+        Change: it before and after
+    """
+    container = _get_client(host).containers.get(id_or_name)
+    guard_not_self(container, host=host)
+    return _change(container, host, "kill", lambda: container.kill(signal=signal))
+
+
+def container_pause(id_or_name: str, host: str | None = None) -> Change:
+    """Freeze every process in a container.
+
+    Args:
+        id_or_name: the container
+        host: the host label to target, or None for the default
+
+    Returns:
+        Change: it before and after
+    """
+    container = _get_client(host).containers.get(id_or_name)
+    guard_not_self(container, host=host)
+    return _change(container, host, "pause", container.pause)
+
+
+def container_unpause(id_or_name: str, host: str | None = None) -> Change:
+    """Let the processes in a paused container go on.
+
+    Args:
+        id_or_name: the container
+        host: the host label to target, or None for the default
+
+    Returns:
+        Change: it before and after
+    """
+    container = _get_client(host).containers.get(id_or_name)
+    return _change(container, host, "unpause", container.unpause)
+
+
+def container_rename(id_or_name: str, name: str, host: str | None = None) -> Change:
+    """Give a container another name.
+
+    Args:
+        id_or_name: the container
+        name: the new name
+        host: the host label to target, or None for the default
+
+    Returns:
+        Change: it before and after
+    """
+    container = _get_client(host).containers.get(id_or_name)
+    return _change(container, host, "rename", lambda: container.rename(name))
+
+
+class Update(Change):
+    """What changing a container's limits did.
+
+    Attributes:
+        kept_swap: the bytes of swap it kept by having its limit of both raised with the one of memory, absent when
+            that was not done
+        warnings: what Docker warned of, such as a setting it ignored; absent when nothing
+    """
+
+    kept_swap: NotRequired[int]
+    warnings: NotRequired[list[str]]
+
+
+def _swap_to_keep(updates: dict[str, Any], has: dict[str, Any]) -> int | None:
+    # Docker limits memory and swap together, and refuses to raise the memory above that.  Below it the swap would
+    # shrink by as much as the memory grew, which nobody asked for either.
+    memory, both = has.get("Memory") or 0, has.get("MemorySwap") or 0
+    if not updates.get("mem_limit") or "memswap_limit" in updates or not 0 < memory <= both:
+        return None
+    return both - memory if parse_bytes(updates["mem_limit"]) > memory else None
+
+
+def container_update(id_or_name: str, updates: dict[str, Any], host: str | None = None) -> Update:
+    """Change a container's limits or restart policy, without recreating it.
+
+    Args:
+        id_or_name: the container
+        updates: the arguments of docker-py's `Container.update`; a higher `mem_limit` without a `memswap_limit`
+            keeps the swap the container has
+        host: the host label to target, or None for the default
+
+    Returns:
+        Update: it before and after, and the swap it was made to keep
+
+    Raises:
+        ToolInputError: docker-py has no such option
+    """
+    container = _get_client(host).containers.get(id_or_name)
+    swap = _swap_to_keep(updates, container.attrs.get("HostConfig") or {})
+    if swap is not None:
+        updates = updates | {"memswap_limit": parse_bytes(updates["mem_limit"]) + swap}
+    warnings: list[str] = []
+
+    def update() -> None:
+        warnings.extend((container.update(**updates) or {}).get("Warnings") or [])
+
+    try:
+        change = _change(container, host, "update", update)
+    except TypeError as exc:
+        raise ToolInputError(_NO_SUCH_OPTION.format(exc)) from exc
+    done = Update(**change)
+    if swap is not None:
+        done["kept_swap"] = swap
+    if warnings:
+        done["warnings"] = redact_arrival(warnings, host)
+    return done
+
+
+def container_remove(
+    id_or_name: str, anonymous_volumes: bool = False, force: bool = False, host: str | None = None
+) -> dict[str, Any]:
+    """Remove a container.
+
+    Args:
+        id_or_name: the container
+        anonymous_volumes: remove the volumes nobody named with it
+        force: kill it first if it is running, which Docker otherwise refuses
+        host: the host label to target, or None for the default
+
+    Returns:
+        dict: Docker's document for it from just before
+    """
+    container = _get_client(host).containers.get(id_or_name)
+    guard_not_self(container, host=host)
+    before = redact_arrival(container.attrs, host)
+    container.remove(v=anonymous_volumes, force=force)
+    return before
+
+
+def volumes_left(names: list[str], host: str | None = None) -> list[str]:
+    """Which volumes there still are.
+
+    Args:
+        names: the volumes
+        host: the host label to target, or None for the default
+
+    Returns:
+        list: the names of those not removed
+    """
+    left: list[str] = []
+    for name in names:
+        with contextlib.suppress(docker.errors.NotFound):
+            _get_client(host).volumes.get(name)
+            left.append(name)
+    return left
+
+
+def container_commit(
     id_or_name: str,
-    stop_timeout_seconds: int = 10,
+    repository: str | None = None,
+    tag: str | None = None,
+    message: str | None = None,
+    author: str | None = None,
+    changes: list[str] | None = None,
+    pause: bool = True,
     host: str | None = None,
-) -> dict:
-    """
-    Restart a container: stop then start again in one call.
-
-    The container receives its configured stop signal (`STOPSIGNAL`, default SIGTERM), SIGKILL
-    after stop_timeout_seconds, and is then started. Use `container_stop`/`container_start` to do
-    the halves separately. When the server runs containerized it refuses to restart its own
-    container.
+) -> dict[str, Any]:
+    """Make an image of a container as it is now, without what is in its volumes.
 
     Args:
-        stop_timeout_seconds: Seconds between the stop signal and SIGKILL
+        id_or_name: the container
+        repository: the image's name, or None for an image without one
+        tag: its tag, or None for "latest"
+        message: a message to keep in the image
+        author: an author to keep in the image
+        changes: Dockerfile instructions to apply to it
+        pause: pause the container meanwhile, so that its files are not half written
+        host: the host label to target, or None for the default
 
     Returns:
-        dict: The container's full inspect payload after the restart; for an `auto_remove` container already
-            gone, the one from before, with `removed_on_exit: true`
+        dict: Docker's document for the image
     """
     container = _get_client(host).containers.get(id_or_name)
-    guard_not_self(container, host=host)
-    container.restart(timeout=stop_timeout_seconds)
-    return _reread(container)
-
-
-def container_kill(id_or_name: str, signal: str | None = None, host: str | None = None) -> dict:  # noqa: DOC101,DOC103
-    """
-    Send a signal to a running container (default SIGKILL - immediate, no graceful shutdown).
-
-    Use it to force-kill a container that ignores `container_stop`, or with `signal` to poke a
-    process without stopping it (e.g. SIGHUP for a config reload). For a normal shutdown prefer
-    `container_stop`, which sends the container's configured stop signal first. Fails with a
-    conflict error if the container is not running. When the server runs containerized it refuses
-    to signal its own container.
-
-    Args:
-        signal: Signal name or number as a string (e.g. "SIGHUP", "9"); default SIGKILL
-
-    Returns:
-        dict: The container's full inspect payload after the signal; for an `auto_remove` container already
-            gone, the one from before, with `removed_on_exit: true`
-    """
-    container = _get_client(host).containers.get(id_or_name)
-    guard_not_self(container, host=host)
-    container.kill(signal=signal)
-    return _reread(container)
-
-
-def container_pause(id_or_name: str, host: str | None = None) -> dict:  # noqa: DOC101,DOC103
-    """
-    Suspend all processes in a container using the kernel freezer cgroup.
-
-    Unlike sending SIGSTOP, the freezer cgroup suspends processes without their being able
-    to observe or intercept the suspension. A paused container keeps its resources (memory,
-    open file descriptors) but consumes no CPU. Resume with `container_unpause` -
-    `container_exec` fails against a paused container until it is unpaused.
-
-    Returns:
-        dict: The container's full inspect payload after pause (State.Paused true)
-    """
-    container = _get_client(host).containers.get(id_or_name)
-    guard_not_self(container, host=host)
-    container.pause()
-    container.reload()
-    return container.attrs
-
-
-def container_unpause(id_or_name: str, host: str | None = None) -> dict:  # noqa: DOC101,DOC103
-    """
-    Resume all processes in a paused container (the reverse of `container_pause`).
-
-    Only valid on a paused container - it fails if the container is merely stopped; use
-    `container_start` for stopped containers. Processes continue from where they were frozen.
-
-    Returns:
-        dict: The container's full inspect payload after unpause (State.Paused becomes false)
-    """
-    container = _get_client(host).containers.get(id_or_name)
-    container.unpause()
-    container.reload()
-    return container.attrs
-
-
-def container_remove(  # noqa: DOC101,DOC103
-    id_or_name: str, volumes: bool = False, link: bool = False, force: bool = False, host: str | None = None
-) -> bool:
-    """
-    Remove a container, deleting its writable layer.
-
-    The image is untouched (`image_remove` deletes images); named volumes are never removed -
-    volumes=True only covers anonymous ones. A running container is refused unless force=True,
-    which kills it first. When the server runs containerized it refuses to remove its own
-    container.
-
-    Args:
-        volumes: Also remove anonymous volumes (the CLI's `--volumes`); named volumes persist
-        link: Remove the legacy link named `id_or_name`, not the container
-        force: Kill a running container before removing it (default False: running is an error)
-
-    Returns:
-        bool: True after removal completes
-    """
-    container = _get_client(host).containers.get(id_or_name)
-    guard_not_self(container, host=host)
-    container.remove(v=volumes, link=link, force=force)
-    return True
-
-
-# container_exec's default bound. A command run this way is expected to finish; anything longer passes its
-# own `timeout_seconds`.
-_EXEC_TIMEOUT_SECONDS = 120.0
-
-
-def container_exec(  # noqa: DOC101,DOC103,DOC501,DOC503
-    id_or_name: str,
-    cmd: str | list,
-    stdout: bool = True,
-    stderr: bool = True,
-    stdin: bool = False,
-    tty: bool = False,
-    privileged: bool = False,
-    user: str = "",
-    environment: dict | list | None = None,
-    workdir: str | None = None,
-    demux: bool = False,
-    timeout_seconds: float = _EXEC_TIMEOUT_SECONDS,
-    max_bytes: int = MAX_PAYLOAD_BYTES,
-    host: str | None = None,
-) -> dict:
-    """
-    Run a command inside a running container and return its output (for a compose service, prefer `compose_exec`).
-
-    Waits for the command, bounded by `timeout_seconds` (default 120). A command still running then is
-    reported with `timed_out: true` and whatever output arrived. Each stream past `max_bytes` (default
-    32 MiB) is cut off with `truncated: true`; once every stream being kept is cut, the call returns at once
-    rather than waiting for the command. A command still running then has a null `exit_code` and keeps
-    running in the container, because the
-    Engine has no way to stop an exec: `container_top` shows it, and another `container_exec` can kill it. For a
-    long-running or background job, start a container with `container_run` and wait with `system_wait`.
-
-    Security: when any element of `cmd` is agent-controlled, use an exec-form argv list that does not
-    invoke a shell (e.g. `["python", "-V"]`, `["ls", path]`). A string `cmd`, or a shell form like
-    `["sh", "-c", template]`, interprets shell metacharacters in the untrusted parts.
-
-    Args:
-        cmd: Command to execute (prefer exec-form argv, no shell, when any element is agent-controlled)
-        privileged: Run with extended privileges
-        environment: Environment variables, as `{"KEY": "value"}` or a list of "KEY=value" strings
-        workdir: Working directory inside the container
-        demux: Return `stdout` and `stderr` as separate keys instead of one combined `output`
-        timeout_seconds: Wall-clock seconds to wait for the command before returning with timed_out=true
-        max_bytes: Most bytes to keep of each stream (stdout and stderr each, with `demux`)
-
-    Returns:
-        dict: {"exit_code", "output", "timed_out", "truncated", "exec_id"}, with "stdout" and "stderr" in place of
-            "output" when demux=True; exit_code is null when the command had not finished
-    """
-    # Thread.join rejects NaN and anything past threading.TIMEOUT_MAX, and it runs only once the command has
-    # started, so a bound it would refuse is refused here instead, before anything runs.
-    if not (math.isfinite(timeout_seconds) and 0 < timeout_seconds <= threading.TIMEOUT_MAX):
-        raise ToolInputError(
-            f"timeout_seconds must be a finite number above 0 and at most {threading.TIMEOUT_MAX:.0f}, "
-            f"got {timeout_seconds}."
+    with recorded(cast(str, container.id), "commit"):
+        image = container.commit(
+            repository=repository, tag=tag, message=message, author=author, changes=changes, pause=pause
         )
-    if max_bytes <= 0:
-        raise ToolInputError(f"max_bytes must be > 0, got {max_bytes}.")
+    return redact_arrival(image.attrs, host)
+
+
+def container_wait(id_or_name: str, timeout_seconds: float, host: str | None = None) -> bool:
+    """Wait for a container to stop.
+
+    Args:
+        id_or_name: the container
+        timeout_seconds: how long to wait for
+        host: the host label to target, or None for the default
+
+    Returns:
+        bool: whether it stopped in that time
+    """
+    return _wait_container(id_or_name, "not-running", timeout_seconds, poll_interval=1.0, host=host)["met"]
+
+
+# What Docker's own prune takes: a container in any other state is running, or already being removed.
+_PRUNABLE = ("created", "exited", "dead")
+
+
+class Prunable(TypedDict):
+    """The stopped containers there were at one moment.
+
+    Attributes:
+        read_at: the host's own time just before they were read, or None if it did not say
+        containers: Docker's list entry for each, with `SizeRw`, the bytes it has written, where there are any
+        not_stopped: Docker's list entry for each other that was chosen; empty where none were, or only by state
+    """
+
+    read_at: str | None
+    containers: list[dict[str, Any]]
+    not_stopped: list[dict[str, Any]]
+
+
+def container_prunable(
+    filters: dict[str, list[Any]] | None = None, until: str | float | None = None, host: str | None = None
+) -> Prunable:
+    """The stopped containers a prune would remove, with their sizes.
+
+    Docker's prune does not say beforehand what it will remove, and has fewer filters than its list.
+
+    Args:
+        filters: which ones, by the Engine's filters for a list, and its prune's own `label!` for those without a label
+        until: only those created before this: a unix timestamp, a duration before now ("10m") or an RFC 3339 time
+        host: the host label to target, or None for the default
+
+    Returns:
+        Prunable: them, and when they were read
+    """
+    client = _get_client(host)
+    read_at = client.info().get("SystemTime")
+    chosen = dict(filters or {})
+    unwanted = [label.partition("=") for label in chosen.pop("label!", [])]
+    states = [state for state in _PRUNABLE if state in chosen.get("status", _PRUNABLE)]
+    if not states:
+        return {"read_at": read_at, "containers": [], "not_stopped": []}
+    before = None if until is None else _event_time(until, "until")
+    # The low-level call, because the high-level one cannot ask for sizes.
+    found = client.api.containers(all=True, size=True, filters=chosen | {"status": states})
+
+    def wanted(entry: dict[str, Any]) -> bool:
+        labels = entry.get("Labels") or {}
+        if any(key in labels and (not equals or labels[key] == value) for key, equals, value in unwanted):
+            return False
+        return before is None or entry["Created"] < before
+
+    stopped = [entry for entry in found if wanted(entry)]
+    others: list[dict[str, Any]] = []
+    if chosen and not chosen.keys() & {"status", "exited"}:
+        running = client.api.containers(all=True, filters=chosen | {"status": sorted(RUNNING)})
+        # Read after, so one may have stopped since, or been started.
+        ids = {entry["Id"] for entry in found}
+        others = [each for each in running if each["Id"] not in ids and each.get("State") in RUNNING and wanted(each)]
+    return {
+        "read_at": read_at,
+        "containers": redact_arrival(stopped, host),
+        "not_stopped": redact_arrival(others, host),
+    }
+
+
+class Execution(LogReading):
+    """What a command run in a container wrote, and how it ended.
+
+    Attributes:
+        id: the container's whole ID
+        name: the container's name
+        exit_code: its exit code, or None when it was still running when reading stopped
+        cut: whether output past the most that is read was dropped
+    """
+
+    id: str
+    name: str
+    exit_code: int | None
+    cut: bool
+
+
+# DOC503: what reading the output raised is raised again here, and pydoclint cannot name it.
+def container_exec(  # noqa: DOC503
+    id_or_name: str,
+    command: str | list[str],
+    user: str | None = None,
+    environment: dict[str, str] | list[str] | None = None,
+    working_dir: str | None = None,
+    privileged: bool = False,
+    tty: bool = False,
+    timeout_seconds: float = 50,
+    host: str | None = None,
+) -> Execution:
+    """Run a command in a running container, and wait a bounded time for it to finish.
+
+    Args:
+        id_or_name: the container
+        command: the command; docker-py splits a string into words, with no shell
+        user: who to run it as, or None for the container's own user
+        environment: variables to add
+        working_dir: where to run it, or None for the container's own
+        privileged: give it extended privileges
+        tty: give it a terminal, which puts all its output in stdout
+        timeout_seconds: how long to wait.  A command still running then runs on: the Engine cannot stop one
+        host: the host label to target, or None for the default
+
+    Returns:
+        Execution: its output so far, in the order it arrived, and its exit code if it finished
+
+    Raises:
+        ToolInputError: the time to wait is not one that can be waited for
+    """
+    # Refused before anything runs, as the wait below would refuse it only once the command had started.
+    if not (math.isfinite(timeout_seconds) and 0 < timeout_seconds <= threading.TIMEOUT_MAX):
+        raise ToolInputError(f"`timeout_seconds` must be a number above 0, not {timeout_seconds}.")
     client = _get_client(host)
     container = client.containers.get(id_or_name)
     # Not Container.exec_run: it has no timeout, and its non-blocking mode discards the exec id and returns
     # neither output nor exit code. The documented APIClient calls give a stream this can bound.
     exec_id = client.api.exec_create(
         container.id,
-        cmd,
-        stdout=stdout,
-        stderr=stderr,
-        stdin=stdin,
+        command,
         tty=tty,
         privileged=privileged,
-        user=user,
+        user=user or "",
         environment=environment,
-        workdir=workdir,
+        workdir=working_dir,
     )["Id"]
-    # With stream=True, exec_start returns a CancellableStream of chunks (or of (stdout, stderr) pairs).
-    stream = cast(Iterable[Any], client.api.exec_start(exec_id, tty=tty, stream=True, demux=demux))
-    buffers = (bytearray(), bytearray())
+    # With `stream` and `demux`, exec_start returns a CancellableStream of (stdout, stderr) pairs.
+    stream = cast(Iterable[Any], client.api.exec_start(exec_id, tty=tty, stream=True, demux=True))
+    names: tuple[Stream, Stream] = ("stdout", "stderr")
+    chunks: list[tuple[Stream, bytes]] = []
+    room = dict.fromkeys(names, MAX_PAYLOAD_BYTES)
+    # Under a TTY nothing comes from stderr, so it must not be waited for once stdout is full.
+    full: set[Stream] = {"stderr"} if tty else set()
     lock = threading.Lock()
-    state: dict[str, Any] = {"truncated": False, "error": None, "abandoned": False}
-    # Each stream is capped on its own, so a command that floods stdout cannot crowd out the stderr that says
-    # why it failed. Without demux everything arrives as one stream in the first buffer. A stream that will
-    # never deliver - not requested, or stderr under a TTY, which merges it into stdout - starts out done, or
-    # the call could never return early once the other one is cut.
-    cut = [not stdout, not stderr or tty] if demux else [False, True]
+    state: dict[str, Any] = {"cut": False, "error": None, "abandoned": False}
 
     def read() -> None:
         try:
-            for chunk in stream:
-                parts = enumerate(chunk) if demux else ((0, chunk),)
+            for pair in stream:
                 with lock:
                     # The call has returned without this thread. On ssh:// the stream cannot be closed, so
                     # without this a command still flooding the stream would keep being read and thrown away.
                     if state["abandoned"]:
                         return
-                    for index, data in parts:
-                        if not data or cut[index]:
+                    for name, data in zip(names, pair, strict=True):
+                        if not data or name in full:
                             continue
-                        if keep_up_to(buffers[index], data, max_bytes):
-                            state["truncated"] = True
-                            cut[index] = True
+                        # Each stream has its own cap, so one that floods stdout cannot crowd out the stderr that
+                        # says why it failed.
+                        chunks.append((name, data[: room[name]]))
+                        if len(data) > room[name]:
+                            state["cut"] = True
+                            full.add(name)
+                        room[name] -= min(len(data), room[name])
                     # Nothing more would be kept, so stop rather than wait for the command to finish.
-                    if all(cut):
+                    if len(full) == len(names):
                         return
         except Exception as exc:  # noqa: BLE001 - handed to the caller below, unless the close caused it
             state["error"] = exc
@@ -885,110 +824,18 @@ def container_exec(  # noqa: DOC101,DOC103,DOC501,DOC503
     with lock:
         state["abandoned"] = True
     close_stream_quietly(stream)
-    if not timed_out and state["error"] is not None:
-        raise state["error"]
-    with lock:
-        out = buffers[0].decode("utf-8", errors="replace")
-        err = buffers[1].decode("utf-8", errors="replace")
-    # Still running after a timeout or a cut-off read, in which case the Engine reports no exit code yet.
+    error = state["error"]
+    if error is not None and not timed_out:
+        raise error
+    # Null while it runs, which after a cut it still may.
     exit_code = None if timed_out else client.api.exec_inspect(exec_id).get("ExitCode")
     return {
+        **arrived_lines(chunks, host),
+        "id": container.id or "",
+        "name": container.name or "",
         "exit_code": exit_code,
-        **({"stdout": out, "stderr": err} if demux else {"output": out}),
-        "timed_out": timed_out,
-        "truncated": state["truncated"],
-        "exec_id": exec_id,
+        "cut": state["cut"],
     }
-
-
-def container_commit(  # noqa: DOC101,DOC103
-    id_or_name: str,
-    repository: str | None = None,
-    tag: str | None = None,
-    message: str | None = None,
-    author: str | None = None,
-    pause: bool = True,
-    changes: str | list | None = None,
-    conf: dict | None = None,
-    host: str | None = None,
-) -> dict:
-    """
-    Snapshot a container's current filesystem state as a new image.
-
-    Useful for capturing a debugging state or saving manual changes made inside a container.
-    For repeatable builds use `image_build` with a Dockerfile instead; publish the result with
-    `image_tag` + `image_push`. The container is paused by default during
-    the snapshot to ensure filesystem consistency - set `pause=False` only if the container
-    cannot be paused. `changes` accepts Dockerfile instructions to apply on top of the
-    snapshot, e.g. `["CMD [\"python\", \"app.py\"]", "ENV FOO=bar"]`.
-
-    Args:
-        repository: Repository name for the new image, e.g. "myorg/myimage"
-        tag: Tag for the new image (default: "latest")
-        message: Commit message stored in the image metadata
-        pause: Pause the container during commit for consistency
-        changes: Dockerfile instructions (CMD, ENV, EXPOSE, etc.) to apply to the image
-        conf: Additional image configuration overrides as a dict
-
-    Returns:
-        dict: The new image's full inspect payload (Id is the new image id)
-    """
-    container = _get_client(host).containers.get(id_or_name)
-    image = container.commit(
-        repository=repository,
-        tag=tag,
-        message=message,
-        author=author,
-        pause=pause,
-        changes=changes,
-        conf=conf,
-    )
-    return image.attrs
-
-
-def container_rename(id_or_name: str, name: str, host: str | None = None) -> dict:  # noqa: DOC101,DOC103
-    """
-    Rename a container in place; its id, state, and configuration are unchanged.
-
-    Use it to free up or claim a container name (names are unique per daemon) - e.g. before
-    starting a replacement under the old name. Fails with a conflict error if the new name is
-    already taken. Not related to `image_tag`, which names images.
-
-    Args:
-        name: The new name; must not be in use by any other container
-
-    Returns:
-        dict: The container's full inspect payload after the rename
-    """
-    container = _get_client(host).containers.get(id_or_name)
-    container.rename(name)
-    container.reload()
-    return container.attrs
-
-
-def container_update(id_or_name: str, updates: dict, host: str | None = None) -> dict:  # noqa: DOC101,DOC103
-    """
-    Update resource limits on a container without recreating it.
-
-    Changes take effect immediately on Linux (cgroups); not all fields are updatable on
-    every platform. Common `updates` keys: `mem_limit` (bytes, e.g. 134217728 for 128 MB),
-    `memswap_limit` (memory+swap in bytes; -1 = unlimited), `cpu_shares` (relative weight,
-    default 1024), `cpu_period` / `cpu_quota` (microseconds for CFS throttling),
-    `cpuset_cpus` (e.g. "0-1"), `restart_policy` (dict with `Name` such as
-    "on-failure"/"always"/"unless-stopped" and optional `MaximumRetryCount`). To change
-    image, env, or volumes the container must be recreated (`container_remove` +
-    `container_run`).
-
-    Args:
-        updates: Resource fields to update; see description for valid keys
-
-    Returns:
-        dict: The container's full inspect payload after the update
-    """
-    container = _get_client(host).containers.get(id_or_name)
-    container.update(**updates)
-    container.reload()
-    return container.attrs
 
 
 def _wait_result(

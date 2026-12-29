@@ -19,11 +19,11 @@ from docker_mcp.server import register  # tool modules: register(Tool(...))
 from docker_mcp.server import prompt  # prompt modules (with domain=...)
 ```
 
-**What a tool does to state** is in `OPERATIONS` (`docker_mcp/_operations.py`): every back-end operation and every action -> `READ_ONLY` / `MUTATING` / `DESTRUCTIVE`. `register` uses it to (a) leave out what the switches turn off and (b) attach `ToolAnnotations`. `DOCKER_MCP_SERVER_READONLY` leaves out a whole tool unless all its actions are read-only, because an action that only reads may sit in a tool that changes things for a reason: a swarm's join tokens are secrets. `DOCKER_MCP_SERVER_NO_DESTRUCTIVE` leaves out the destructive actions of a tool, and the tool only when none is left. The hints are a client's only way to decide without reading the arguments, and there is one set for a tool, so `readOnlyHint` and `destructiveHint` give the most that any action offered does. `title` is derived from the name by `_title_for`, with a small `_TITLE_ACRONYMS` fixup list so names like `scout_cves` title-case to "Scout CVEs"; it exists because some external directories (e.g. the Claude Connectors Directory) mechanically require one on every tool.
+**What a tool does to state** is in `OPERATIONS` (`docker_mcp/_operations.py`): every back-end operation and every action -> `READ_ONLY` / `MUTATING` / `DESTRUCTIVE`. `register` uses it to (a) leave out what the switches turn off and (b) attach `ToolAnnotations`. `DOCKER_MCP_SERVER_READONLY` leaves out a whole tool unless all its actions are read-only, because an action that only reads may sit in a tool that changes things for a reason: a swarm's join tokens are secrets. `DOCKER_MCP_SERVER_NO_DESTRUCTIVE` leaves out the destructive actions of a tool, and the tool only when none is left. The hints are a client's only way to decide without reading the arguments, and there is one set for a tool, so `readOnlyHint` and `destructiveHint` give the most that any action offered does. `title` is what a person asked to allow the tool reads, in clients that show it, so each tool gives its own ("Change containers"); some external directories (e.g. the Claude Connectors Directory) also require one on every tool.
 
 **Env-var naming.** All server tunables are namespaced `DOCKER_MCP_SERVER_*` (matching the published package/image name `docker-mcp-server`); the pre-rename `DOCKER_MCP_*` alias spellings were removed in 2.0. Read env vars through `docker_mcp/_env.py` - `read_env("DOCKER_MCP_SERVER_NAME")` or `env_flag(...)`. The helper still supports alias fallbacks (`read_env(canonical, *aliases)` with a one-time stderr deprecation notice) for any future rename; no alias is currently registered. `_env.py` lives at the package root (not under `tools/`) so `server.py` can import it without pulling in `docker_mcp.tools`, which would be a circular import at registration time; `_utils.py` re-exports `env_flag` / `read_env` for tool modules. A new tunable adds a canonical `DOCKER_MCP_SERVER_*` name.
 
-After registering each tool, `register` also calls `_slim_schema` on the tool's advertised `inputSchema` to delete three information-free patterns: (a) pydantic's `title` annotations (the title-cased field name on every property/`$def`, plus the top-level `<tool>Arguments` title); (b) the `{"type": "null"}` branch of a nullable `anyOf` (an `X | None` param - redundant with the field's optionality, dropped only when a sibling `default` is present so a required nullable can't be misrepresented); and (c) `additionalProperties: true` (the JSON Schema default; a schema-valued `additionalProperties` is kept). It's display-only: call-time validation runs off the tool's separate `fn_metadata`, so the slim never changes behaviour. `tests/test_server.py` asserts none of the three survive on any registered tool.
+After registering each tool, `register` also calls `_slim_schema` on the tool's advertised `inputSchema` to delete four information-free patterns: (a) pydantic's `title` annotations (the title-cased field name on every property/`$def`, plus the top-level `<tool>Arguments` title); (b) the `{"type": "null"}` branch of a nullable `anyOf` (an `X | None` param - redundant with the field's optionality, dropped only when a sibling `default` is present so a required nullable can't be misrepresented); (c) `additionalProperties: true` (the JSON Schema default; a schema-valued `additionalProperties` is kept); and (d) `default: null` (absence from `required` says it already; any other default is kept). It's display-only: call-time validation runs off the tool's separate `fn_metadata`, so the slim never changes behaviour. `tests/test_server.py` asserts none of the four survive on any registered tool.
 
 `register` also records each tool's **domain** - the leaf of the module its actions are in (`docker_mcp.tools.containers` -> `containers`) - so the orthogonal `DOCKER_MCP_SERVER_DISABLE=<domains>` switch can drop a whole feature area (e.g. `swarm,plugins`) from the registered surface regardless of category. A tool registers only if an action survives the read-only switches *and* its domain is not disabled. `DOCKER_MCP_SERVER_DISABLE` reaches beyond tools: the `prompt(domain=...)` helper skips a disabled domain's prompts too. **`system` and `containers` cannot be disabled** (`ALWAYS_ON_DOMAINS`): `DISABLED_DOMAINS` is the *effective* set with them removed, so no gate needs a special case, while `IGNORED_DISABLED_DOMAINS` keeps what was asked for and refused. `disable_switch_warnings()` turns both that and an unknown domain name into operator-worded sentences. `configuration_warnings()` joins those to the redaction settings' warnings (see [redaction.md](redaction.md)) and is the single source for the startup `WARNING` lines (`startup_preflight`) and a fixed pointer line at the very top of the instructions router, which tells the agent to tell the user. The pointer is fixed text, not the warnings: the operator's names would make its length unbounded, and the longest rendering, misconfigured switch included, is held under `INSTRUCTIONS_CHAR_LIMIT` by `test_instructions_fit_claude_codes_cut_off_at_their_longest_end_to_end`.
 
@@ -101,6 +101,7 @@ area).  Underscore-prefixed modules (`_cli.py`, `_utils.py`) are helpers the oth
 | `docker_mcp/backend/_ssh_proxy.py` | Per-call paramiko proxy (dial-stdio) plus the remote-exec and file-staging primitives, so CLI-backed tools reach `ssh://` daemons without a system `ssh` binary (private) | - |
 | `docker_mcp/backend/_utils.py` | Shared helpers (private) | - |
 | `docker_mcp/backend/_labels.py` | Provenance labels stamped on created resources (private) | - |
+| `docker_mcp/backend/_record.py` | What this server did to each container, kept in memory so that a diagnosis can say what was its own doing (private) | - |
 | `docker_mcp/backend/_results.py` | Results too large for one reply: output through a file, search filters, paging from memory (private) | - |
 | `docker_mcp/backend/system.py` | `DockerClient` - connection and low-level client | docker-py |
 | `docker_mcp/backend/containers.py` | Container lifecycle and management | docker-py |
@@ -127,17 +128,21 @@ area).  Underscore-prefixed modules (`_cli.py`, `_utils.py`) are helpers the oth
 call can hang: docker-py's blocking `run` waits for the container with no timeout, and an image that never exits
 would hold the call for good.
 
-There are two exceptions, `container_exec` and `container_run(timeout_seconds=...)`, and they exist for one use
+There are two exceptions, `container_exec` and `container_run` told to `wait`, and they exist for one use
 case: running something quick and getting the answer straight back. Spread over separate calls, that is too heavy
 for the job: a one-shot command in a fresh container took four (`container_run`, `system_wait`, `container_logs`,
 `container_remove`) where `docker run --rm` takes one, and a skipped last step left a stopped container behind.
 
-Both are kept safe the same way. The bound is checked before anything starts - `container_run`'s against the
-same `_MAX_WAIT_SECONDS` ceiling `system_wait` enforces, the most a socket timeout can carry - and running out of
-time is reported as `timed_out` rather than hanging, with the command or container left running. Neither uses
-docker-py's blocking calls: `container_run` waits through `system_wait`'s own container helper, and
-`container_exec` reads its stream in a thread it waits on for at most `timeout_seconds`. Any failure after
-`container_run` starts a container names it so it can be cleaned up.
+Both are kept safe the same way.  They wait 50 seconds at most, less than the minute after which some clients give
+a call up, and one still running then is an ordinary result that says so, with its output so far and the command or
+container left running.  An exit code other than 0 is an error that carries the output.  Neither uses docker-py's
+blocking calls: `run` waits with a timeout of its own (`container_wait`), and `container_exec` reads its stream in a
+thread it waits on for at most `timeout_seconds`.  Any failure after `run` makes a container names it so it can be
+cleaned up.
+
+`run`, `start` and `restart` also look at the container again a second after starting it, unless it has already
+stopped or been restarted, since one that fails usually does so at once and Docker reports the start as a success.
+`kill` with a `signal` does the same, since a container takes a moment to act on one.
 
 A new exception needs the same case: a quick run-and-answer that would otherwise take several calls, with the
 wait bounded in the same way.

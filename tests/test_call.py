@@ -28,7 +28,7 @@ def test_a_change_that_names_no_host_is_refused_when_there_are_several(configure
         asked.append(host)
         return Result()
 
-    route = Route(Tool("container_write", "", {"stop": stop}))
+    route = Route(Tool("container_write", "", "", {"stop": stop}))
     with pytest.raises(ToolError, match="`host` is required"):
         route(action="stop", host=None)
     assert asked == []
@@ -43,7 +43,7 @@ def test_the_rules_for_a_host_are_those_of_the_action_not_of_its_tool(configure_
     def harmless(host: str | None) -> Result:
         return Result()
 
-    route = Route(Tool("container_write", "", {"stop": harmless, "remove": harmless}))
+    route = Route(Tool("container_write", "", "", {"stop": harmless, "remove": harmless}))
     assert not route(action="stop", host="prod").is_error
     with pytest.raises(ToolError, match="`container_write` remove on host 'prod' failed: host 'prod' is non-destr"):
         route(action="remove", host="prod")
@@ -63,7 +63,7 @@ def test_an_action_is_given_only_what_it_takes():
     def other(host: str | None, size: int = 1) -> Result:
         return Result()
 
-    Route(Tool("container", "", {"list": one, "inspect": other}))(action="list", name="x", size=1, host=None)
+    Route(Tool("container", "", "", {"list": one, "inspect": other}))(action="list", name="x", size=1, host=None)
     assert given == {"host": None, "name": "x"}
 
 
@@ -74,7 +74,7 @@ def test_a_tool_that_reaches_no_host_runs_once_and_names_none(configure_hosts):
     def tags(repository: str) -> Tags:
         return Tags(tags=[repository])
 
-    route = Route(Tool("registry", "", {"tags": tags}))
+    route = Route(Tool("registry", "", "", {"tags": tags}))
     assert route(action="tags", repository="alpine").structured_content == {"tags": ["alpine"]}
 
 
@@ -86,7 +86,7 @@ def test_a_change_that_reaches_no_host_needs_none_named_and_none_can_refuse_it(c
     def create(name: str) -> Result:
         return Result()
 
-    route = Route(Tool("context_write", "", {"create": create}))
+    route = Route(Tool("context_write", "", "", {"create": create}))
     assert not route(action="create", name="staging").is_error
 
 
@@ -96,7 +96,7 @@ def test_a_failure_carries_no_cause_whose_text_was_not_redacted():
         raise KeyError("hunter2")
 
     with pytest.raises(ToolError) as caught:
-        Route(Tool("container", "", {"list": broken}))(action="list", host=None)
+        Route(Tool("container", "", "", {"list": broken}))(action="list", host=None)
     assert "hunter2" not in str(caught.value)
     assert caught.value.__cause__ is None
     assert caught.value.__context__ is None
@@ -114,7 +114,7 @@ def test_a_key_no_shape_declares_is_a_failure_and_dockers_own_empty_values_are_k
     def has_more() -> Shape:
         return typing.cast(Shape, {"raw": {}, "extra": 1})
 
-    route = Route(Tool("registry", "", {"tags": fits, "manifest": has_more}))
+    route = Route(Tool("registry", "", "", {"tags": fits, "manifest": has_more}))
     assert route(action="tags").structured_content == {"raw": {"Error": ""}}
     with pytest.raises(ToolError, match="at extra"):
         route(action="manifest")
@@ -127,7 +127,7 @@ def test_how_to_find_the_object_is_said_only_when_it_is_what_is_missing():
     def connect(host: str | None, network: str, container: str) -> Result:
         raise NotFound(f"No such object: {missing['name']}")
 
-    route = Route(Tool("network_write", "", {"connect": connect}, target="network", not_found="List the networks."))
+    route = Route(Tool("network_write", "", "", {"connect": connect}, target="network", not_found="List the networks."))
     for missing["name"], helps in (("lan", True), ("web", False)):
         with pytest.raises(ToolError) as caught:
             route(action="connect", host=None, network="lan", container="web")
@@ -144,7 +144,7 @@ def test_a_fault_in_the_shared_code_is_worded_like_any_other(monkeypatch, caplog
 
     monkeypatch.setattr(_call, "page", fail)
     with pytest.raises(ToolError, match="`registry` tags failed unexpectedly: ZeroDivisionError") as caught:
-        Route(Tool("registry", "", {"tags": tags}))(action="tags", repository="alpine")
+        Route(Tool("registry", "", "", {"tags": tags}))(action="tags", repository="alpine")
     assert "s3cret" not in str(caught.value)
     assert "s3cret" in caplog.text
 
@@ -156,7 +156,7 @@ def test_rows_in_time_order_are_given_by_host(configure_hosts):
     def events(host: str | None) -> Tags:
         return Tags(tags=["old", "new"])
 
-    found = Route(Tool("container", "", {"list": events}))(action="list", host="*").structured_content
+    found = Route(Tool("container", "", "", {"list": events}))(action="list", host="*").structured_content
     assert found == {"results": [{"host": of, "tags": ["old", "new"]} for of in ("dev", "prod")]}
 
 
@@ -171,7 +171,7 @@ def test_a_refusal_to_redact_on_one_host_fails_the_call_on_them_all(configure_ho
         return Tags(tags=["latest"])
 
     with pytest.raises(ToolError, match=f"`image` list on host 'prod' failed: {refusal}"):
-        Route(Tool("image", "", {"list": tags}))(action="list", host="*")
+        Route(Tool("image", "", "", {"list": tags}))(action="list", host="*")
 
 
 def test_any_other_failure_on_one_host_leaves_the_rest(configure_hosts):
@@ -183,7 +183,7 @@ def test_any_other_failure_on_one_host_leaves_the_rest(configure_hosts):
             raise RemoteFailureError("gone")
         return Tags(tags=["latest"])
 
-    found = Route(Tool("image", "", {"list": tags}))(action="list", host="*").structured_content
+    found = Route(Tool("image", "", "", {"list": tags}))(action="list", host="*").structured_content
     assert found is not None
     assert "gone" in found["unavailable"]["prod"]
     assert "latest" in str(found)

@@ -23,7 +23,6 @@ from docker_mcp.server import (
     _parse_domains,
     _prompt_registry,
     _slim_schema,
-    _title_for,
     _tool_registry,
     build_instructions,
     mcp,
@@ -112,7 +111,7 @@ def test_the_server_offers_these_tools_and_no_prompts_or_resources():
     result = subprocess.run(  # noqa: S603 - fixed argv, sys.executable, no shell; trusted test input
         [sys.executable, "-c", code], capture_output=True, text=True, env=_env_with([]), check=True
     )
-    assert result.stdout.splitlines() == ["['container']", "0", "0", "0"]
+    assert result.stdout.splitlines() == ["['container', 'container_write']", "0", "0", "0"]
 
 
 def test_every_tool_is_registered_by_default():
@@ -138,17 +137,6 @@ def test_registered_tools_carry_a_title_distinct_from_their_name():
         ann = registered.annotations
         assert ann is not None and ann.title, f"{name} has no title annotation"
         assert ann.title != name, f"{name}'s title is just its own name, not a human-readable label"
-
-
-def test_title_for_title_cases_and_despaces_the_name():
-    assert _title_for("container_list") == "Container List"
-    assert _title_for("buildx_imagetools_create") == "Buildx Imagetools Create"
-
-
-def test_title_for_fixes_known_acronyms():
-    # A naive .title() gets these wrong ("Scout Cves"/"Scout Sbom") since they're not real words.
-    assert _title_for("scout_cves") == "Scout CVEs"
-    assert _title_for("scout_sbom") == "Scout SBOM"
 
 
 # ---------- domain switch (DOCKER_MCP_SERVER_DISABLE) ----------
@@ -223,7 +211,7 @@ def test_a_switch_leaves_out_an_action_but_a_read_only_server_the_whole_tool():
         "@action()\n"
         "def _do(host: str | None) -> Result:\n"
         "    return Result()\n"
-        "server.register(Tool('swarm_write', '', {'leave': _do, 'init': _do, 'join_tokens': _do}))\n"
+        "server.register(Tool('swarm_write', '', '', {'leave': _do, 'init': _do, 'join_tokens': _do}))\n"
         "tool = server.mcp._tool_manager.get_tool('swarm_write')\n"
         "print(tool and tool.parameters['properties']['action']['enum'], tool and tool.annotations.destructive_hint)\n"
     )
@@ -246,8 +234,33 @@ def test_readonly_env_registers_exactly_the_read_only_tools():
 
 
 def test_no_destructive_env_registers_exactly_the_non_destructive_tools():
-    expected = _names_by_effect(Effect.READ_ONLY, Effect.MUTATING)
+    # A tool with some destructive actions stays, without them.
+    expected = {
+        name
+        for name, record in _tool_registry.items()
+        if any(OPERATIONS[record.tool.operation(action)] is not Effect.DESTRUCTIVE for action in record.tool.actions)
+    }
     assert _registered_names(["DOCKER_MCP_SERVER_NO_DESTRUCTIVE=1"]) == expected
+
+
+@pytest.mark.parametrize("switch", [None, "DOCKER_MCP_SERVER_READONLY=1", "DOCKER_MCP_SERVER_NO_DESTRUCTIVE=1"])
+def test_a_description_names_no_tool_that_is_left_out(switch):
+    code = (
+        "import json, docker_mcp\n"
+        "from docker_mcp import server\n"
+        "print(json.dumps({tool.name: tool.description for tool in server.mcp._tool_manager.list_tools()}))\n"
+    )
+    result = subprocess.run(  # noqa: S603 - fixed argv, sys.executable, no shell; trusted test input
+        [sys.executable, "-c", code],
+        capture_output=True,
+        text=True,
+        env=_env_with([switch] if switch else []),
+        check=True,
+    )
+    described = json.loads(result.stdout)
+    named = {name for text in described.values() for name in _ALL_TOOLS if f"`{name}`" in text}
+    assert named <= described.keys()
+    assert ("container_write" in named) == (switch != "DOCKER_MCP_SERVER_READONLY=1")
 
 
 def test_default_env_registers_all_tools():
@@ -545,16 +558,6 @@ def test_router_domain_lines_track_registered_domains_under_every_switch():
 # ---------- typed parameter schemas ----------
 
 
-def test_run_container_restart_policy_schema_is_typed():
-    # The RestartPolicy TypedDict must surface as a structured schema (enum'd Name field),
-    # not an opaque dict, so the agent knows the valid keys/values without guessing.
-    schema = _registered_tools()["container_run"].parameters
-    assert "RestartPolicy" in schema.get("$defs", {})
-    rp = schema["$defs"]["RestartPolicy"]["properties"]
-    assert set(rp) == {"Name", "MaximumRetryCount"}
-    assert set(rp["Name"]["enum"]) == {"no", "always", "on-failure", "unless-stopped"}
-
-
 def test_node_update_advertises_its_closed_values_and_refuses_unknown_keys():
     # What a client is shown, from list_tools: the enums and additionalProperties: false are what let a model
     # get the call right first time. Validation refusing a bad call is tested separately in test_nodes.
@@ -647,6 +650,22 @@ def test_no_registered_tool_schema_carries_nullable_anyof_or_redundant_additiona
     assert not ap_offenders, f"tools still advertising `additionalProperties: true`: {ap_offenders}"
 
 
+def test_no_registered_tool_schema_carries_a_default_of_null():
+    offenders = [
+        name
+        for name, tool in _registered_tools().items()
+        for schema in (tool.parameters, tool.output_schema)
+        if _key_anywhere(schema, "default", match=lambda value: value is None)
+    ]
+    assert not offenders, f"tools still advertising `default: null`: {offenders}"
+
+
+def test_slim_schema_keeps_a_default_that_says_something():
+    schema = {"properties": {"default": {"type": "string", "default": None}, "all": {"default": False}}}
+    _slim_schema(schema)
+    assert schema == {"properties": {"default": {"type": "string"}, "all": {"default": False}}}
+
+
 def test_slim_schema_preserves_a_param_named_title():
     # Defensive: a parameter (or $def) literally named "title" is a name, not an annotation —
     # its schema's own title is dropped, but the property key itself is preserved.
@@ -678,7 +697,7 @@ def test_slim_schema_collapses_nullable_anyof_hoisting_the_non_null_branch():
     }
     _slim_schema(schema)
     name = schema["properties"]["name"]
-    assert "anyOf" not in name and name["type"] == "string" and name["default"] is None
+    assert "anyOf" not in name and name["type"] == "string" and "default" not in name
     tags = schema["properties"]["tags"]
     # Hoisted object branch keeps its type; its redundant additionalProperties:true is dropped too.
     assert "anyOf" not in tags and tags["type"] == "object" and "additionalProperties" not in tags
@@ -801,7 +820,6 @@ def test_multi_host_injects_host_enum_into_tool_schemas_end_to_end():
             {"type": "string", "enum": ["local", "prod", "*"]},
             {"type": "array", "items": {"type": "string", "enum": ["local", "prod"]}},
         ],
-        "default": None,
         "description": "`*` for all; omit for 'local'.",
     }
     assert "host" not in read.get("required", [])
@@ -812,7 +830,7 @@ def test_multi_host_injects_host_enum_into_tool_schemas_end_to_end():
     for control in sorted(CONNECTION_CONTROL):  # changes nothing on the host, so need not name one
         schema = _tool_schema_in(env, control)
         assert schema["properties"]["host"]["enum"] == ["local", "prod"]
-        assert schema["properties"]["host"]["default"] is None
+        assert "default" not in schema["properties"]["host"]
         assert "host" not in schema.get("required", [])
     reg = _tool_schema_in(env, "registry_tags")  # daemon-agnostic: no host param
     assert "host" not in reg.get("properties", {})

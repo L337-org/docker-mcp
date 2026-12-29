@@ -13,6 +13,8 @@ import re
 import subprocess
 import sys
 import typing
+from pathlib import Path
+from unittest.mock import patch
 
 import pytest
 from docker.errors import DockerException
@@ -20,6 +22,7 @@ from mcp import Client
 from mcp.server.mcpserver.exceptions import ToolError
 from mcp.types import CallToolResult
 
+import docker_mcp
 from docker_mcp import _fields, _hosts, _list, server
 from docker_mcp._actions import ROW_PARAMETERS, Tool
 from docker_mcp._operations import Effect
@@ -43,10 +46,31 @@ EXAMPLES: dict[str, dict[str, dict]] = {
         "diff": {"container": "web"},
         "diagnose": {"container": "web"},
     },
+    "container_write": {
+        "run": {"image": "app:1"},
+        "create": {"image": "app:1"},
+        "start": {"container": "web"},
+        "stop": {"container": "web"},
+        "restart": {"container": "web"},
+        "kill": {"container": "web"},
+        "pause": {"container": "web"},
+        "unpause": {"container": "web"},
+        "exec": {"container": "web", "command": "ls"},
+        "update": {"container": "web", "mem_limit": "1g"},
+        "rename": {"container": "web", "name": "api"},
+        "commit": {"container": "web", "repository": "app"},
+        "remove": {"container": "web"},
+        "prune": {},
+    },
 }
 CALLS = [(tool, action, arguments) for tool, actions in EXAMPLES.items() for action, arguments in actions.items()]
 # An action that covers every object when none is named reads Docker another way and has another shape.
 CALLS += [("container", "stats", {})]
+# So does one that waits for an answer, and one that skips the plan.
+CALLS += [
+    ("container_write", "run", {"image": "app:1", "wait": True}),
+    ("container_write", "prune", {"dry_run": True}),
+]
 
 
 @pytest.fixture
@@ -98,6 +122,40 @@ def test_a_result_is_compact_json_that_fits_its_published_schema(daemon, ask, to
         assert value not in (None, "", {})
 
 
+_TIME = re.compile(r"\d{4}-\d\d-\d\d[T ]\d\d:\d\d\S*")
+
+
+def _times(value, key=""):
+    # Every time in a result with the field it is in, but for what is shown just as Docker wrote it.
+    if isinstance(value, dict):
+        for name, inner in value.items():
+            if name != "raw":
+                yield from _times(inner, name)
+    elif isinstance(value, list):
+        for inner in value:
+            yield from _times(inner, key)
+    elif isinstance(value, str):
+        yield from ((key, text) for text in _TIME.findall(value))
+
+
+@pytest.mark.parametrize(("tool", "action", "arguments"), CALLS)
+def test_a_result_gives_every_time_in_one_form(daemon, ask, tool, action, arguments):  # noqa: F811
+    for key, text in _times(ask(tool, action=action, **arguments).structured_content):
+        assert re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ", text), (key, text)
+        assert key in ("at", "lines", "error") or key.endswith("_at"), key
+
+
+def test_times_are_written_in_one_place():
+    """So that one shown by a tool added later is not in a form of its own."""
+    package = Path(docker_mcp.__file__).parent
+    others = [
+        path.name
+        for path in package.rglob("*.py")
+        if path.name != "_words.py" and re.search(r"\.(isoformat|strftime|ctime)\(", path.read_text())
+    ]
+    assert others == []
+
+
 @pytest.mark.parametrize(("tool", "action", "arguments"), CALLS)
 def test_a_result_has_no_long_ids(daemon, ask, tool, action, arguments):  # noqa: F811
     assert not re.search(r"[0-9a-f]{64}", ask(tool, action=action, **arguments).content[0].text)
@@ -121,7 +179,7 @@ def _values(node):
 
 def test_the_description_lists_what_each_action_takes(advertised):
     for name, tool in OFFERED.items():
-        described = re.split(r"^- (\w+): ", advertised[name].description, flags=re.M)[1:]
+        described = re.split(r"^- (\w+)(?:: |\.  )", advertised[name].description, flags=re.M)[1:]
         for action, text in zip(described[::2], described[1::2], strict=True):
             words = re.findall(r"\w+", text.strip().splitlines()[-1])
             listed = set(words) - {"Needs", "Takes", "takes", "nothing", "else"}
@@ -203,6 +261,43 @@ def test_what_several_hosts_join_can_be_joined():
             if action.rows and tool.joins(action_name):
                 [row] = typing.get_args(kinds[action.rows])
                 assert "host" in typing.get_type_hints(row), f"{name} {action_name}: a row says which host it is from"
+
+
+# Calls that go further than the examples: a container that is down, one that ended, and one that is there to remove.
+_FURTHER = [
+    ("container_write", "run", {"image": "app:1", "wait": True, "auto_remove": True}),
+    ("container_write", "stop", {"container": "old"}),
+    ("container_write", "start", {"container": "old"}),
+    ("container_write", "kill", {"container": "web", "signal": "HUP"}),
+    ("container", "list", {"all": True, "fields": ["status"]}),
+    ("container", "inspect", {"container": "old"}),
+    ("container", "diagnose", {"container": "old"}),
+]
+
+
+@pytest.mark.parametrize(("tool", "action", "arguments"), CALLS + _FURTHER)
+def test_a_call_reaches_no_host_but_the_one_it_names(configure_hosts, ask, monkeypatch, tool, action, arguments):
+    """One part of it left to the default would read, or change, what has the same name on another machine."""
+    configure_hosts("dev=ssh://dev, prod=ssh://prod")
+    monkeypatch.setattr("docker_mcp.tools.containers._SETTLE_SECONDS", 0)
+    old = made("old", "exited", "Exited (3) 2 days ago")
+    old.attrs["State"] = {"Status": "exited", "ExitCode": 3, "StartedAt": "2026-01-02T03:00:00Z"}
+    client, asked = Docker(made("web"), old), []
+    client.found["web"].wait.return_value = {"StatusCode": 0}
+    # So that what happened to it is asked for too, whatever is done.
+    client.found["web"].attrs["RestartCount"] = 1
+
+    def reached(host=None):
+        asked.append(host)
+        return client
+
+    def events(**given):
+        asked.append(given.get("host"))
+        return []
+
+    with docker_clients(side_effect=reached), patch("docker_mcp.backend.containers.system_events", side_effect=events):
+        ask(tool, action=action, host="prod", **arguments)
+    assert set(asked) == {"prod"}
 
 
 def test_a_failed_command_is_an_error_not_a_result():
@@ -331,7 +426,23 @@ def _what_docker_sends_the_container_tool(docker_client, monkeypatch):
     return [web.attrs, web.entry, web.stats.return_value, web.top.return_value, web.diff.return_value, events, log]
 
 
-SENT = {"container": _what_docker_sends_the_container_tool}
+def _what_docker_sends_container_write(docker_client, monkeypatch):
+    """Every document and text the actions of `container_write` read, to be changed in place."""
+    sent = _what_docker_sends_the_container_tool(docker_client, monkeypatch)
+    web = docker_client.found["web"]
+    web.wait.return_value = {"StatusCode": 0}
+    image = web.commit.return_value.attrs
+    wrote = ["ready", "careful"]
+    docker_client.api.exec_start.side_effect = lambda *_, **__: iter(
+        [(f"{wrote[0]}\n".encode(), None), (None, f"{wrote[1]}\n".encode())]
+    )
+    return [*sent, image, wrote]
+
+
+SENT = {
+    "container": _what_docker_sends_the_container_tool,
+    "container_write": _what_docker_sends_container_write,
+}
 # The forms of a result that show more than its default does.
 MORE = [{}, {"full": True}, {"timestamps": True}, {"fields": ["Config", "State", "Args"]}]
 
@@ -419,7 +530,7 @@ def test_a_quoted_password_in_a_command_does_not_hide_every_quote_mark_after_it(
 
 def test_an_empty_log_on_a_redacted_host_is_an_answer(daemon, ask, redacted):  # noqa: F811
     daemon.found["web"].logs.side_effect = wrote()
-    assert ask("container", action="logs", container="web").structured_content == {"lines": []}
+    assert ask("container", action="logs", container="web").structured_content == {"lines": [], "whole_log": True}
 
 
 @pytest.mark.parametrize(("tool", "action", "arguments"), CALLS)

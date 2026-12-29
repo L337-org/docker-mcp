@@ -45,6 +45,14 @@ of that works, change the shared module, once.
    the one that reads it, the one that changes it, and any whose own object has some, as a Compose project has
    containers.  One object's module may use another's.
    `docker_mcp/objects/containers.py` is the example.
+
+   **A `diagnose` says what is wrong, and not only what it read.**  Docker's events have to be put together first: a
+   restart is up to six of them, and shown singly the first reads as somebody killing the container.
+   `docker_mcp/objects/container_diagnosis.py` does both, and says that a cause is not known where nothing shows it.
+   A `status` is the same findings in a line, on whatever shows or changes the object, so that a client need not ask
+   again.  Keep each to a few words, and leave out what another field says already.
+   What this server itself did comes from `docker_mcp/backend/_record.py`, so whatever changes a container is recorded
+   there.
 3. **What it does to state**: an entry in `OPERATIONS` (`docker_mcp/_operations.py`) for each action, named
    `<object>_<action>`: `remove` of `container_write` is `container_remove`.  The guard, the switches and the tables
    in `docker_mcp/redaction/` all go by that name, so an action named like the back-end operation it calls has its
@@ -65,19 +73,21 @@ of that works, change the shared module, once.
      others take `<its name> | None = None`;
    - `host: str | None` says it reaches Docker.  It is called once for each host;
    - its return annotation is the shape;
-   - its docstring is the line a client reads about it, so it says what the result is for.  The names of its
-     parameters are added after it, so do not list them.  It has no `Args:` or `Returns:`: mark it
+   - its docstring is the line a client reads about it: what comes back, for one that reads, and what it does, for one
+     that changes something.  One whose name says it all, such as `start`, has none.  The names of its parameters are
+     added after it, so do not list them.  It has no `Args:` or `Returns:`: mark it
      `# noqa: DOC101,DOC103,DOC201`.
 
    With `rows`, a client can also give `match`, `regex`, `limit` and `cursor`, and with `in_time_order=True`,
    `context`.  Take `match` only where the action itself does something different for a search.
-   Rank rows with `largest_first=`, not in the function, which sees one host.
+   Rank rows with `largest_first=`, not in the function, which sees one host.  Where a search that finds nothing
+   leaves the client no nearer, `none_matched=` gives something else from the same rows, as `logs` does its errors.
    An action that covers every object when `target` is left out returns a union of two shapes, with the rows in the
    second; for one named object there are none, so these parameters are refused.
-6. **`register(Tool(...))`**: the name, what the tool is for, its actions, which parameter names the object
-   (`target`) and how to find the right name (`not_found`).  Everything else follows from the actions: a tool that
-   changes nothing can be asked about several hosts at once, and an action whose rows are not about one object gives
-   one list for all of them.
+6. **`register(Tool(...))`**: the name, a title for a person asked to allow it, what the tool is for, its actions, which
+   parameter names the object (`target`) and how to find the right name (`not_found`).  Everything else follows from the
+   actions: a tool that changes nothing can be asked about several hosts at once, and an action whose rows are not about
+   one object gives one list for all of them.
 7. **`docker_mcp/server.py`**: make the domain's line in `_DOMAIN_BLURBS` say what its tools are for, without
    listing their actions.
 8. **`docker_mcp/tools/__init__.py`**: import the module.
@@ -85,14 +95,19 @@ of that works, change the shared module, once.
    Docker sends the tool, so that a secret is planted in all of it; that then holds the tool to everything above.
    Add it to the tools `tests/test_server.py` says are offered.  Its own behaviour in `tests/test_<name>_tool.py`,
    called through the `ask` fixture as a client would; and every action against a real daemon, locally and over SSH,
-   in `tests/integration/`, with a test like `test_reading_changes_nothing` for a tool that only reads.
+   in `tests/integration/`, with a test like `test_reading_changes_nothing` for a tool that only reads.  Each action
+   that changes an object gives the state it left it in, read back from Docker, and one that fails after making
+   something names what it made.
 10. **Sizes**: raise the ceilings in `tests/test_surface_budget.py` to what the tool measures plus about two per
    cent, and add its default results there, on objects of ordinary size.
 11. **Tasks for an agent**: in `scripts/measure-agents.py`, a few everyday questions the tool should answer, on
-   objects planted for them.  Run them with `--tool <name>` and read the transcripts it saves: a call that was
+   objects planted for them.  One that changes something has a `done`, which checks the daemon afterwards, and each
+   run of it gets a daemon of its own.  Run them with `--tool <name>` and read the transcripts it saves: a call that was
    refused, repeated or not needed, or an answer unsure of something the result could have said, is a reason to change
    the tool.  A run uses model time, so an assistant asks before making one.
-12. **`README.md`**, if what an agent can do has changed.
+12. **Its rating**: `uv run scripts/measure-definitions.py --against <branch>` scores its definition as Glama will, and
+   the tools as a set.  Read why each mark was lost.  This uses model time too, so an assistant asks first.
+13. **`README.md`**, if what an agent can do has changed.
 
 ## Names that mean the same on every tool
 
@@ -106,6 +121,10 @@ Use these where they apply, and explain them nowhere else: the server's instruct
 | `since`, `until` | `10m` for ten minutes ago, RFC 3339, or a unix time |
 | `host` | One label; several, or `*` for all, where the tool allows it |
 
+A time in a result is UTC to the second, such as `2026-01-02T03:04:05Z`, in a field called `at` or ending in `_at`, and
+how long ago it was is in words.  `docker_mcp/_words.py` writes both.  Keep a time exact until then: one rounded early
+compares wrongly with one that was not.  Only what `raw` and `full` give is as Docker wrote it.
+
 ## What every tool shares
 
 Look here before writing a helper in a tool.  What two tools need goes in one of these, or in the object's module;
@@ -114,10 +133,11 @@ Look here before writing a helper in a tool.  What two tools need goes in one of
 | Module | What it has |
 |---|---|
 | `docker_mcp/_list.py` | For a `list`: the `label`, `project` and `filters` parameters, `engine_filters`, `count_by`, and `with_fields` for more of each row |
-| `docker_mcp/_fields.py` | The `fields` parameter, the names it accepts, and `select` |
+| `docker_mcp/_fields.py` | The `fields` parameter, the names it accepts, in any case, and `select` |
 | `docker_mcp/_logs.py` | For log lines: the `Logs` shape, `shown`, which marks those from stderr, `errors_marked` and `shortened` |
-| `docker_mcp/backend/_log_lines.py` | For the back end: a log split into lines, redacted, its streams put in order by time, with whether there are earlier ones |
+| `docker_mcp/backend/_log_lines.py` | For the back end: a log split into lines, redacted, its streams put in order by time, with whether there are earlier ones; and a command's output, which has no times, in the order it arrived |
 | `docker_mcp/_words.py` | Sizes, times, ages, short IDs, and what an object's labels say it belongs to |
+| `docker_mcp/_plans.py` | For a `prune`: removing what it found one by one, and the plan a dry run gives for a later call to carry out |
 | `docker_mcp/_together.py` | Several calls to one host at the same time |
 
 ## What the shared code does with a result

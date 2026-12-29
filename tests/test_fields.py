@@ -2,7 +2,7 @@
 
 import pytest
 
-from docker_mcp._fields import refuse_unknown_summary_fields, select
+from docker_mcp._fields import as_spelt, select
 from docker_mcp.exceptions import ToolInputError
 
 SUMMARY = {"name": "web", "id": "abc", "image": "app:1"}
@@ -37,7 +37,7 @@ def test_a_path_leads_into_dockers_document(path, value):
     [
         ("State.Pids", "did you mean `State.Pid`"),
         ("Stat.Pid", "did you mean `State.Pid`"),
-        ("Networks", "Its top-level keys are `State`, `Config`, `Mounts`"),
+        ("Networks", "Docker's own document has `State`, `Config`, `Mounts`"),
     ],
 )
 def test_a_path_that_is_wrong_is_refused_with_what_is_there(path, message):
@@ -62,8 +62,37 @@ def test_an_object_docker_gives_no_id_is_told_by_its_name():
 
 
 def test_a_name_that_is_neither_a_field_nor_a_path_is_refused():
-    refuse_unknown_summary_fields(["image", "State.Pid", "State"], SUMMARY)
-    with pytest.raises(ToolInputError, match="did you mean `image`"):
-        refuse_unknown_summary_fields(["imge"], SUMMARY)
-    with pytest.raises(ToolInputError, match="Summary fields are `name`, `id`, `image`"):
-        refuse_unknown_summary_fields(["zzz"], SUMMARY)
+    for wrong, message in (("imge", "did you mean `image`"), ("zzz", "summary has `name`, `id`, `image`")):
+        with pytest.raises(ToolInputError, match=message):
+            select(SUMMARY, DOCUMENT, as_spelt([wrong], SUMMARY, ()), False)
+
+
+def test_a_field_may_be_given_in_any_case():
+    known = ["name", "state", "status"]
+    asked = ["NAME", "Status", "state", "config", "MOUNTS", "state.pid", "Other"]
+    spelt = as_spelt(asked, known, ["State"])
+    assert spelt == ["name", "status", "state", "Config", "MOUNTS", "state.pid", "Other"]
+    # Both have one: the summary's is `state`, and Docker's `State`.
+    assert as_spelt(["State", "STATE"], known, ["State"]) == ["State", "state"]
+    assert as_spelt(None, known, ()) is None
+
+
+def test_a_path_may_be_given_in_any_case():
+    assert select(SUMMARY, DOCUMENT, ["state.PID"], False)["raw"] == {"state.PID": 7}
+    assert select(SUMMARY, DOCUMENT, ["config.labels.COM.example.team"], False)["raw"] == {
+        "config.labels.COM.example.team": "core"
+    }
+    with pytest.raises(ToolInputError, match="did you mean `state.Pid`"):
+        select(SUMMARY, DOCUMENT, ["state.pids"], False)
+    # Labels may differ only in case, so what is spelt right is that one, and what fits both is neither.
+    labels = {"Config": {"Labels": {"a": 1, "A": 2, "bc": 3, "bC": 4}}}
+    assert select({}, labels, ["Config.Labels.A"], False)["raw"] == {"Config.Labels.A": 2}
+    with pytest.raises(ToolInputError, match="did you mean `Config.Labels.b[cC]`"):
+        select({}, labels, ["Config.Labels.BC"], False)
+
+
+@pytest.mark.parametrize("name", ["NewSetting", "newsetting", "newSetting", "NEWSETTING"])
+def test_what_docker_adds_later_is_found_in_any_case(name):
+    document = DOCUMENT | {"NewSetting": {"On": True}}
+    [value] = select(SUMMARY, document, as_spelt([name], SUMMARY, ()), False)["raw"].values()
+    assert value == {"On": True}

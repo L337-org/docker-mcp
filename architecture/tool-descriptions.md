@@ -46,74 +46,50 @@ real docstring the discriminator must name an actually-registered sibling tool.)
   keys, important caveats) but cut redundancy and verbose phrasing. The docstring is the entire
   tool `description` the client pays tokens for on every session.
 
-### Docstring quality standard
+## What a description has to say
 
-Tool descriptions are scored externally on Glama's six-dimension Tool Definition Quality rubric
-(<https://glama.ai/mcp/servers/L337-org/docker-mcp/score>): Purpose Clarity 25%, Usage Guidelines
-20%, Behavioral Transparency 20%, Parameter Semantics 15%, Conciseness & Structure 10%, Contextual
-Completeness 10%. Those six are Glama's own dimension names, quoted verbatim - "Behavioral
-Transparency" keeps its American spelling because renaming an external rubric's dimension would
-misname it. Four rounds of cleanup (#97, the 2.0 rename, #129, and the 2026-07 bottom-20
-pass - see [[project_glama_docstring_quality]] in memory) all chased the same failure: docstrings
-that state *what* the tool does but never *when to use it over its neighbours*, plus `Args:` /
-`Returns:` entries that merely restate the schema. The standard below exists to prevent a fifth
-round. It applies to **every description added or modified in a PR** (a ratchet - untouched
-legacy docstrings are cleaned opportunistically, not churned):
+A description has two jobs of equal weight: it gets an agent to the right call, and it holds the server's rating on
+Glama, which sets it apart from other Docker servers.  Every session pays for it, so a fact is in it because an agent
+without it would choose or call the tool wrongly, or do harm nobody expected, or because the rating counts it.  Leave out
+what the name, the schema or the result already says: neither has a use for it.  Where in doubt, run the tasks in
+`scripts/measure-agents.py` and read what the agents did.  Where they keep using a tool in a way it was not made for,
+change the tool and not its wording.
 
-1. **Summary = specific verb + resource**, with the distinguishing trait up front when a sibling
-   could be confused ("Send a signal to a running container (default SIGKILL - immediate, no
-   graceful shutdown)").
-2. **A usage-guidance paragraph (1-5 sentences between the summary and `Args:`) is required for
-   every tool, not just complex ones.** Every tool in a 150+-tool server has neighbours. It must
-   carry:
-   - at least one *discriminator* naming the sibling tool(s) an agent could reach for instead and
-     when to prefer which (`container_stop` vs `container_kill` vs `container_restart`;
-     `service_ps` vs `stack_ps`);
-   - preconditions in prose (swarm manager only, plugin required, container must be
-     running/paused);
-   - side effects and destructive/irreversible behaviour in prose - the scorer explicitly discounts
-     `readOnlyHint`/`destructiveHint` annotations as a substitute for description text;
-   - for CLI-backed tools, the error style ("does not raise on a non-zero CLI exit - inspect
-     `returncode`/`stderr`" vs "raises `RemoteFailureError` on CLI failure"). Don't overpromise "never
-     raises" - a missing binary/plugin or a subprocess timeout still raises even in action tools.
-   Scale it to the tool: a trivial read-only tool needs one discriminator sentence, not five.
-3. **Every `Args:` entry adds semantics the schema cannot carry**: format, accepted values/ranges,
-   units, and interactions with other parameters.
+This applies to **every description added or modified in a PR** (a ratchet: untouched ones are cleaned
+opportunistically, not churned):
 
-   Know what the client already has. The two halves of a tool are built independently: the
-   description is `fn.__doc__` verbatim and unparsed, while the input schema comes from the
-   signature via pydantic and never reads the docstring. Nothing bridges them, so the `Args:` block
-   is prose whose only reader is the model - and the schema has already told that model each
-   parameter's **name, type, default and enum**, structurally. Repeating any of those buys nothing
-   and is paid for every session: `stdout: Include stdout` against `{"type": "boolean", "default":
-   true}` is the name a second time. Say what JSON Schema cannot: the shape inside a permissive
-   container type, a unit, a range, what makes a value valid, how two parameters interact.
+1. **What it is for comes first**, as a specific verb and resource.  Of a tool's actions, one that reads says what comes
+   back, and one that changes something says what it does.  An action whose name says it all, such as `start`, has no
+   docstring.
+2. **Which to use instead, and when**: a tool names the one nearest to it by its exact name ("To only read about them,
+   use `container`").  An action does so where one could be taken for another ("`stop` lets it finish what it is doing").
+3. **What it needs, where a call would otherwise go wrong**, such as a swarm manager or a plugin.
+4. **What it does that its name does not say.  What data is lost is always said**, even if no agent has gone wrong for
+   want of it.  `readOnlyHint` and `destructiveHint` are no substitute.
+5. **How it fails, where that is not what an agent would expect.**  A CLI-backed tool always says, because there are two
+   ways: it raises `RemoteFailureError` on a non-zero exit, or it fails with an error carrying `returncode`, `stdout` and
+   `stderr`.  Do not promise "never raises": a missing binary or plugin, or a timeout, still does.
+6. **A parameter's description adds what the schema cannot carry**: a format, a unit, the shape inside a permissive type,
+   how two parameters interact.  The client has its name, type, default and enum already, so
+   `stdout: Include stdout` says nothing.  One with nothing to add has no description, but more than 80% of a tool's
+   have one: at that share the rating takes the schema to have done the work.  A prompt's argument is different:
+   it has no type or default on the wire, so a default written in its prose is the only copy there is.
+   In a back-end operation's `Args:`, the canonical prefixes in `tests/test_naming.py` apply, and
+   `tests/test_naming.py::test_no_args_entry_only_echoes_its_parameter_name` flags an entry that only echoes its name; a
+   deliberate exception goes in `_ECHO_EXCEPTIONS` there, with the reason.
+7. **A tool's result is described by its published schema**, a key only where its name does not say enough.  A back-end
+   operation no tool calls yet has a `Returns:` that names the shape and not just the type: the load-bearing keys of a
+   computed result, or which document a full one is ("full inspect payload, as `docker inspect`").
+8. **Every claim is verified** against the live docker-py docs, the Engine API spec or a real daemon, as the Docker SDK
+   Policy says.  So is what a result says in words, on objects with unusual settings too.
 
-   This is a rule about tools, not about prompts. A prompt argument carries only `name`, `title`,
-   `description` and `required` on the wire - no type and no default - so a default written into a
-   prompt's prose is the only copy there is, and stays. A line that echoes the parameter name
-   ("name - The volume name") scores 2/5 on the rubric - say what makes a value valid or how it
-   behaves ("name - The volume name (volumes have no separate id)"). Canonical shared-param
-   prefixes in `tests/test_naming.py` still apply - append tool-specific detail after the
-   canonical prefix rather than rewording it. Where a parameter has no semantic the schema is
-   missing and the name does not already carry - `id_or_name` on a tool whose name says which
-   resource - the entry earns nothing and is better deleted than padded. The tool's
-   `# noqa: DOC101,DOC103` already permits an undocumented parameter, and a tool whose only
-   documented parameter goes this way loses its `Args:` section entirely.
-   `tests/test_naming.py::test_no_args_entry_only_echoes_its_parameter_name` flags an entry that only
-   echoes its name; a deliberate exception goes in `_ECHO_EXCEPTIONS` there, with the reason.
-4. **`Returns:` names the shape, not just the type.** There is no output schema, so this line is
-   all an agent gets. For computed or partial returns, name the load-bearing keys (`{"Titles",
-   "Processes"}`; `{"ActiveCount", "TotalCount", "TotalSize", "Reclaimable"}` per category). For a full
-   engine inspect document, do NOT enumerate an arbitrary subset of its hundreds of keys - say
-   what document it is ("full inspect payload, as `docker inspect`"), optionally plus the one or
-   two keys a caller typically wants from it. What stays banned is the shapeless "dict - The X's
-   attrs", which identifies neither form.
-5. **Front-load and stay terse** - the description is paid for in every session's context; every
-   sentence must earn its place.
-6. **Verify every factual claim** against the live docker-py docs / Engine API spec per the Docker
-   SDK Policy below - an unverified claim about identifier semantics (e.g. "name or id" for a
-   resource actually addressed by name only) is exactly the kind of thing PR review catches late.
+The rating is worked out by a [published method](https://tdqs.dev/spec), on Glama's six-dimension Tool Definition Quality
+rubric (<https://glama.ai/mcp/servers/L337-org/docker-mcp/score>): Purpose Clarity, Usage Guidelines, Behavioral
+Transparency, Parameter Semantics, Conciseness & Structure and Contextual Completeness, the ones that count for most
+first.  Those are Glama's own names, quoted verbatim.  Repeating what the schema or the annotations say earns nothing.
+The worst tool counts for more than its share, so one weak description costs the whole server.  Score a new or changed
+description before merging it: `uv run scripts/measure-definitions.py --against <branch>` does it by the same method, and
+says what lost each mark.
 
 **Division of labour across the three discovery layers.** For a lazy-loading client (e.g. Claude
 Code), tool schemas load on demand; what is always in context is only (1) the **tool names** and
@@ -130,7 +106,7 @@ tool name (`container_kill`, never "the kill tool") - lazy clients keyword-searc
 exact names double as retrieval anchors that surface the right alternative even when the agent
 searched for the wrong one.
 
-Self-check before opening the PR: read the docstring as an agent holding 150+ tool names and
+Self-check before opening the PR: read the description as an agent holding every other tool's name and
 nothing else - could you pick this tool over its neighbours and call it correctly on the first try?
 **Write it this way the first time a tool is added or its behaviour changes** - don't wait for a
 future Glama pass to catch it.

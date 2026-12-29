@@ -18,7 +18,7 @@ import difflib
 import inspect
 import re
 import textwrap
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Callable, Collection, Iterable, Mapping
 from dataclasses import dataclass
 from functools import cached_property
 from types import NoneType, UnionType
@@ -67,12 +67,14 @@ class Action:
         in_time_order: the rows run oldest to newest, so the first page is the last of them, a cursor gives earlier
             ones, and `context` applies.
         largest_first: what to put the rows in order of, largest first, once those of every host are together.
+        none_matched: what else to give, from all the rows, when `match` finds none of them.
     """
 
     run: Callable[..., Any]
     rows: str | None = None
     in_time_order: bool = False
     largest_first: Callable[[dict[str, Any]], float] | None = None
+    none_matched: Callable[[list[Any]], dict[str, Any]] | None = None
 
     @cached_property
     def takes(self) -> dict[str, inspect.Parameter]:  # noqa: DOC201 - an attribute
@@ -110,6 +112,7 @@ def action(
     rows: str | None = None,
     in_time_order: bool = False,
     largest_first: Callable[[dict[str, Any]], float] | None = None,
+    none_matched: Callable[[list[Any]], dict[str, Any]] | None = None,
 ) -> Callable[[Callable[..., Any]], Action]:
     """Make a function an action of a tool.
 
@@ -117,11 +120,12 @@ def action(
         rows: the result's key holding its rows, for one that returns a list of things
         in_time_order: its rows run oldest to newest, as a log's lines do
         largest_first: gives the figure in a row that puts the rows in order, largest first
+        none_matched: gives what else the result has when `match` finds none of the rows
 
     Returns:
         Callable: a decorator turning the function into an `Action`
     """
-    return lambda run: Action(run, rows, in_time_order, largest_first)
+    return lambda run: Action(run, rows, in_time_order, largest_first, none_matched)
 
 
 def _optional(parameter: inspect.Parameter) -> inspect.Parameter:
@@ -168,17 +172,21 @@ class Tool:
 
     Attributes:
         name: its name: the object's, with `_write` after it for a tool that changes things.
+        title: what a person asked to allow it is shown, in clients that show one.
         about: what it is for, before the line on each action.
         actions: its actions, by name.
         target: the parameter naming the object acted on, for errors.
         not_found: what to do when Docker has no such object, added to that error.
+        to_change: for a tool that only reads, which to use to change something; a read-only server leaves it out.
     """
 
     name: str
+    title: str
     about: str
     actions: Mapping[str, Action]
     target: str = ""
     not_found: str = ""
+    to_change: str = ""
 
     def operation(self, name: str) -> str:
         """The name `docker_mcp/_operations.py` has an action's rules under.
@@ -220,16 +228,20 @@ class Tool:
             bool: False when each host's result is given apart
         """
         action = self.actions[name]
-        return action.rows is not None and not action.in_time_order and self.target not in action.needs
+        rows = action.rows is not None and not action.in_time_order
+        return self.several_hosts and rows and self.target not in action.needs
 
     @cached_property
     def description(self) -> str:  # noqa: DOC201 - an attribute
         """What a client is told about it."""
         lines = [
-            f"- {name}: {textwrap.indent(inspect.getdoc(action.run) or '', '  ').strip()}\n  {action.usage}"
+            # One whose name says it all has no docstring.
+            f"- {name}: {textwrap.indent(said, '  ').strip()}\n  {action.usage}"
+            if (said := inspect.getdoc(action.run))
+            else f"- {name}.  {action.usage}"
             for name, action in self.actions.items()
         ]
-        return "\n".join([self.about, "", *lines])
+        return "\n".join([f"{self.about}  {self.to_change}".rstrip(), "", *lines])
 
     @cached_property
     def signature(self) -> inspect.Signature:  # noqa: DOC201 - an attribute
@@ -309,14 +321,16 @@ def _refuse_unknown(tool: str, arguments: Iterable[str], accepted: list[str]) ->
         raise ToolInputError(f"`{tool}` has no argument {shown(name)}: {hint} Nothing was run.")
 
 
-def _describe(error: Any) -> str:
+def _describe(error: Any, others: Collection[Any]) -> str:
     # `msg` states the rule and never the value; a list position is part of the place, not a value.
     places = [part for part in error["loc"] if isinstance(part, int) or re.fullmatch(r"[a-z][a-z0-9_]*", part)]
     where = ".".join(map(str, places))
     if error["type"] == "missing":
         return f"`{where}` is required"
     if error["type"] == "literal_error":
-        return f"`{where}` must be one of {error['ctx']['expected'].replace(' or ', ', ')}"
+        expected = error["ctx"]["expected"].replace(" or ", ", ")
+        # `others` are those with something else wrong, so for them a name is only one of the ways to be right.
+        return f"or it can be {expected}" if error["loc"][0] in others else f"`{where}` must be one of {expected}"
     return f"`{where}`: {error['msg'][:1].lower()}{error['msg'][1:]}"
 
 
@@ -327,8 +341,9 @@ def _refuse_invalid(tool: str, model: type[BaseModel], arguments: dict[str, Any]
         errors = exc.errors(include_url=False, include_input=False)
         # Where one of several names was expected, that the value is not a list of them either says nothing more.
         named = {error["loc"][0] for error in errors if error["type"] == "literal_error"}
-        errors = [error for error in errors if error["type"] == "literal_error" or error["loc"][0] not in named]
-        problems = list(dict.fromkeys(map(_describe, errors)))
+        errors = [error for error in errors if error["type"] != "list_type" or error["loc"][0] not in named]
+        others = {error["loc"][0] for error in errors if error["type"] != "literal_error"}
+        problems = list(dict.fromkeys(_describe(error, others) for error in errors))
     else:
         return
     # Outside the handler, so the validation error, which holds the values, is not chained to this one.
