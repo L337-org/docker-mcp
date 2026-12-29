@@ -221,7 +221,7 @@ discovery layers. Four cleanup rounds have chased the same failure.
 - **Waiting is one tool, `system_wait`.** A new thing to wait for is a new `kind` or `until` in `_WAIT_KINDS`
   (`system.py`) with its helper in the owning domain's module, never a new `*_wait` tool and never a blocking
   option on an action tool: action tools return once their work is started. The exceptions are
-  `container_exec` and `container_run(timeout_seconds=...)`: both serve running something quick and getting
+  `container_exec` and `container_run` told to `wait`: both serve running something quick and getting
   the answer straight back, which would otherwise take several calls. Both are bounded; see
   [architecture/server.md](architecture/server.md#waiting). Its `target` parameter is a
   deliberate exception to the identifier spellings above, because one argument names a container, service,

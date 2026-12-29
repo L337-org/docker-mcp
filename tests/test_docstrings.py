@@ -21,7 +21,7 @@ import tokenize
 
 from docker_mcp.server import _CLI_DOMAINS, _tool_registry
 from tests.conftest import repository_files
-from tests.stand_in import called_by_a_tool
+from tests.stand_in import called_by_a_tool, operations_offered
 
 PACKAGE = pathlib.Path(__file__).resolve().parent.parent / "docker_mcp"
 NOQA = re.compile(r"#\s*noqa:\s*([\w,]+)")
@@ -506,8 +506,8 @@ def test_every_sibling_reference_names_a_registered_tool():
     A token matching one of the function's own parameters is skipped: `plugin_data_dir` and
     `compose_files` are parameters that happen to share the domain-prefixed shape.
     """
-    # An operation a tool calls is not one a client can, but another operation's docstring may still name it.
-    names = _tool_names() | _CALLED_BY_A_TOOL
+    # An action of a tool is not a tool, but the docstring of an operation with no tool yet may still name it.
+    names = _tool_names() | operations_offered()
     prefixes = {name.split("_")[0] for name in names}
     token = re.compile(r"`([a-z][a-z0-9_]*)\s*(?:\([^`]*\))?`")
     wrong = []

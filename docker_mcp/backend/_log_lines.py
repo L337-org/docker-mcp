@@ -2,7 +2,7 @@
 
 import heapq
 import re
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from typing import Literal, NotRequired, TypedDict
 
 from docker_mcp._words import moment, written
@@ -94,3 +94,39 @@ def read_lines(texts: Mapping[Stream, str], tail: int | None, host: str | None) 
             line: LogLine = {"text": kept[stream][position], "stream": stream}
             lines.append({"at": at, **line} if (at := times[stream][position]) else line)
     return {"lines": lines, "earlier": len(wanted) < len(merged)}
+
+
+def arrived_lines(chunks: Iterable[tuple[Stream, bytes]], host: str | None) -> LogReading:
+    """The lines of output that came with no times, redacted, in the order each began to arrive.
+
+    Args:
+        chunks: the output in the order it arrived, each piece with its stream
+        host: the host label it came from, or None for the default
+
+    Returns:
+        LogReading: every line
+    """
+    pieces: dict[Stream, list[bytes]] = {}
+    begins: dict[Stream, list[int]] = {}
+    for arrival, (stream, data) in enumerate(chunks):
+        lines = pieces.setdefault(stream, [b""])
+        first, *more = data.split(b"\n")
+        # A line begins with its first byte, which may come in a later piece than the end of the one before it.
+        begun = begins.setdefault(stream, [arrival])
+        if not lines[-1]:
+            begun[-1] = arrival
+        lines[-1] += first
+        lines += more
+        begun += [arrival] * len(more)
+    orders: list[list[tuple[int, LogLine]]] = []
+    for stream, lines in pieces.items():
+        if not lines[-1]:
+            lines.pop()
+        texts = [line.decode("utf-8", errors="replace").removesuffix("\r") for line in lines]
+        orders.append(
+            [
+                (begins[stream][position], {"text": text, "stream": stream})
+                for position, text in redact_arriving_lines(texts, host)
+            ]
+        )
+    return {"lines": [line for _, line in heapq.merge(*orders, key=lambda entry: entry[0])], "earlier": False}

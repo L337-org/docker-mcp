@@ -1,0 +1,246 @@
+"""Every action of the `container_write` tool against a real daemon, and over SSH where a host is given to test with."""
+
+import time
+import uuid
+
+import pytest
+
+from docker_mcp.backend.containers import container_inspect, container_list, container_remove
+from docker_mcp.backend.images import image_remove
+from docker_mcp.server import _tool_registry
+from tests.integration.conftest import SSH_HOST
+
+_IMAGE = "alpine:3"
+_FAILS = ["sh", "-c", "exit 4"]
+_WAITS = ["sleep", "300"]
+_USED: set[str] = set()
+
+
+@pytest.fixture
+def run_id(host):
+    """A label for everything one test makes, which is removed after it."""
+    label = f"docker-mcp-it-write={uuid.uuid4().hex[:8]}"
+    yield label
+    for container in container_list({"label": [label]}, host=host):
+        container_remove(container["Id"], anonymous_volumes=True, force=True, host=host)
+
+
+@pytest.fixture
+def call(ask, host):
+    def made(action, **arguments):
+        if host is not None:
+            arguments.setdefault("host", host)
+        _USED.add(action)
+        return ask("container_write", action=action, **arguments)
+
+    return made
+
+
+@pytest.fixture
+def write(call, host):
+    def made(action, **arguments):
+        result = call(action, **arguments)
+        assert not result.is_error, result.content[0].text
+        assert result.structured_content.pop("host", None) == host
+        return result.structured_content
+
+    return made
+
+
+@pytest.fixture
+def refused(call):
+    def made(action, **arguments):
+        result = call(action, **arguments)
+        assert result.is_error, result.structured_content
+        return result.content[0].text
+
+    return made
+
+
+@pytest.fixture
+def new(write, run_id):
+    """Run a container with a name of its own, or with `using=refused` give why it was not."""
+
+    def made(command, action="run", using=write, **arguments):
+        name = f"docker-mcp-it-{uuid.uuid4().hex[:8]}"
+        key, value = run_id.split("=")
+        return using(action, image=_IMAGE, command=command, name=name, labels={key: value}, **arguments)
+
+    return made
+
+
+@pytest.fixture
+def inspect(host):
+    return lambda name: container_inspect(name, host=host)
+
+
+def test_run_makes_what_was_asked_for(new, inspect):
+    made = new(
+        _WAITS,
+        environment={"LEVEL": "debug"},
+        ports=["127.0.0.1::80", "81/udp"],
+        volumes=["/tmp:/host:ro"],
+        restart_policy="on-failure:3",
+        mem_limit="64m",
+        cpus=0.5,
+        working_dir="/usr",
+        extra_kwargs={"cap_add": ["NET_ADMIN"], "hostname": "box"},
+    )
+    assert (made["state"], made["restart_policy"]) == ("running", "on-failure:3")
+    assert sorted(port.split("->")[1] for port in made["ports"]) == ["80/tcp", "81/udp"]
+    document = inspect(made["name"])
+    config, host_config = document["Config"], document["HostConfig"]
+    assert "LEVEL=debug" in config["Env"]
+    assert (config["WorkingDir"], config["Hostname"]) == ("/usr", "box")
+    assert config["Labels"]["docker-mcp-server.tool"] == "container_run"
+    assert host_config["Binds"] == ["/tmp:/host:ro"]
+    assert host_config["Memory"] == 64 * 1024 * 1024
+    assert host_config["CpuQuota"] / host_config["CpuPeriod"] == 0.5
+    assert host_config["CapAdd"] in (["NET_ADMIN"], ["CAP_NET_ADMIN"])
+
+
+def test_one_that_does_not_stay_up_is_said_not_to(new, write):
+    assert new(_FAILS)["state"] == "exited (4)"
+    # Still up when first looked at, and not a second later.
+    late = new(["sh", "-c", "sleep 0.6; exit 5"])
+    assert late["state"] == "exited (5)"
+    restarted = new(_FAILS, restart_policy="always")
+    assert "restarted" in restarted["state"]
+    assert restarted["restart_policy"] == "always"
+    assert write("start", container=late["name"])["state"] == "exited (5) -> exited (5)"
+
+
+def test_create_start_and_the_rest_of_its_life(new, write, refused, inspect):
+    name = new(["sh", "-c", "trap 'exit 0' TERM; while :; do sleep 0.1; done"], action="create")["name"]
+
+    def state(action, **arguments):
+        return write(action, container=name, **arguments)["state"]
+
+    assert state("start") == "created -> running"
+    assert state("pause") == "running -> paused"
+    assert state("unpause") == "paused -> running"
+    before = inspect(name)["State"]["StartedAt"]
+    assert state("restart") == "running -> running"
+    assert inspect(name)["State"]["StartedAt"] > before
+    assert state("stop") == "running -> exited (0)"
+    assert state("start") == "exited (0) -> running"
+    assert state("kill", signal="TERM") == "running -> exited (0)"
+    assert "is not running" in refused("kill", container=name)
+    assert state("remove") == "exited (0) -> removed"
+    assert "No such container" in refused("remove", container=name)
+
+
+def test_stop_kills_one_that_will_not_stop(new, write):
+    name = new(["sh", "-c", "trap '' TERM; while :; do sleep 0.1; done"])["name"]
+    assert write("stop", container=name, stop_timeout_seconds=0)["state"] == "running -> exited (137)"
+    assert write("restart", container=name)["state"] == "exited (137) -> running"
+    assert write("kill", container=name)["state"] == "running -> exited (137)"
+
+
+def test_a_running_container_is_removed_only_by_force(new, write, refused):
+    name = new(_WAITS)["name"]
+    assert "container is running" in refused("remove", container=name)
+    assert write("remove", container=name, force=True)["state"] == "running -> removed"
+
+
+def test_run_and_wait_gives_the_output_and_leaves_nothing(new, refused, run_id, host):
+    done = new(["sh", "-c", "echo out; sleep 0.2; echo err >&2"], wait=True, auto_remove=True)
+    assert (done["state"], done["lines"]) == ("exited (0), then removed", ["out", "stderr: err"])
+    failed = new(["sh", "-c", "echo out; exit 3"], using=refused, wait=True, auto_remove=True)
+    assert failed.endswith("exit code 3; it was removed. Its output:\nout")
+    # Docker cannot start this one at all, once it is made.
+    unstarted = new(["no-such-binary"], using=refused, wait=True, auto_remove=True)
+    assert "no-such-binary" in unstarted
+    assert unstarted.endswith("It was removed again.")
+    assert container_list({"label": [run_id]}, host=host) == []
+
+
+def test_run_and_wait_leaves_a_slow_one_running(new, inspect):
+    slow = new(["sh", "-c", "echo begun; sleep 300"], wait=True, auto_remove=True, timeout_seconds=2)
+    assert (slow["state"], slow["lines"]) == ("running", ["begun"])
+    assert slow["still_running"].startswith("after 2 seconds")
+    assert inspect(slow["name"])["State"]["Running"] is True
+
+
+def test_exec(new, write, refused):
+    name = new(_WAITS)["name"]
+    script = 'echo "$LEVEL in $PWD"; sleep 0.2; echo bad >&2; sleep 0.2; id -un'
+    options = {"environment": {"LEVEL": "debug"}, "working_dir": "/usr", "user": "nobody"}
+    done = write("exec", container=name, command=["sh", "-c", script], **options)
+    assert (done["state"], done["lines"]) == ("running", ["debug in /usr", "stderr: bad", "nobody"])
+    failed = refused("exec", container=name, command=["sh", "-c", "echo hello; exit 5"])
+    assert "exit code 5; the container is running. Its output:\nhello" in failed
+    assert "executable file not found" in refused("exec", container=name, command="no-such-binary")
+    found = write("exec", container=name, command="seq 1 5000", match="99$", regex=True, limit=2)
+    assert (found["lines"], found["searched"]) == (["4899", "4999"], 5000)
+
+
+def test_exec_returns_at_its_time_limit_while_the_command_runs_on(new, write, ask, host):
+    name = new(_WAITS)["name"]
+    started = time.monotonic()
+    found = write("exec", container=name, command=["sh", "-c", "echo begun; sleep 61"], timeout_seconds=2)
+    assert time.monotonic() - started < 10
+    assert found["lines"] == ["begun"]
+    assert "Docker cannot stop it" in found["still_running"]
+    where = {} if host is None else {"host": host}
+    processes = ask("container", action="top", container=name, **where).structured_content["processes"]
+    assert any("sleep 61" in str(process) for process in processes)
+
+
+def test_update_and_rename(new, write, refused, inspect):
+    name = new(_WAITS, mem_limit="64m")["name"]
+    changed = write("update", container=name, mem_limit="128m", cpus=0.5, restart_policy="unless-stopped")
+    assert changed["limits"] == {"memory_bytes": 128 * 1024 * 1024, "memory": "128 MiB", "cpus": 0.5}
+    assert changed["restart_policy"] == "unless-stopped"
+    assert inspect(name)["HostConfig"]["RestartPolicy"]["Name"] == "unless-stopped"
+    assert "docker-py does not" in refused("update", container=name, extra_kwargs={"colour": "red"})
+    renamed = write("rename", container=name, name=f"{name}-new")
+    assert (renamed["name"], renamed["renamed_from"]) == (f"{name}-new", name)
+    assert inspect(f"{name}-new")["State"]["Running"] is True
+
+
+def test_commit(new, write, host):
+    container = new(["sh", "-c", "echo made > /made; exec sleep 300"])
+    repository = f"docker-mcp-it-{uuid.uuid4().hex[:8]}"
+    made = write("commit", container=container["name"], repository=repository, tag="v1", changes=["CMD cat /made"])
+    try:
+        assert (made["image"], made["state"]) == (f"{repository}:v1", "running")
+        done = write("run", image=f"{repository}:v1", wait=True, auto_remove=True)
+        assert done["lines"] == ["made"]
+    finally:
+        image_remove(f"{repository}:v1", force=True, host=host)
+
+
+def test_prune_by_plan(new, write, run_id, host):
+    going, busy, gone = (new(_FAILS)["name"] for _ in range(3))
+    running = new(_WAITS)["name"]
+    planned = write("prune", label=run_id)
+    assert {container["name"] for container in planned["containers"]} == {going, busy, gone}
+    write("start", container=busy)
+    write("remove", container=gone)
+    late = new(_FAILS)["name"]
+    done = write("prune", plan=planned["plan"])
+    assert (done["removed"], done["already_gone"]) == ([going], [gone])
+    assert done["left_alone"] == {busy: "started since it was listed; now exited (4)"}
+    left = {name.lstrip("/") for item in container_list({"label": [run_id]}, host=host) for name in item["Names"]}
+    assert left == {busy, running, late}
+
+
+def test_prune_without_a_plan(new, write, run_id, host):
+    names = {new(_FAILS)["name"], new(["true"], action="create")["name"]}
+    running = new(_WAITS)
+    assert set(write("prune", label=run_id, skip_plan=True)["removed"]) == names
+    assert [item["Id"][:12] for item in container_list({"label": [run_id]}, host=host)] == [running["id"]]
+    assert write("prune", label=run_id)["containers"] == []
+
+
+@pytest.mark.skipif(not SSH_HOST, reason="no SSH host")
+def test_a_host_must_be_named_when_there_are_two(ask, host):
+    assert "`host` is required" in ask("container_write", action="prune").content[0].text
+
+
+def test_every_action_was_tried():
+    """Last, so that an action added later cannot go without a test against a real daemon."""
+    if len(_USED) < 2:
+        pytest.skip("the tests above were not run with this one")
+    assert _USED == set(_tool_registry["container_write"].tool.actions)

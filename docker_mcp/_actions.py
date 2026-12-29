@@ -220,7 +220,8 @@ class Tool:
             bool: False when each host's result is given apart
         """
         action = self.actions[name]
-        return action.rows is not None and not action.in_time_order and self.target not in action.needs
+        rows = action.rows is not None and not action.in_time_order
+        return self.several_hosts and rows and self.target not in action.needs
 
     @cached_property
     def description(self) -> str:  # noqa: DOC201 - an attribute

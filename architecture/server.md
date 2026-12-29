@@ -127,17 +127,20 @@ area).  Underscore-prefixed modules (`_cli.py`, `_utils.py`) are helpers the oth
 call can hang: docker-py's blocking `run` waits for the container with no timeout, and an image that never exits
 would hold the call for good.
 
-There are two exceptions, `container_exec` and `container_run(timeout_seconds=...)`, and they exist for one use
+There are two exceptions, `container_exec` and `container_run` told to `wait`, and they exist for one use
 case: running something quick and getting the answer straight back. Spread over separate calls, that is too heavy
 for the job: a one-shot command in a fresh container took four (`container_run`, `system_wait`, `container_logs`,
 `container_remove`) where `docker run --rm` takes one, and a skipped last step left a stopped container behind.
 
-Both are kept safe the same way. The bound is checked before anything starts - `container_run`'s against the
-same `_MAX_WAIT_SECONDS` ceiling `system_wait` enforces, the most a socket timeout can carry - and running out of
-time is reported as `timed_out` rather than hanging, with the command or container left running. Neither uses
-docker-py's blocking calls: `container_run` waits through `system_wait`'s own container helper, and
-`container_exec` reads its stream in a thread it waits on for at most `timeout_seconds`. Any failure after
-`container_run` starts a container names it so it can be cleaned up.
+Both are kept safe the same way.  They wait 50 seconds at most, less than the minute after which some clients give
+a call up, and one still running then is an ordinary result that says so, with its output so far and the command or
+container left running.  An exit code other than 0 is an error that carries the output.  Neither uses docker-py's
+blocking calls: `run` waits with a timeout of its own (`container_wait`), and `container_exec` reads its stream in a
+thread it waits on for at most `timeout_seconds`.  Any failure after `run` makes a container names it so it can be
+cleaned up.
+
+`run`, `start` and `restart` also look at the container again a second after starting it, unless it has already
+stopped or been restarted, since one that fails usually does so at once and Docker reports the start as a success.
 
 A new exception needs the same case: a quick run-and-answer that would otherwise take several calls, with the
 wait bounded in the same way.

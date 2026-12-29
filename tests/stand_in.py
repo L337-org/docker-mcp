@@ -56,6 +56,16 @@ def called_by_a_tool() -> set[str]:
     }
 
 
+def operations_offered() -> set[str]:
+    """The operations that are an action of a tool in `docker_mcp/tools/`, by whatever function it does them.
+
+    Returns:
+        set: their names
+    """
+    tools = [record.tool for record in _tool_registry.values() if not isinstance(record.tool, StandIn)]
+    return {tool.operation(action) for tool in tools for action in tool.actions}
+
+
 class Answer(Result):
     """What an operation returns, whatever it is."""
 
@@ -117,16 +127,18 @@ for stand_in in TOOLS.values():
 
 
 def actions_that_change_things() -> list[tuple[str, dict[str, inspect.Parameter]]]:
-    """Every action, the stand-ins' and the server's own, that does more than read.
+    """Every action that does more than read: the server's own, and the stand-ins for those no tool has yet.
 
     Returns:
         list: the operation each is, and what its function takes
     """
+    offered = operations_offered()
     return [
         (record.tool.operation(name), action.takes)
         for record in _tool_registry.values()
         for name, action in record.tool.actions.items()
         if OPERATIONS[record.tool.operation(name)] is not Effect.READ_ONLY
+        and not (isinstance(record.tool, StandIn) and record.tool.name in offered)
     ]
 
 

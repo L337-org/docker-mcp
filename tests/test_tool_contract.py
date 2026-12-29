@@ -43,10 +43,31 @@ EXAMPLES: dict[str, dict[str, dict]] = {
         "diff": {"container": "web"},
         "diagnose": {"container": "web"},
     },
+    "container_write": {
+        "run": {"image": "app:1"},
+        "create": {"image": "app:1"},
+        "start": {"container": "web"},
+        "stop": {"container": "web"},
+        "restart": {"container": "web"},
+        "kill": {"container": "web"},
+        "pause": {"container": "web"},
+        "unpause": {"container": "web"},
+        "exec": {"container": "web", "command": "ls"},
+        "update": {"container": "web", "mem_limit": "1g"},
+        "rename": {"container": "web", "name": "api"},
+        "commit": {"container": "web", "repository": "app"},
+        "remove": {"container": "web"},
+        "prune": {},
+    },
 }
 CALLS = [(tool, action, arguments) for tool, actions in EXAMPLES.items() for action, arguments in actions.items()]
 # An action that covers every object when none is named reads Docker another way and has another shape.
 CALLS += [("container", "stats", {})]
+# So does one that waits for an answer, and one that skips the plan.
+CALLS += [
+    ("container_write", "run", {"image": "app:1", "wait": True}),
+    ("container_write", "prune", {"skip_plan": True}),
+]
 
 
 @pytest.fixture
@@ -331,7 +352,23 @@ def _what_docker_sends_the_container_tool(docker_client, monkeypatch):
     return [web.attrs, web.entry, web.stats.return_value, web.top.return_value, web.diff.return_value, events, log]
 
 
-SENT = {"container": _what_docker_sends_the_container_tool}
+def _what_docker_sends_container_write(docker_client, monkeypatch):
+    """Every document and text the actions of `container_write` read, to be changed in place."""
+    sent = _what_docker_sends_the_container_tool(docker_client, monkeypatch)
+    web = docker_client.found["web"]
+    web.wait.return_value = {"StatusCode": 0}
+    image = web.commit.return_value.attrs
+    wrote = ["ready", "careful"]
+    docker_client.api.exec_start.side_effect = lambda *_, **__: iter(
+        [(f"{wrote[0]}\n".encode(), None), (None, f"{wrote[1]}\n".encode())]
+    )
+    return [*sent, image, wrote]
+
+
+SENT = {
+    "container": _what_docker_sends_the_container_tool,
+    "container_write": _what_docker_sends_container_write,
+}
 # The forms of a result that show more than its default does.
 MORE = [{}, {"full": True}, {"timestamps": True}, {"fields": ["Config", "State", "Args"]}]
 

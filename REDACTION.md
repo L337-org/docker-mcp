@@ -227,7 +227,7 @@ driver options, `auth_config`, `password` and the rest.
   names, image references and tags, and hostnames.  They are copied into every listing and event, and
   into registries when pushed;
 - **image metadata:** the labels `image_build` and `buildx_build` give an image, annotations,
-  `container_commit`'s `message` and `author`, and the labels in its `conf`, which are kept in the image
+  and `container_commit`'s `message` and `author`, which are kept in the image
   and published by `image_push`.  A container's or service's own labels are swapped back, since some
   containers read a credential from them, such as a Traefik basic-auth label, and they stay on the host;
 - **build arguments,** `image_build`'s `buildargs` and `buildx_build`'s `build_args`, which are recorded
@@ -249,8 +249,7 @@ driver options, `auth_config`, `password` and the rest.
   - when starting the service with `compose_up` or `compose_run`, `vars` `{"VALUE": <marker>}`, with
     `GIT_TOKEN: ${VALUE}` under the service's `environment` in the compose file.
 
-The same names inside `extra_kwargs`, `updates` and `container_commit`'s `conf` are refused the same way,
-and so are the labels in `conf`, which are the committed image's own.
+The same names inside `extra_kwargs` and `updates` are refused the same way.
 
 ### Files and archives
 
@@ -287,8 +286,7 @@ member, is not found and reaches the container as literal text.
 
 - A value passed in `vars` lands wherever the compose or bake file uses it, labels included, which the
   server cannot see.
-- `container_commit`'s `changes` and the environment in its `conf` are swapped back, so an `ENV` set
-  there is kept in the image.
+- `container_commit`'s `changes` are swapped back, so an `ENV` or `LABEL` set there is kept in the image.
 - Anything written into a container can reach a registry through `container_commit` and `image_push`.
 
 ## Fields the rules leave alone

@@ -1,21 +1,28 @@
-"""The `container` tool: everything that can be asked about containers."""
+"""The `container` tool, which reads everything there is about containers, and `container_write`, which changes them."""
 
 import functools
 import re
-from typing import Annotated, Any, NotRequired, TypedDict
+import time
+from collections.abc import Callable
+from datetime import UTC, datetime
+from typing import Annotated, Any, NotRequired, TypedDict, cast
 
+from docker.errors import APIError, NotFound
 from pydantic import Field
 
-from docker_mcp._actions import Match, Tool, action
-from docker_mcp._failures import ANTICIPATED, explain
+from docker_mcp import _hosts, _plans
+from docker_mcp._actions import Match, Tool, action, names
+from docker_mcp._failures import ANTICIPATED, explain, reason
 from docker_mcp._fields import Fields, refuse_unknown_summary_fields, select, summary_fields
 from docker_mcp._list import Filters, Label, Project, count_by, engine_filters, labels_wanted, with_fields
 from docker_mcp._logs import ErrorLine, Logs, errors_marked, shortened, shown
 from docker_mcp._output import Result, Rows
-from docker_mcp._together import on_host
+from docker_mcp._together import NEVER_TOLERATED, on_host
+from docker_mcp._words import age, moment, readable_size, short_id
 from docker_mcp.backend import containers as backend
-from docker_mcp.backend._log_lines import Stream
+from docker_mcp.backend._log_lines import LogReading, Stream
 from docker_mcp.backend._utils import drop_none
+from docker_mcp.exceptions import CapabilityError, CommandFailedError, RemoteFailureError, ToolInputError
 from docker_mcp.objects import containers as model
 from docker_mcp.objects.containers import Container, ContainerEvent, ContainerState, HealthCheck, Usage
 from docker_mcp.server import register
@@ -317,5 +324,762 @@ register(
         },
         target="container",
         not_found='Use action "list" with `all` for the containers there are.',
+    )
+)
+
+
+# --- container_write --------------------------------------------------------------------------------
+
+# How long after a start to look again at a container that was running: one that fails at once has by then.
+_SETTLE_SECONDS = 1.0
+# The most an action waits for a command.  Some clients give up on a call after a minute, and then lose its answer.
+_MOST_SECONDS = 50
+# How much of a failed command's output its error carries, from the end.
+_ERROR_LINES = 200
+_ERROR_CHARS = 10_000
+_PLAN_SHOWN = 100
+_CPU_PERIOD = 100_000
+_UNMARKED = "label!"
+_PORT = re.compile(
+    r"(?:(?:(?P<address>\[[\da-fA-F:.]+\]|[\d.]+):)?(?P<public>\d*):)?(?P<private>\d+)(?:/(?P<protocol>tcp|udp|sctp))?"
+)
+
+_AutoRemove = Annotated[bool, Field(description="Remove it once it stops")]
+_NewName = Annotated[str, Field(description="Its name, or its new one")]
+_Command = Annotated[
+    str | list[str],
+    Field(description='No shell runs it, so for `|`, `&&` or `$VAR` give `["sh", "-c", "..."]`'),
+]
+_Environment = Annotated[dict[str, str] | list[str] | None, Field(description="A list has `NAME=value` items")]
+_RestartPolicy = Annotated[
+    str | None,
+    Field(pattern=r"^(no|always|unless-stopped|on-failure(:\d+)?)$", description="Such as `on-failure:3`, or `no`"),
+]
+_Memory = Annotated[str | int | None, Field(description="Such as `512m`")]
+_Cpus = Annotated[float | None, Field(gt=0)]
+_More = Annotated[
+    dict[str, Any] | None, Field(description="Any other argument of docker-py's method, such as `cap_add`")
+]
+_Timeout = Annotated[
+    float, Field(gt=0, le=_MOST_SECONDS, description="How long to wait for the command, which is left running after it")
+]
+_Grace = Annotated[int | None, Field(ge=0, description="Before it is killed; the container's own setting, or 10")]
+_Ports = Annotated[list[str] | None, Field(description="`8080:80`, `127.0.0.1:8080:80/udp`, or `80` for any free port")]
+_Volumes = Annotated[list[str] | None, Field(description="`source:destination`, with `:ro` for read-only")]
+
+
+class Changed(Result):  # noqa: DOC601,DOC603
+    """A container after something was done to it."""
+
+    name: str
+    id: str
+    state: Annotated[str, Field(description="What it was -> what it is, with exit codes in brackets")]
+    renamed_from: NotRequired[str]
+    health: NotRequired[str]
+    error: NotRequired[Annotated[str, Field(description="Docker's own error")]]
+    oom_killed: NotRequired[Annotated[bool, Field(description="Present when it ran out of memory")]]
+    restart_policy: NotRequired[str]
+    ports: NotRequired[list[str]]
+    limits: NotRequired[model.Limits]
+    image: NotRequired[Annotated[str, Field(description="The image made")]]
+    image_id: NotRequired[str]
+
+
+class Ran(Rows):  # noqa: DOC601,DOC603
+    """What a command wrote, when it succeeded or was still running at the time limit."""
+
+    name: str
+    id: str
+    state: Annotated[str, Field(description="The container's")]
+    lines: NotRequired[list[str]]
+    still_running: NotRequired[Annotated[str, Field(description="Present when it had not finished, with what to do")]]
+    cut: NotRequired[Annotated[str, Field(description="Present when some output was dropped")]]
+
+
+class Prunable(TypedDict):  # noqa: DOC601,DOC603
+    """A stopped container on a plan."""
+
+    name: str
+    id: str
+    state: str
+    state_age: NotRequired[str]
+    size: str
+    image: NotRequired[str]
+    project: NotRequired[str]
+    network_used_by: NotRequired[Annotated[list[str], Field(description="Containers that need it for their network")]]
+
+
+class PrunePlan(Result):  # noqa: DOC601,DOC603
+    """What a prune would remove.  Nothing has been removed."""
+
+    plan: NotRequired[str]
+    note: str
+    containers: Annotated[list[Prunable], Field(description="Largest first")]
+    not_shown: NotRequired[Annotated[int, Field(description="How many more are on the plan")]]
+    frees: str
+
+
+class Pruned(Result):  # noqa: DOC601,DOC603
+    """What a prune removed."""
+
+    removed: list[str]
+    freed: str
+    left_alone: NotRequired[Annotated[dict[str, str], Field(description="Those on the plan not removed, and why")]]
+    already_gone: NotRequired[list[str]]
+
+
+def _bindings(ports: list[str]) -> dict[str, list[tuple[str, int | None]]]:
+    """Published ports as docker-py takes them.
+
+    Args:
+        ports: each as `docker run -p` takes it
+
+    Returns:
+        dict: the addresses and ports of the host, by port in the container
+
+    Raises:
+        ToolInputError: one is not in that form
+    """
+    found: dict[str, list[tuple[str, int | None]]] = {}
+    for position, port in enumerate(ports):
+        given = _PORT.fullmatch(port)
+        if given is None:
+            raise ToolInputError(
+                f"`ports.{position}` must be one port as `docker run -p` takes it: `[[address:]port:]container port"
+                "[/protocol]`, such as `8080:80`. Nothing was run."
+            )
+        public = int(given["public"]) if given["public"] else None
+        inside = f"{given['private']}/{given['protocol'] or 'tcp'}"
+        found.setdefault(inside, []).append(((given["address"] or "").strip("[]"), public))
+    return found
+
+
+def _limits_as_docker_py(mem_limit: str | int | None, cpus: float | None, restart_policy: str | None) -> dict[str, Any]:
+    policy, _, retries = (restart_policy or "").partition(":")
+    return drop_none(
+        mem_limit=mem_limit,
+        # Not `nano_cpus`, which docker-py cannot change on a container that has it.
+        cpu_period=_CPU_PERIOD if cpus else None,
+        cpu_quota=int(cpus * _CPU_PERIOD) if cpus else None,
+        restart_policy=drop_none(Name=policy, MaximumRetryCount=int(retries) if retries else None) if policy else None,
+    )
+
+
+def _with_more(own: dict[str, Any], more: dict[str, Any] | None) -> dict[str, Any]:
+    if twice := sorted(own.keys() & (more or {}).keys()):
+        raise ToolInputError(f"{names(twice)} given twice: as an argument and in `extra_kwargs`. Nothing was run.")
+    return own | (more or {})
+
+
+def _shown(
+    before: dict[str, Any] | None,
+    after: dict[str, Any] | None,
+    *,
+    of: dict[str, Any] | None = None,
+    started: bool = False,
+    **more: Any,
+) -> Changed:
+    """What an action did to a container, and how that left it.
+
+    Args:
+        before: its document from before, or None for one the action made
+        after: its document from after, or None when it is gone
+        of: a document of it, needed only where both of those may be None
+        started: the action started it, so whether it has been restarted since is worth saying
+        **more: anything else the action's result has
+
+    Returns:
+        Changed: the result
+    """
+    found = model.summary(after or before or of or {})
+    state = model.state_in_words(after)
+    policy = None
+    if before is not None:
+        state = f"{model.state_in_words(before)} -> {state}"
+    if started and after is not None:
+        policy = found.get("restart_policy")
+        state += _restarted(before, after)
+    telling = {key: found.get(key) or None for key in ("health", "error", "oom_killed", "ports")} if after else {}
+    return Changed(
+        name=found["name"], id=found["id"], state=state, **drop_none(**telling, restart_policy=policy), **more
+    )
+
+
+def _restarts(before: dict[str, Any] | None, after: dict[str, Any]) -> int:
+    """How many times Docker has restarted a container since it was started.
+
+    Args:
+        before: its document from before the start, or None for a new container
+        after: its document from after
+
+    Returns:
+        int: the number
+    """
+    # Starting a stopped container puts Docker's own count back to 0.  Starting one that runs does nothing.
+    already = (before.get("RestartCount") or 0) if before and model.running_now(before) else 0
+    return max((after.get("RestartCount") or 0) - already, 0)
+
+
+def _restarted(before: dict[str, Any] | None, after: dict[str, Any]) -> str:
+    times = _restarts(before, after)
+    return f", restarted {times} time{'s' if times > 1 else ''}" if times else ""
+
+
+def _read_or_none(full_id: str, host: str | None) -> dict[str, Any] | None:
+    try:
+        return backend.container_inspect(full_id, host=host)
+    except NotFound:
+        return None
+
+
+def _settled(before: dict[str, Any] | None, after: dict[str, Any] | None, host: str | None) -> dict[str, Any] | None:
+    """A container's document once it has had a moment to fail.
+
+    One that has already ended, or been restarted, has shown what it does; one still running is looked at once more.
+
+    Args:
+        before: its document from before it was started or signalled, or None for a new container
+        after: the document from just after, or None when it is gone
+        host: the host label it is on, or None for the default
+
+    Returns:
+        dict or None: the document, or None when it is gone
+    """
+    if after is None or not model.running_now(after):
+        return after
+    if after["State"]["Status"] == "restarting" or _restarts(before, after):
+        return after
+    time.sleep(_SETTLE_SECONDS)
+    return _read_or_none(after["Id"], host)
+
+
+# --- making one --------------------------------------------------------------------------------------
+
+
+def _made(created_by: str, given: dict[str, Any]) -> dict[str, Any]:
+    """Make a container.
+
+    Args:
+        created_by: the operation making it, for its provenance label
+        given: the action's arguments, by name
+
+    Returns:
+        dict: Docker's document for it
+    """
+    host, image, command, more = (given.pop(key) for key in ("host", "image", "command", "extra_kwargs"))
+    limits = _limits_as_docker_py(given.pop("mem_limit"), given.pop("cpus"), given.pop("restart_policy"))
+    given["ports"] = _bindings(given["ports"]) if given["ports"] else None
+    # What is empty or off is left out, so that `extra_kwargs` may still set it.
+    options = {key: value for key, value in given.items() if value} | limits
+    return backend.container_create(image, command, _with_more(options, more), created_by=created_by, host=host)
+
+
+@action()
+def _create(  # noqa: DOC101,DOC103,DOC201
+    host: str | None,
+    image: str,
+    command: _Command | None = None,
+    name: _NewName | None = None,
+    environment: _Environment = None,
+    ports: _Ports = None,
+    volumes: _Volumes = None,
+    network: str | None = None,
+    restart_policy: _RestartPolicy = None,
+    mem_limit: _Memory = None,
+    cpus: _Cpus = None,
+    user: str | None = None,
+    working_dir: str | None = None,
+    entrypoint: str | list[str] | None = None,
+    labels: dict[str, str] | None = None,
+    privileged: bool = False,
+    tty: bool = False,
+    auto_remove: _AutoRemove = False,
+    extra_kwargs: _More = None,
+) -> Changed:
+    """makes a container as `run` does, without starting it."""
+    # First, while the arguments are the only names there are.
+    given = dict(locals())
+    return _shown(None, _made("container_create", given))
+
+
+def _start_new(document: dict[str, Any], host: str | None, *, remove: bool = False) -> dict[str, Any] | None:
+    """Start a container just made, and say what became of it if it cannot be.
+
+    Args:
+        document: its document
+        host: the host label it is on, or None for the default
+        remove: remove it if it cannot start, as Docker itself does one with `auto_remove`
+
+    Returns:
+        dict or None: its document from after, or None when it is gone
+
+    Raises:
+        ToolInputError: it could not start, for a reason in how it was made
+        RemoteFailureError: it could not start, for any other reason
+    """
+    try:
+        return backend.container_start(document["Id"], host=host)["after"]
+    except ANTICIPATED as exc:
+        failure = exc
+    name = model.summary(document)["name"]
+    try:
+        if remove:
+            backend.container_remove(document["Id"], anonymous_volumes=True, host=host)
+        gone = _read_or_none(document["Id"], host) is None
+        left = "It was removed again." if gone else f"It is still there, as {name!r}: remove it before using the name."
+    except ANTICIPATED as exc:
+        left = f"It may still be there, as {name!r}: {reason(exc)}"
+    message = f"the container was made but could not start: {reason(failure)} {left}"
+    if isinstance(failure, APIError) and failure.is_client_error():
+        raise ToolInputError(message) from failure
+    raise RemoteFailureError(message) from failure
+
+
+def _failed_output(reading: LogReading | None, unread: str | None) -> str:
+    if reading is None:
+        return f"Its output could not be read: {unread}"
+    lines = shown(reading, False)["lines"]
+    if not lines:
+        return "It wrote nothing."
+    kept, room = [], _ERROR_CHARS
+    for line in reversed(lines[-_ERROR_LINES:]):
+        if len(line) > room:
+            break
+        kept.insert(0, line)
+        room -= len(line) + 1
+    # One line longer than all the room there is.
+    kept = kept or [shortened(lines[-1], _ERROR_CHARS)]
+    which = "Its output" if len(kept) == len(lines) else f"The last {len(kept)} of its {len(lines)} lines of output"
+    return "\n".join([f"{which}:", *kept])
+
+
+# DOC503: the bare `raise` is a redaction that failed, which pydoclint cannot name.
+def _to_its_end(  # noqa: DOC503
+    document: dict[str, Any], seconds: float, remove: bool, host: str | None
+) -> Ran:
+    """Wait for a container just started, and give what it wrote.
+
+    Args:
+        document: its document
+        seconds: how long to wait
+        remove: remove it once it has stopped and its output has been read
+        host: the host label it is on, or None for the default
+
+    Returns:
+        Ran: its output, whole or so far
+
+    Raises:
+        CommandFailedError: it stopped with an exit code other than 0
+        RemoteFailureError: waiting for it failed
+    """
+    full_id, name = document["Id"], model.summary(document)["name"]
+    try:
+        stopped = backend.container_wait(full_id, seconds, host=host)
+        after = backend.container_inspect(full_id, host=host)
+    except ANTICIPATED as exc:
+        why = reason(exc)
+        raise RemoteFailureError(
+            f"{name!r} was started, but waiting for it failed: {why} It may still be there."
+        ) from exc
+    reading, unread, removed = None, None, False
+    try:
+        reading = backend.container_logs(full_id, host=host)
+    except ANTICIPATED as exc:
+        if isinstance(exc, NEVER_TOLERATED):
+            raise
+        unread = reason(exc)
+    troubles = drop_none(lines=unread)
+    # Kept when its output could not be read, as removing it would lose the only copy.
+    if remove and stopped and reading is not None:
+        try:
+            backend.container_remove(full_id, anonymous_volumes=True, host=host)
+            removed = True
+        except ANTICIPATED as exc:
+            troubles["auto_remove"] = f"it is still there: {reason(exc)}"
+    state = model.state_in_words(after) + _restarted(None, after) + (", then removed" if removed else "")
+    code = (after.get("State") or {}).get("ExitCode")
+    if stopped and code:
+        error = f" Docker says: {after['State']['Error']}." if after["State"].get("Error") else ""
+        memory = " It ran out of memory." if after["State"].get("OOMKilled") else ""
+        kept = "it was removed" if removed else f"it is still there, as {name!r}"
+        raise CommandFailedError(f"exit code {code}; {kept}.{memory}{error} {_failed_output(reading, unread)}")
+    waiting = None
+    if not stopped:
+        waiting = f"after {seconds:g} seconds: `container` logs has the rest, and `remove` with `force` ends it"
+    return Ran(
+        name=name,
+        id=short_id(full_id),
+        state=state,
+        **({} if reading is None else {"lines": shown(reading, False)["lines"]}),
+        **drop_none(still_running=waiting, unavailable=troubles or None),
+    )
+
+
+@action(rows="lines", in_time_order=True)
+def _run(  # noqa: DOC101,DOC103,DOC201,DOC501,DOC503
+    host: str | None,
+    image: str,
+    command: _Command | None = None,
+    name: _NewName | None = None,
+    environment: _Environment = None,
+    ports: _Ports = None,
+    volumes: _Volumes = None,
+    network: str | None = None,
+    restart_policy: _RestartPolicy = None,
+    mem_limit: _Memory = None,
+    cpus: _Cpus = None,
+    user: str | None = None,
+    working_dir: str | None = None,
+    entrypoint: str | list[str] | None = None,
+    labels: dict[str, str] | None = None,
+    privileged: bool = False,
+    tty: bool = False,
+    auto_remove: _AutoRemove = False,
+    extra_kwargs: _More = None,
+    wait: Annotated[bool, Field(description="Give its output once it ends, not its state once it starts")] = False,
+    timeout_seconds: _Timeout = _MOST_SECONDS,
+) -> Changed | Ran:
+    """
+    starts a new container from an image, pulled if missing.  For a one-shot command give `wait`, and usually
+    `auto_remove`: it returns the output, or an error with it when the exit code is not 0.
+    """
+    # First, while the arguments are the only names there are.
+    given = dict(locals())
+    del given["wait"], given["timeout_seconds"]
+    if not wait:
+        if timeout_seconds != _MOST_SECONDS:
+            raise ToolInputError("`timeout_seconds` is how long to `wait`, so give both. Nothing was run.")
+        document = _made("container_run", given)
+        after = _settled(None, _start_new(document, host), host)
+        return _shown(None, after, of=document, started=True)
+    more = dict(extra_kwargs or {})
+    remove = bool(more.pop("auto_remove", False)) or auto_remove
+    if remove:
+        if restart_policy not in (None, "no") or more.get("restart_policy"):
+            raise ToolInputError("`auto_remove` does not go with a `restart_policy`: give one. Nothing was run.")
+        # Docker would remove it, output and all, the moment it stopped, so it is removed here once that is read.
+        given |= {"auto_remove": False, "extra_kwargs": more}
+    document = _made("container_run", given)
+    _start_new(document, host, remove=remove)
+    return _to_its_end(document, timeout_seconds, remove, host)
+
+
+# --- its state ---------------------------------------------------------------------------------------
+
+
+@action()
+def _start(host: str | None, container: _Name) -> Changed:  # noqa: DOC101,DOC103,DOC201
+    """starts it, and says if it stopped again, or was restarted, within a second."""
+    change = backend.container_start(container, host=host)
+    return _shown(change["before"], _settled(change["before"], change["after"], host), started=True)
+
+
+@action()
+def _stop(  # noqa: DOC101,DOC103,DOC201
+    host: str | None, container: _Name, stop_timeout_seconds: _Grace = None
+) -> Changed:
+    """asks it to stop, and kills it if it has not in time."""
+    change = backend.container_stop(container, stop_timeout_seconds, host=host)
+    return _shown(change["before"], change["after"])
+
+
+@action()
+def _restart(  # noqa: DOC101,DOC103,DOC201
+    host: str | None, container: _Name, stop_timeout_seconds: _Grace = None
+) -> Changed:
+    """stops it and starts it again."""
+    change = backend.container_restart(container, stop_timeout_seconds, host=host)
+    # It was stopped in between, so Docker's count of restarts began again, whatever it was before.
+    return _shown(change["before"], _settled(None, change["after"], host), started=True)
+
+
+@action()
+def _kill(  # noqa: DOC101,DOC103,DOC201
+    host: str | None,
+    container: _Name,
+    signal: Annotated[str | None, Field(description="Such as `HUP`; `KILL` if left out")] = None,
+) -> Changed:
+    """sends it a signal; `stop` lets it finish what it is doing."""
+    change = backend.container_kill(container, signal, host=host)
+    return _shown(change["before"], _settled(change["before"], change["after"], host) if signal else change["after"])
+
+
+@action()
+def _pause(host: str | None, container: _Name) -> Changed:  # noqa: DOC101,DOC103,DOC201
+    """freezes its processes, which keep their memory."""
+    change = backend.container_pause(container, host=host)
+    return _shown(change["before"], change["after"])
+
+
+@action()
+def _unpause(host: str | None, container: _Name) -> Changed:  # noqa: DOC101,DOC103,DOC201
+    """lets them go on."""
+    change = backend.container_unpause(container, host=host)
+    return _shown(change["before"], change["after"])
+
+
+# --- a command in one --------------------------------------------------------------------------------
+
+
+@action(rows="lines", in_time_order=True)
+def _exec(  # noqa: DOC101,DOC103,DOC201,DOC501,DOC503
+    host: str | None,
+    container: _Name,
+    command: _Command,
+    environment: _Environment = None,
+    user: str | None = None,
+    working_dir: str | None = None,
+    privileged: bool = False,
+    tty: bool = False,
+    timeout_seconds: _Timeout = _MOST_SECONDS,
+) -> Ran:
+    """
+    runs a command in a running container and returns its output, or an error with it when the exit code is not 0.
+    Each line from stderr starts `stderr: `.
+    """
+    ran = backend.container_exec(
+        container, command, user, environment, working_dir, privileged, tty, timeout_seconds, host=host
+    )
+    after = _read_or_none(ran["id"], host)
+    state, code = model.state_in_words(after), ran["exit_code"]
+    if code:
+        raise CommandFailedError(f"exit code {code}; the container is {state}. {_failed_output(ran, None)}")
+    waiting = None
+    if code is None:
+        waiting = f"after {timeout_seconds:g} seconds" if not ran["cut"] else "when its output was cut"
+        waiting += ": Docker cannot stop it, and `container` top shows it"
+    return Ran(
+        name=ran["name"],
+        id=short_id(ran["id"]),
+        state=state,
+        lines=shown(ran, False)["lines"],
+        **drop_none(still_running=waiting, cut="anything after the first 32 MiB" if ran["cut"] else None),
+    )
+
+
+# --- what it is --------------------------------------------------------------------------------------
+
+
+@action()
+def _update(  # noqa: DOC101,DOC103,DOC201,DOC501,DOC503
+    host: str | None,
+    container: _Name,
+    mem_limit: _Memory = None,
+    cpus: _Cpus = None,
+    restart_policy: _RestartPolicy = None,
+    extra_kwargs: _More = None,
+) -> Changed:
+    """changes its limits or restart policy; for anything else, remove it and run another."""
+    updates = _with_more(_limits_as_docker_py(mem_limit, cpus, restart_policy), extra_kwargs)
+    if not updates:
+        raise ToolInputError("give what to change: `mem_limit`, `cpus`, `restart_policy` or `extra_kwargs`.")
+    try:
+        change = backend.container_update(container, updates, host=host)
+    except APIError as exc:
+        # docker-py's update has no `nano_cpus`, and Docker will not have both.
+        if cpus and "NanoCPUs" in str(exc):
+            raise CapabilityError(
+                "its CPU limit was set as `docker run --cpus` and Compose set it, which docker-py cannot change. "
+                f"`docker update --cpus {cpus:g}` can, in a shell. Nothing was changed."
+            ) from exc
+        raise
+    found = model.summary(change["after"] or change["before"])
+    told = drop_none(limits=found.get("limits"), restart_policy=found.get("restart_policy", "no"))
+    return _shown(change["before"], change["after"], **told)
+
+
+@action()
+def _rename(  # noqa: DOC101,DOC103,DOC201
+    host: str | None, container: _Name, name: _NewName
+) -> Changed:
+    """gives it another name."""
+    change = backend.container_rename(container, name, host=host)
+    return _shown(change["before"], change["after"], renamed_from=model.summary(change["before"])["name"])
+
+
+@action()
+def _commit(  # noqa: DOC101,DOC103,DOC201
+    host: str | None,
+    container: _Name,
+    repository: Annotated[str | None, Field(description="The new image's name")] = None,
+    tag: str | None = None,
+    message: str | None = None,
+    author: str | None = None,
+    changes: Annotated[list[str] | None, Field(description="Dockerfile instructions, such as `ENV A=b`")] = None,
+    pause: Annotated[bool, Field(description="Pause it meanwhile")] = True,
+) -> Changed:
+    """makes an image of it as it is now, without its volumes."""
+    image = backend.container_commit(container, repository, tag, message, author, changes, pause, host=host)
+    document = backend.container_inspect(container, host=host)
+    made = ", ".join(image.get("RepoTags") or []) or "untagged"
+    return _shown(None, document, image=made, image_id=short_id(image["Id"]))
+
+
+# --- removing ----------------------------------------------------------------------------------------
+
+
+@action()
+def _remove(  # noqa: DOC101,DOC103,DOC201
+    host: str | None,
+    container: _Name,
+    force: Annotated[bool, Field(description="Even if it is running")] = False,
+    anonymous_volumes: Annotated[bool, Field(description="And the volumes nobody named")] = False,
+) -> Changed:
+    """removes one container, and what it wrote outside volumes."""
+    return _shown(backend.container_remove(container, anonymous_volumes, force, host=host), None)
+
+
+def _planned(entries: list[dict[str, Any]], everyone: list[dict[str, Any]]) -> list[Prunable]:
+    """Containers as a plan lists them.
+
+    Args:
+        entries: Docker's list entry for each
+        everyone: its entry for every container there is, to find those that use another's network
+
+    Returns:
+        list: the containers, in the order given
+    """
+    users: dict[str, list[str]] = {}
+    for entry in everyone:
+        mode = (entry.get("HostConfig") or {}).get("NetworkMode") or ""
+        if mode.startswith("container:"):
+            users.setdefault(mode.removeprefix("container:"), []).append(model.row(entry)["name"])
+    listed: list[Prunable] = []
+    for entry in entries:
+        row = model.row(entry)
+        state = row.get("state") or "unknown"
+        since = row.get("state_age") or age(datetime.fromtimestamp(entry["Created"], UTC))
+        shown: dict[str, Any] = {
+            "name": row["name"],
+            "id": row["id"],
+            "state": f"{state} ({row['exit_code']})" if "exit_code" in row else state,
+            "size": readable_size(entry.get("SizeRw") or 0),
+        }
+        shown |= drop_none(
+            state_age=since,
+            image=row.get("image"),
+            project=row.get("project"),
+            network_used_by=users.get(entry["Id"]),
+        )
+        listed.append(cast(Prunable, shown))
+    return listed
+
+
+def _prune_one(since: datetime | None, host: str | None) -> Callable[[_plans.Listed], str | None]:
+    """What removes one container of a plan.
+
+    Args:
+        since: when the plan was made, by the host's clock, or None if it did not say
+        host: the host label they are on, or None for the default
+
+    Returns:
+        Callable: removes one and gives None, or says why it was left alone
+    """
+
+    def why_not(document: dict[str, Any] | None) -> str | None:
+        if document is None:
+            return _plans.GONE
+        state, started = model.state_in_words(document), model.started_at(document)
+        if model.running_now(document) or (since and started and started > since):
+            return f"started since it was listed; now {state}"
+        return None
+
+    def remove(item: _plans.Listed) -> str | None:
+        if kept := why_not(_read_or_none(item.id, host)):
+            return kept
+        try:
+            # Never forced, so Docker itself refuses one started since it was looked at.
+            backend.container_remove(item.id, host=host)
+        except APIError:
+            if kept := why_not(_read_or_none(item.id, host)):
+                return kept
+            raise
+        return None
+
+    return remove
+
+
+def _pruned(listed: tuple[_plans.Listed, ...], since: datetime | None, host: str | None) -> Pruned:
+    done = _plans.carry_out(listed, _prune_one(since, host), ANTICIPATED, reason)
+    freed = readable_size(sum(item.size for item in done.removed))
+    removed = [item.name for item in done.removed]
+    if done.failed:
+        left = "; ".join(f"{name}: {why}" for name, why in (done.failed | done.left).items())
+        raise RemoteFailureError(
+            f"{len(removed)} of {len(listed)} were removed, freeing {freed}: {', '.join(removed) or 'none'}. "
+            f"Not removed: {left}"
+        )
+    return Pruned(
+        removed=removed, freed=freed, **drop_none(left_alone=done.left or None, already_gone=done.gone or None)
+    )
+
+
+@action()
+def _prune(  # noqa: DOC101,DOC103,DOC201,DOC501,DOC503
+    host: str | None,
+    label: Label = None,
+    project: Project = None,
+    until: Annotated[str | float | None, Field(description="Only those created before this")] = None,
+    filters: Filters = None,
+    plan: Annotated[str | None, Field(description="The ID of the plan to carry out")] = None,
+    skip_plan: Annotated[bool, Field(description="Remove everything that matches now, with no plan first")] = False,
+) -> PrunePlan | Pruned:
+    """
+    removes stopped containers.  Call it first without `plan` for a list of what would go, then with the `plan` it
+    gives to remove those; any started since are left alone.
+    """
+    if plan and skip_plan:
+        raise ToolInputError("give `plan` or `skip_plan`, not both. Nothing was removed.")
+    where = _hosts.resolve(host).label
+    if plan and (kept := _plans.find(plan, "container", where)):
+        return _pruned(kept.listed, kept.made_at, host)
+    chosen = engine_filters(
+        filters, model.LIST_FILTERS | {_UNMARKED}, "containers", {"label": labels_wanted(label, project)}
+    )
+    found = backend.container_prunable(chosen or None, until, host=host)
+    entries = sorted(found["containers"], key=lambda entry: entry.get("SizeRw") or 0, reverse=True)
+    listed = tuple(_plans.Listed(entry["Id"], model.row(entry)["name"], entry.get("SizeRw") or 0) for entry in entries)
+    read_at = moment(found["read_at"])
+    if skip_plan:
+        return _pruned(listed, read_at, host)
+    unknown = f"Plan {plan!r} is not kept here any more. " if plan else ""
+    frees = readable_size(sum(item.size for item in listed))
+    if not listed:
+        return PrunePlan(note=f"{unknown}Nothing matches, so there is nothing to remove.", containers=[], frees=frees)
+    made = _plans.keep("container", where, read_at or datetime.now(UTC), listed)
+    note = f'Nothing has been removed. To remove what is listed, call prune with `plan` "{made.id}".'
+    if unknown:
+        note = f"{unknown}This is a new one, of what matches this call. {note}"
+    return PrunePlan(
+        plan=made.id,
+        note=note,
+        containers=_planned(entries[:_PLAN_SHOWN], backend.container_list(None, host=host)),
+        **drop_none(not_shown=max(len(listed) - _PLAN_SHOWN, 0) or None),
+        frees=frees,
+    )
+
+
+register(
+    Tool(
+        name="container_write",
+        about="Make, run, change and remove containers.  Each action says the state it left the container in.",
+        actions={
+            "run": _run,
+            "create": _create,
+            "start": _start,
+            "stop": _stop,
+            "restart": _restart,
+            "kill": _kill,
+            "pause": _pause,
+            "unpause": _unpause,
+            "exec": _exec,
+            "update": _update,
+            "rename": _rename,
+            "commit": _commit,
+            "remove": _remove,
+            "prune": _prune,
+        },
+        target="container",
+        not_found='Use action "list" of `container` with `all` for the containers there are.',
     )
 )

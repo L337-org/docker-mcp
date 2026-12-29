@@ -9,7 +9,6 @@ import urllib3.exceptions
 from docker.errors import APIError
 from mcp.server.mcpserver.exceptions import ToolError
 
-from docker_mcp.backend._utils import MAX_PAYLOAD_BYTES
 from docker_mcp.backend.containers import (
     _wait_container,
     container_archive_get,
@@ -21,15 +20,15 @@ from docker_mcp.backend.containers import (
     container_export,
     container_kill,
     container_pause,
-    container_prune,
+    container_prunable,
     container_remove,
     container_rename,
     container_restart,
-    container_run,
     container_start,
     container_stop,
     container_unpause,
     container_update,
+    container_wait,
 )
 from docker_mcp.exceptions import RemoteFailureError, ToolInputError
 
@@ -45,459 +44,172 @@ def _patch():
     return patch("docker_mcp.backend.containers._get_client")
 
 
-def test_run_container_detached():
-    container = MagicMock()
-    container.attrs = {"Id": "abc", "Name": "/web"}
+def _document(status="running", **more):
+    return {"Id": "abc", "Name": "/web", "State": {"Status": status}, **more}
+
+
+@pytest.fixture
+def container():
+    """A container as docker-py gives it, and the client that finds it."""
+    found = MagicMock(id="abc", attrs=_document())
+    found.name = "web"
     with _patch() as mock_client:
-        mock_client.return_value.containers.run.return_value = container
-        result = container_run("nginx", name="web")
-    assert result == {"Id": "abc", "Name": "/web"}
-    args, kwargs = mock_client.return_value.containers.run.call_args
-    assert args == ("nginx",)
-    assert kwargs["detach"] is True
-    assert kwargs["name"] == "web"
-    # run hands back the object fetched before the start; it must be re-read to describe the started container.
-    container.reload.assert_called_once_with()
+        mock_client.return_value.containers.get.return_value = found
+        mock_client.return_value.containers.create.return_value = found
+        found.client = mock_client.return_value
+        yield found
 
 
-def test_container_run_reports_a_container_auto_removed_before_it_was_reread():
-    # It ran and exited before the re-read; raising NotFound would tell the agent it failed.
-    import docker.errors
-
-    container = MagicMock()
-    container.attrs = {"Id": "abc", "State": {"Status": "created"}, "HostConfig": {"AutoRemove": True}}
-    container.reload.side_effect = docker.errors.NotFound("No such container: abc")
-    with _patch() as mock_client:
-        mock_client.return_value.containers.run.return_value = container
-        result = container_run("alpine", command="true", auto_remove=True)
-    assert result == {**container.attrs, "removed_on_exit": True}
+# ---------- making one ----------
 
 
-def test_container_run_still_raises_for_a_container_removed_by_something_else():
-    import docker.errors
-
-    container = MagicMock()
-    container.attrs = {"Id": "abc", "HostConfig": {"AutoRemove": False}}
-    container.reload.side_effect = docker.errors.NotFound("No such container: abc")
-    with _patch() as mock_client, pytest.raises(docker.errors.NotFound):
-        mock_client.return_value.containers.run.return_value = container
-        container_run("alpine", command="true")
-
-
-_ACTIONS = [
-    pytest.param(lambda: container_start("abc"), id="start"),
-    pytest.param(lambda: container_stop("abc"), id="stop"),
-    pytest.param(lambda: container_restart("abc"), id="restart"),
-    pytest.param(lambda: container_kill("abc"), id="kill"),
-]
+def test_a_container_is_made_with_docker_pys_options_and_its_provenance(container):
+    options = {"name": "web", "labels": {"team": "infra", "docker-mcp-server.tool": "mine"}}
+    assert container_create("nginx", ["nginx", "-t"], options) == container.attrs
+    args, kwargs = container.client.containers.create.call_args
+    assert (args, kwargs["name"]) == (("nginx", ["nginx", "-t"]), "web")
+    # A label the caller gives wins over the one of the same name.
+    assert kwargs["labels"]["docker-mcp-server.managed"] == "true"
+    assert (kwargs["labels"]["team"], kwargs["labels"]["docker-mcp-server.tool"]) == ("infra", "mine")
+    assert options["labels"] == {"team": "infra", "docker-mcp-server.tool": "mine"}
 
 
-@pytest.mark.parametrize("act", _ACTIONS)
-def test_an_auto_remove_container_gone_after_the_action_is_reported_not_raised(act):
-    # Stopping an auto_remove container deletes it, so the re-read found nothing although the stop worked.
-    import docker.errors
-
-    container = MagicMock()
-    container.attrs = {"Id": "abc", "HostConfig": {"AutoRemove": True}}
-    container.reload.side_effect = docker.errors.NotFound("No such container: abc")
-    with _patch() as mock_client, patch("docker_mcp.backend.containers.guard_not_self"):
-        mock_client.return_value.containers.get.return_value = container
-        assert act() == {**container.attrs, "removed_on_exit": True}
+@pytest.mark.parametrize("created_by", ["container_create", "container_run"])
+def test_the_provenance_label_names_what_made_it(container, created_by):
+    container_create("nginx", created_by=created_by)
+    assert container.client.containers.create.call_args.kwargs["labels"]["docker-mcp-server.tool"] == created_by
 
 
-@pytest.mark.parametrize("act", _ACTIONS)
-def test_a_container_removed_by_something_else_after_the_action_still_raises(act):
-    import docker.errors
-
-    container = MagicMock()
-    container.attrs = {"Id": "abc", "HostConfig": {"AutoRemove": False}}
-    container.reload.side_effect = docker.errors.NotFound("No such container: abc")
-    with (
-        _patch() as mock_client,
-        patch("docker_mcp.backend.containers.guard_not_self"),
-        pytest.raises(docker.errors.NotFound),
-    ):
-        mock_client.return_value.containers.get.return_value = container
-        act()
-
-
-@pytest.mark.parametrize("key", ["detach", "remove"])
-def test_container_run_refuses_the_blocking_options_through_extra_kwargs(key):
-    # Forwarded after the defaults, either would bring the unbounded blocking run back.
-    with _patch() as mock_client, pytest.raises(ToolInputError, match=f"does not take \\['{key}'\\]"):
-        container_run("alpine", extra_kwargs={key: False})
-    mock_client.return_value.containers.run.assert_not_called()
-
-
-def _one_shot_container(logs=(b"hello\n",), errors=(), wait=None, wait_error=None):
-    container = MagicMock()
-    container.id = "abc123"
-    container.name = "job"
-    container.attrs = {"Id": "abc123", "State": {"Running": True}}
-    container.logs.side_effect = lambda stdout, stderr, **_: iter(logs if stdout else errors)
-    if wait_error is not None:
-        container.wait.side_effect = wait_error
-    else:
-        container.wait.return_value = wait if wait is not None else {"StatusCode": 0}
-    return container
-
-
-def _run_one_shot(container, **kwargs):
-    with _patch() as mock_client:
-        mock_client.return_value.containers.create.return_value = container
-        mock_client.return_value.containers.get.return_value = container
-        result = container_run("alpine", command="echo hello", **kwargs)
-    # The one-shot path creates and starts the container itself, never through docker-py's run.
-    mock_client.return_value.containers.run.assert_not_called()
-    container.start.assert_called_once_with()
-    return result, mock_client.return_value.containers.create.call_args.kwargs
-
-
-def test_container_run_wait_returns_exit_code_and_output_in_one_call():
-    container = _one_shot_container(logs=(b"hello\n", b"done\n"), errors=(b"warn\n",), wait={"StatusCode": 3})
-    result, run_kwargs = _run_one_shot(container, timeout_seconds=30)
-    assert result == {
-        "id": "abc123",
-        "name": "job",
-        "exit_code": 3,
-        "stdout": "hello\ndone\n",
-        "stderr": "warn\n",
-        "timed_out": False,
-        "truncated": False,
-        "removed": False,
-        "error": None,
-    }
-    # Still started detached: the wait is the bounded one, never docker-py's unbounded blocking run.
-    assert run_kwargs["detach"] is True
-    container.wait.assert_called_once_with(timeout=30, condition="not-running")
-    container.remove.assert_not_called()
-
-
-def test_container_run_wait_with_auto_remove_removes_only_after_reading_the_output():
-    container = _one_shot_container()
-    order = []
-    container.logs.side_effect = lambda stdout, **_: order.append("logs") or iter([b"hello\n" if stdout else b""])
-    container.remove.side_effect = lambda **_: order.append("remove")
-    result, run_kwargs = _run_one_shot(container, timeout_seconds=30, auto_remove=True)
-    # The daemon's auto-remove would delete the logs and exit code at exit, racing the read.
-    assert "auto_remove" not in run_kwargs
-    assert order == ["logs", "logs", "remove"]
-    container.remove.assert_called_once_with(v=True)
-    assert result["removed"] is True
-    assert result["stdout"] == "hello\n"
-
-
-def test_container_run_wait_takes_auto_remove_from_extra_kwargs_too():
-    container = _one_shot_container()
-    result, run_kwargs = _run_one_shot(container, timeout_seconds=30, extra_kwargs={"auto_remove": True})
-    assert "auto_remove" not in run_kwargs
-    assert result["removed"] is True
-
-
-def test_container_run_wait_timeout_leaves_the_container_running_and_says_so():
-    container = _one_shot_container(logs=(b"partial\n",), wait_error=requests.exceptions.ReadTimeout())
-    result, _ = _run_one_shot(container, timeout_seconds=5, auto_remove=True)
-    assert result["timed_out"] is True
-    assert result["exit_code"] is None
-    assert result["stdout"] == "partial\n"
-    # Removing a container that is still running would kill the job the caller is waiting on.
-    assert result["removed"] is False
-    container.remove.assert_not_called()
-
-
-def test_container_run_wait_cuts_output_at_the_cap_and_says_so():
-    container = _one_shot_container(logs=(b"a" * (MAX_PAYLOAD_BYTES - 1), b"bc", b"never read"))
-    result, _ = _run_one_shot(container, timeout_seconds=30)
-    assert result["truncated"] is True
-    assert result["stdout"] == "a" * (MAX_PAYLOAD_BYTES - 1) + "b"
-
-
-def test_container_run_wait_caps_each_stream_on_its_own():
-    # A flood on stdout must not crowd out the stderr that says why the command failed.
-    container = _one_shot_container(logs=(b"a" * (MAX_PAYLOAD_BYTES + 10),), errors=(b"fatal: disk full\n",))
-    result, _ = _run_one_shot(container, timeout_seconds=30)
-    assert len(result["stdout"]) == MAX_PAYLOAD_BYTES
-    assert result["stderr"] == "fatal: disk full\n"
-    assert result["truncated"] is True
-
-
-def test_container_run_wait_output_exactly_at_the_cap_is_not_truncated():
-    container = _one_shot_container(logs=(b"a" * MAX_PAYLOAD_BYTES,))
-    result, _ = _run_one_shot(container, timeout_seconds=30)
-    assert result["truncated"] is False
-    assert len(result["stdout"]) == MAX_PAYLOAD_BYTES
-
-
-@pytest.mark.parametrize("timeout_seconds", [0, -1, float("nan"), float("inf"), 2**31, 1e12])
-def test_container_run_refuses_a_bad_wait_bound_before_starting_anything(timeout_seconds):
-    with _patch() as mock_client, pytest.raises(ToolInputError, match="timeout_seconds must be"):
-        container_run("alpine", timeout_seconds=timeout_seconds)
-    mock_client.return_value.containers.run.assert_not_called()
-    mock_client.return_value.containers.create.assert_not_called()
-
-
-@pytest.mark.parametrize(
-    "kwargs",
-    [
-        {"restart_policy": {"Name": "on-failure", "MaximumRetryCount": 3}},
-        {"extra_kwargs": {"restart_policy": {"Name": "always"}}},
-        {"extra_kwargs": {"restart_policy": "always"}},  # not a dict: refused, not an AttributeError
-    ],
-)
-def test_container_run_wait_refuses_auto_remove_with_a_restart_policy_before_starting(kwargs):
-    # The daemon refuses this pair itself ("can't create 'AutoRemove' container with restart policy"), but with
-    # timeout_seconds auto_remove never reaches it, so the refusal has to happen here.
-    with _patch() as mock_client, pytest.raises(ToolInputError, match="restart policy"):
-        container_run("alpine", timeout_seconds=30, auto_remove=True, **kwargs)  # pyright: ignore[reportArgumentType]
-    mock_client.return_value.containers.run.assert_not_called()
-    mock_client.return_value.containers.create.assert_not_called()
-
-
-def _start_fails(container, **kwargs):
-    container.start.side_effect = APIError('OCI runtime create failed: exec: "no-such-binary": not found')
-    with _patch() as mock_client:
-        mock_client.return_value.containers.create.return_value = container
-        try:
-            container_run("alpine", command=["no-such-binary"], timeout_seconds=30, **kwargs)
-        finally:
-            mock_client.return_value.containers.run.assert_not_called()
-
-
-def test_container_run_wait_removes_a_container_that_cannot_start_when_asked_to():
-    # docker-py's run does not clean up a failed start; the daemon's auto-remove would have, so this must.
-    container = _one_shot_container()
-    with pytest.raises(APIError, match="no-such-binary"):
-        _start_fails(container, auto_remove=True)
-    container.remove.assert_called_once_with(force=True, v=True)
-
-
-def test_container_run_wait_names_a_container_that_cannot_start_and_is_kept():
-    container = _one_shot_container()
-    with pytest.raises(RemoteFailureError, match="'job' \\(abc123\\).*could not start.*still there") as raised:
-        _start_fails(container)
-    assert isinstance(raised.value.__cause__, APIError)
-    container.remove.assert_not_called()
-
-
-def test_container_run_wait_names_the_container_when_removing_it_after_a_failed_start_fails():
-    container = _one_shot_container()
-    container.remove.side_effect = APIError("removal of container abc123 is already in progress")
-    with pytest.raises(RemoteFailureError, match="could not start.*removing it failed too.*force=True"):
-        _start_fails(container, auto_remove=True)
-
-
-def test_container_run_wait_pulls_a_missing_image_then_creates_again():
-    container = _one_shot_container()
-    with _patch() as mock_client:
-        client = mock_client.return_value
-        client.containers.create.side_effect = [docker.errors.ImageNotFound("no such image"), container]
-        client.containers.get.return_value = container
-        result = container_run("alpine:3", command="true", timeout_seconds=30, extra_kwargs={"platform": "linux/arm64"})
+def test_a_missing_image_is_pulled_for_its_platform_then_the_container_made(container):
+    client = container.client
+    client.containers.create.side_effect = [docker.errors.ImageNotFound("no such image"), container]
+    assert container_create("alpine:3", extra_kwargs={"platform": "linux/arm64"}) == container.attrs
     client.images.pull.assert_called_once_with("alpine:3", platform="linux/arm64")
     assert client.containers.create.call_count == 2
-    assert result["exit_code"] == 0
 
 
-@pytest.mark.parametrize("policy", [{"Name": "no"}, {"Name": ""}])
-def test_container_run_wait_accepts_auto_remove_with_no_restart_policy(policy):
-    container = _one_shot_container()
-    result, _ = _run_one_shot(container, timeout_seconds=30, auto_remove=True, restart_policy=policy)
-    assert result["removed"] is True
+def test_an_option_docker_py_does_not_have_is_the_callers_to_correct(container):
+    refusal = TypeError("got an unexpected keyword argument 'colour'")
+    container.client.containers.create.side_effect = refusal
+    with pytest.raises(ToolInputError, match="colour"):
+        container_create("alpine", extra_kwargs={"colour": "red"})
+    container.update.side_effect = refusal
+    with pytest.raises(ToolInputError, match="colour"):
+        container_update("web", {"colour": "red"})
 
 
-def test_container_run_wait_keeps_the_exit_code_when_the_output_cannot_be_read():
-    # The `none` log driver answers a logs read with "configured logging driver does not support reading".
-    container = _one_shot_container(wait={"StatusCode": 2})
-    container.logs.side_effect = APIError("configured logging driver does not support reading")
-    result, _ = _run_one_shot(container, timeout_seconds=30, auto_remove=True)
-    assert (result["exit_code"], result["stdout"], result["stderr"]) == (2, None, None)
-    assert "reading stdout failed" in result["error"]
-    assert "does not support reading" in result["error"]
-    # Removing it would destroy output that a transient failure may yet let a later read recover.
-    assert result["removed"] is False
-    assert "not removed" in result["error"]
+# ---------- changing one ----------
+
+CHANGES = {
+    "start": (lambda: container_start("web"), {}),
+    "stop": (lambda: container_stop("web", 5), {"timeout": 5}),
+    "restart": (lambda: container_restart("web", 30), {"timeout": 30}),
+    "kill": (lambda: container_kill("web", "HUP"), {"signal": "HUP"}),
+    "pause": (lambda: container_pause("web"), {}),
+    "unpause": (lambda: container_unpause("web"), {}),
+    "update": (lambda: container_update("web", {"cpu_shares": 512}), {"cpu_shares": 512}),
+}
+
+
+@pytest.mark.parametrize("name", CHANGES)
+def test_a_change_gives_the_container_before_and_after(container, name):
+    before, after = container.attrs, _document("exited")
+    container.reload.side_effect = lambda: setattr(container, "attrs", after)
+    call, passed = CHANGES[name]
+    assert call() == {"before": before, "after": after}
+    getattr(container, name).assert_called_once_with(**passed)
+
+
+def test_renaming(container):
+    container_rename("web", "api")
+    container.rename.assert_called_once_with("api")
+
+
+@pytest.mark.parametrize("name", CHANGES)
+def test_a_container_gone_after_the_change_is_an_answer_and_a_change_that_failed_is_not(container, name):
+    # One that removes itself is gone as soon as it stops, though what was asked for was done.
+    container.reload.side_effect = docker.errors.NotFound("gone")
+    call, _ = CHANGES[name]
+    assert call() == {"before": container.attrs, "after": None}
+    getattr(container, name).side_effect = APIError("refused")
+    with pytest.raises(APIError, match="refused"):
+        call()
+
+
+@pytest.mark.parametrize(("own", "asked", "given"), [(None, None, 10), (90, None, 90), (90, 5, 5), (90, 0, 0)])
+@pytest.mark.parametrize("name", ["stop", "restart"])
+def test_a_container_has_the_time_to_stop_it_is_set_to_have(container, name, own, asked, given):
+    container.attrs = _document(Config={"StopTimeout": own})
+    {"stop": container_stop, "restart": container_restart}[name]("web", asked)
+    getattr(container, name).assert_called_once_with(timeout=given)
+
+
+def test_nothing_is_done_when_what_was_there_cannot_be_redacted(container):
+    # Done first, a removal would be reported as having failed.
+    with patch("docker_mcp.backend.containers.redact_arrival", side_effect=RemoteFailureError("cannot")):
+        for call in (lambda: container_remove("web"), *(call for call, _ in CHANGES.values())):
+            with pytest.raises(RemoteFailureError):
+                call()
     container.remove.assert_not_called()
+    for name in CHANGES:
+        getattr(container, name).assert_not_called()
 
 
-def test_container_run_wait_keeps_stdout_when_only_stderr_cannot_be_read():
-    container = _one_shot_container(wait={"StatusCode": 0})
-
-    def logs(stdout, stderr, **_):
-        if stderr:
-            raise urllib3.exceptions.ProtocolError("Connection broken: IncompleteRead")
-        return iter([b"hello\n"])
-
-    container.logs.side_effect = logs
-    result, _ = _run_one_shot(container, timeout_seconds=30, auto_remove=True)
-    assert (result["stdout"], result["stderr"], result["removed"]) == ("hello\n", None, False)
-    assert "reading stderr failed" in result["error"]
+def test_removing(container):
+    assert container_remove("web", anonymous_volumes=True, force=True) == container.attrs
+    container.remove.assert_called_once_with(v=True, force=True)
 
 
-def test_container_run_wait_reports_the_daemons_own_wait_error():
-    container = _one_shot_container(wait={"StatusCode": 128, "Error": {"Message": "exec format error"}})
-    result, _ = _run_one_shot(container, timeout_seconds=30)
-    assert result["exit_code"] == 128
-    assert result["error"] == "the daemon reported: exec format error"
+def test_committing(container):
+    container.commit.return_value.attrs = {"Id": "img1"}
+    assert container_commit("web", "myrepo", "v1", changes=["ENV A=b"]) == {"Id": "img1"}
+    container.commit.assert_called_once_with(
+        repository="myrepo", tag="v1", message=None, author=None, changes=["ENV A=b"], pause=True
+    )
 
 
-def test_container_run_wait_keeps_the_result_when_removal_fails():
-    container = _one_shot_container(errors=(b"oops\n",), wait={"StatusCode": 1})
-    container.remove.side_effect = APIError("removal of container abc123 is already in progress")
-    result, _ = _run_one_shot(container, timeout_seconds=30, auto_remove=True)
-    assert (result["exit_code"], result["stdout"], result["stderr"]) == (1, "hello\n", "oops\n")
-    assert result["removed"] is False
-    assert "removing the container failed" in result["error"]
+# ---------- what a prune would remove ----------
 
 
-@pytest.mark.parametrize(
-    "failure",
-    [
-        requests.exceptions.ConnectionError("Connection aborted."),
-        ConnectionResetError(54, "Connection reset by peer"),
-        urllib3.exceptions.ProtocolError("Connection broken"),
-    ],
-)
-def test_container_run_wait_names_the_container_when_the_wait_itself_fails(failure):
-    container = _one_shot_container(wait_error=failure)
-    with pytest.raises(RemoteFailureError, match="'job' \\(abc123\\).*still there") as raised:
-        _run_one_shot(container, timeout_seconds=30, auto_remove=True)
-    # It may still be running, which container_remove refuses without force.
-    assert "container_remove(force=True)" in str(raised.value)
-    assert raised.value.__cause__ is failure
-    container.remove.assert_not_called()
+def _entry(name, created=100, **labels):
+    return {"Id": name, "Names": [f"/{name}"], "Created": created, "Labels": labels}
 
 
-def test_container_create():
-    container = MagicMock()
-    container.attrs = {"Id": "abc"}
-    with _patch() as mock_client:
-        mock_client.return_value.containers.create.return_value = container
-        result = container_create("nginx", command="nginx -g daemon off;")
-    assert result == {"Id": "abc"}
-    mock_client.return_value.containers.create.assert_called_once()
+def _prunable(container, *entries, **arguments):
+    container.client.api.containers.return_value = list(entries)
+    container.client.info.return_value = {"SystemTime": "2026-01-02T04:00:00Z"}
+    found = container_prunable(**arguments)
+    assert found["read_at"] == "2026-01-02T04:00:00Z"
+    return [entry["Id"] for entry in found["containers"]], container.client.api.containers
 
 
-def test_run_container_stamps_provenance_label():
-    container = MagicMock()
-    container.attrs = {"Id": "abc"}
-    with _patch() as mock_client:
-        mock_client.return_value.containers.run.return_value = container
-        container_run("nginx", labels={"team": "infra"})
-    labels = mock_client.return_value.containers.run.call_args.kwargs["labels"]
-    assert labels["docker-mcp-server.managed"] == "true"
-    assert labels["team"] == "infra"  # caller label preserved
+def test_only_stopped_containers_can_be_pruned_and_their_sizes_are_read(container):
+    found, asked = _prunable(container, _entry("a"), filters={"label": ["x"]})
+    assert found == ["a"]
+    asked.assert_called_once_with(
+        all=True, size=True, filters={"label": ["x"], "status": ["created", "exited", "dead"]}
+    )
 
 
-def test_run_container_keeps_provenance_when_extra_kwargs_supplies_labels():
-    """
-    extra_kwargs must not be able to drop the managed set.
-
-    Stamping before `kwargs.update(extra_kwargs)` meant a caller-supplied `labels` replaced the
-    whole dict, so the container was created unstamped and went missing from
-    `container_list(managed_only=True)` and `prune_managed`.
-    """
-    container = MagicMock()
-    container.attrs = {"Id": "abc"}
-    with _patch() as mock_client:
-        mock_client.return_value.containers.run.return_value = container
-        container_run("nginx", extra_kwargs={"labels": {"app": "x"}})
-    labels = mock_client.return_value.containers.run.call_args.kwargs["labels"]
-    assert labels["docker-mcp-server.managed"] == "true"
-    assert labels["docker-mcp-server.tool"] == "container_run"
-    assert labels["app"] == "x"
+def test_a_state_asked_for_narrows_a_prune_and_never_widens_it(container):
+    _, asked = _prunable(container, filters={"status": ["exited", "running"]})
+    assert asked.call_args.kwargs["filters"] == {"status": ["exited"]}
+    asked.reset_mock()
+    # No state at all would be every container to Docker.
+    assert _prunable(container, _entry("a"), filters={"status": ["running"]})[0] == []
+    asked.assert_not_called()
 
 
-def test_run_container_extra_kwargs_labels_merge_with_the_labels_parameter():
-    container = MagicMock()
-    container.attrs = {"Id": "abc"}
-    with _patch() as mock_client:
-        mock_client.return_value.containers.run.return_value = container
-        container_run("nginx", labels={"team": "infra"}, extra_kwargs={"labels": {"app": "x"}})
-    labels = mock_client.return_value.containers.run.call_args.kwargs["labels"]
-    # extra_kwargs still wins the `labels` key outright, as dict.update implies - the point of the
-    # fix is that provenance survives it, not that the two caller sources are merged.
-    assert labels["app"] == "x"
-    assert labels["docker-mcp-server.managed"] == "true"
+def test_prunes_own_filters_are_applied_here_as_its_list_has_neither(container):
+    entries = (_entry("old", 100, keep="yes"), _entry("older", 50, keep="no"), _entry("new", 300))
+    assert _prunable(container, *entries, until=200)[0] == ["old", "older"]
+    assert _prunable(container, *entries, filters={"label!": ["keep"]})[0] == ["new"]
+    found, asked = _prunable(container, *entries, filters={"label!": ["keep=yes"]})
+    assert found == ["older", "new"]
+    assert "label!" not in asked.call_args.kwargs["filters"]
 
 
-def test_run_container_caller_label_still_wins_a_provenance_key_collision():
-    container = MagicMock()
-    container.attrs = {"Id": "abc"}
-    with _patch() as mock_client:
-        mock_client.return_value.containers.run.return_value = container
-        container_run("nginx", extra_kwargs={"labels": {"docker-mcp-server.tool": "mine"}})
-    labels = mock_client.return_value.containers.run.call_args.kwargs["labels"]
-    assert labels["docker-mcp-server.tool"] == "mine"  # documented in _labels.py
-    assert labels["docker-mcp-server.managed"] == "true"
-
-
-def test_create_container_stamps_provenance_label():
-    container = MagicMock()
-    container.attrs = {"Id": "abc"}
-    with _patch() as mock_client:
-        mock_client.return_value.containers.create.return_value = container
-        container_create("nginx")
-    labels = mock_client.return_value.containers.create.call_args.kwargs["labels"]
-    assert labels["docker-mcp-server.managed"] == "true"
-    assert labels["docker-mcp-server.tool"] == "container_create"
-
-
-def test_container_prune():
-    with _patch() as mock_client:
-        mock_client.return_value.containers.prune.return_value = {"SpaceReclaimed": 100}
-        assert container_prune() == {"SpaceReclaimed": 100}
-
-
-def test_container_start():
-    container = MagicMock()
-    container.attrs = {"State": {"Status": "running"}}
-    with _patch() as mock_client:
-        mock_client.return_value.containers.get.return_value = container
-        container_start("web")
-    container.start.assert_called_once()
-    container.reload.assert_called_once()
-
-
-def test_stop_container_uses_timeout():
-    container = MagicMock()
-    with _patch() as mock_client:
-        mock_client.return_value.containers.get.return_value = container
-        container_stop("web", stop_timeout_seconds=5)
-    container.stop.assert_called_once_with(timeout=5)
-
-
-def test_container_restart():
-    container = MagicMock()
-    with _patch() as mock_client:
-        mock_client.return_value.containers.get.return_value = container
-        container_restart("web", stop_timeout_seconds=30)
-    container.restart.assert_called_once_with(timeout=30)
-
-
-def test_container_kill():
-    container = MagicMock()
-    with _patch() as mock_client:
-        mock_client.return_value.containers.get.return_value = container
-        container_kill("web", signal="SIGTERM")
-    container.kill.assert_called_once_with(signal="SIGTERM")
-
-
-def test_pause_and_unpause_container():
-    container = MagicMock()
-    with _patch() as mock_client:
-        mock_client.return_value.containers.get.return_value = container
-        container_pause("web")
-        container_unpause("web")
-    container.pause.assert_called_once()
-    container.unpause.assert_called_once()
-
-
-def test_container_remove():
-    container = MagicMock()
-    with _patch() as mock_client:
-        mock_client.return_value.containers.get.return_value = container
-        assert container_remove("web", volumes=True, force=True) is True
-    container.remove.assert_called_once_with(v=True, link=False, force=True)
+# ---------- a command in one ----------
 
 
 class _ExecStream:
@@ -518,112 +230,85 @@ class _ExecStream:
         self.closed.set()
 
 
-def _exec(stream, inspect=None, **kwargs):
-    """Run container_exec against `stream`; return the result and the mocked APIClient."""
-    with _patch() as mock_client:
-        client = mock_client.return_value
-        client.containers.get.return_value.id = "cid"
-        client.api.exec_create.return_value = {"Id": "exec123456789"}
-        client.api.exec_start.return_value = stream
-        client.api.exec_inspect.return_value = inspect if inspect is not None else {"ExitCode": 0}
-        result = container_exec("web", ["sh", "-c", "echo ok"], **kwargs)
-    return result, client.api
+OUT, ERR = "stdout", "stderr"
 
 
-def test_container_exec_returns_the_output_and_exit_code():
-    result, api = _exec(_ExecStream([b"o", b"k\n"]), inspect={"ExitCode": 3}, user="app", workdir="/srv")
-    assert result == {
-        "exit_code": 3,
-        "output": "ok\n",
-        "timed_out": False,
-        "truncated": False,
-        "exec_id": "exec123456789",
-    }
-    assert api.exec_create.call_args.args == ("cid", ["sh", "-c", "echo ok"])
-    assert api.exec_create.call_args.kwargs["user"] == "app"
-    assert api.exec_create.call_args.kwargs["workdir"] == "/srv"
-    assert api.exec_start.call_args.kwargs == {"tty": False, "stream": True, "demux": False}
-
-
-def test_container_exec_demux_returns_stdout_and_stderr_apart():
-    result, _ = _exec(_ExecStream([(b"out\n", None), (None, b"err\n")]), demux=True)
-    assert (result["stdout"], result["stderr"]) == ("out\n", "err\n")
-    assert "output" not in result
-
-
-def test_container_exec_cuts_output_at_max_bytes_and_says_so():
-    # The stream never ends by itself, like `yes`: reaching the cap has to stop the read and return at once,
-    # not sit out the timeout and report it.
-    stream = _ExecStream([b"abcdef", b"ghij"], block=True)
+def _exec(container, stream, exit_code: int | None = 0, **kwargs):
+    """Run a command whose output is `stream`: what it wrote, the whole answer, and how long the call took."""
+    api = container.client.api
+    api.exec_create.return_value = {"Id": "exec123456789"}
+    api.exec_start.return_value = stream
+    api.exec_inspect.return_value = {"ExitCode": exit_code}
     started = time.monotonic()
-    result, api = _exec(stream, inspect={"ExitCode": None, "Running": True}, max_bytes=8, timeout_seconds=5)
-    assert time.monotonic() - started < 2
-    assert (result["output"], result["truncated"], result["timed_out"]) == ("abcdefgh", True, False)
-    # The command may still be running once the read stops: the Engine has no exit code for it yet.
-    assert result["exit_code"] is None
+    result = container_exec("web", ["sh", "-c", "echo ok"], **kwargs)
+    return [(line["stream"], line["text"]) for line in result["lines"]], result, time.monotonic() - started
+
+
+@pytest.fixture
+def room(monkeypatch):
+    """The most kept of each stream, made small enough to reach."""
+    return lambda size: monkeypatch.setattr("docker_mcp.backend.containers.MAX_PAYLOAD_BYTES", size)
+
+
+def test_a_command_gives_its_exit_code_and_both_streams_in_order(container):
+    stream = _ExecStream([(b"o", None), (b"k\n", b"warn\n"), (b"done\n", None)])
+    wrote, result, _ = _exec(container, stream, 3, user="app", working_dir="/srv", environment={"A": "b"})
+    assert wrote == [(OUT, "ok"), (ERR, "warn"), (OUT, "done")]
+    assert (result["id"], result["name"], result["exit_code"], result["cut"]) == ("abc", "web", 3, False)
+    api = container.client.api
+    assert api.exec_create.call_args.args == ("abc", ["sh", "-c", "echo ok"])
+    assert api.exec_create.call_args.kwargs == {
+        "tty": False,
+        "privileged": False,
+        "user": "app",
+        "environment": {"A": "b"},
+        "workdir": "/srv",
+    }
+    assert api.exec_start.call_args.kwargs == {"tty": False, "stream": True, "demux": True}
+
+
+@pytest.mark.parametrize(
+    ("chunks", "wrote", "cut"),
+    [
+        ([(b"abcdefg", None), (b"h", None)], [(OUT, "abcdefgh")], False),  # exactly fills it: nothing was cut
+        ([(b"abcdefg", None), (b"hi", None)], [(OUT, "abcdefgh")], True),  # one byte over: cut, and said so
+        # A flood on stdout does not crowd out the stderr that says why, however late that comes.
+        ([(b"123456789", None), (b"more", None), (None, b"fatal")], [(OUT, "12345678"), (ERR, "fatal")], True),
+    ],
+)
+def test_each_stream_is_kept_up_to_a_size_of_its_own(container, room, chunks, wrote, cut):
+    room(8)
+    found, result, _ = _exec(container, _ExecStream(chunks))
+    assert (found, result["cut"], result["exit_code"]) == (wrote, cut, 0)
+
+
+@pytest.mark.parametrize(
+    ("chunks", "tty"),
+    [
+        ([(b"123456", None), (None, b"abcdef")], False),
+        # A terminal has only the one stream, so there is no other to wait for.
+        ([(b"123456", None)], True),
+    ],
+)
+def test_the_call_returns_once_nothing_more_would_be_kept(container, room, chunks, tty):
+    # The output never ends by itself, like that of `yes`.
+    room(4)
+    stream = _ExecStream(chunks, block=True)
+    _, result, took = _exec(container, stream, None, tty=tty, timeout_seconds=5)
+    assert took < 2
+    # Its command may be running still, when Docker has no exit code for it yet.
+    assert (result["cut"], result["exit_code"]) == (True, None)
     assert stream.closed.is_set()
 
 
-@pytest.mark.parametrize(
-    ("chunks", "output", "truncated"),
-    [
-        ([b"abcdefg", b"h"], "abcdefgh", False),  # exactly fills the cap: nothing was cut
-        ([b"abcdefg", b"hi"], "abcdefgh", True),  # one byte over: cut, and said so
-    ],
-)
-def test_container_exec_cap_boundary(chunks, output, truncated):
-    result, _ = _exec(_ExecStream(chunks), max_bytes=8)
-    assert (result["output"], result["truncated"]) == (output, truncated)
-
-
-def test_container_exec_caps_stdout_and_stderr_each_on_their_own():
-    # A flood on stdout must not crowd out the stderr that says why the command failed.
-    result, _ = _exec(_ExecStream([(b"123456789", None), (None, b"fatal")]), demux=True, max_bytes=7)
-    assert (result["stdout"], result["stderr"], result["truncated"]) == ("1234567", "fatal", True)
-
-
-def test_container_exec_demux_keeps_reading_stderr_after_stdout_is_cut():
-    # With only stdout cut, the read carries on for stderr until the command ends.
-    stream = _ExecStream([(b"123456789", None), (b"more", None), (None, b"err")])
-    result, _ = _exec(stream, demux=True, max_bytes=4)
-    assert (result["stdout"], result["stderr"], result["truncated"], result["timed_out"]) == (
-        "1234",
-        "err",
-        True,
-        False,
-    )
-
-
-def test_container_exec_demux_returns_at_once_when_both_streams_are_cut():
-    stream = _ExecStream([(b"123456", None), (None, b"abcdef")], block=True)
-    started = time.monotonic()
-    result, _ = _exec(stream, inspect={"ExitCode": None}, demux=True, max_bytes=4, timeout_seconds=5)
-    assert time.monotonic() - started < 2
-    assert (result["stdout"], result["stderr"], result["truncated"], result["timed_out"]) == (
-        "1234",
-        "abcd",
-        True,
-        False,
-    )
-
-
-@pytest.mark.parametrize(
-    ("kwargs", "chunks", "expected"),
-    [
-        # Only stdout requested: stderr never arrives, so a cut stdout is everything there is to keep.
-        ({"stderr": False}, [(b"123456", None)], ("1234", "")),
-        # A TTY merges stderr into stdout, so stderr never arrives either.
-        ({"tty": True}, [(b"123456", None)], ("1234", "")),
-        ({"stdout": False}, [(None, b"abcdef")], ("", "abcd")),
-    ],
-)
-def test_container_exec_demux_returns_at_once_when_the_only_kept_stream_is_cut(kwargs, chunks, expected):
-    stream = _ExecStream(chunks, block=True)
-    started = time.monotonic()
-    result, _ = _exec(stream, inspect={"ExitCode": None}, demux=True, max_bytes=4, timeout_seconds=5, **kwargs)
-    assert time.monotonic() - started < 2
-    assert (result["stdout"], result["stderr"]) == expected
-    assert (result["truncated"], result["timed_out"]) == (True, False)
+def test_a_command_still_running_at_the_time_limit_is_left_with_what_it_wrote(container):
+    stream = _ExecStream([(b"partial\n", None)], block=True)
+    wrote, result, took = _exec(container, stream, timeout_seconds=0.2)
+    assert took < 5
+    assert (wrote, result["exit_code"], result["cut"]) == ([(OUT, "partial")], None, False)
+    # Closing the stream is what ends the read; the command itself runs on, so no exit code is asked for.
+    assert stream.closed.is_set()
+    container.client.api.exec_inspect.assert_not_called()
 
 
 class _UnclosableFlood:
@@ -642,91 +327,41 @@ class _UnclosableFlood:
         pass
 
 
-def test_container_exec_stops_reading_an_unclosable_stream_once_it_has_returned():
-    # Stdout is cut but stderr is still being kept, so the read goes on until the timeout. On ssh:// the
+def test_a_stream_that_cannot_be_closed_is_not_read_once_the_call_has_returned(container, room):
+    # Stdout is full but stderr is still being kept, so the read goes on until the time limit. On ssh:// the
     # stream cannot be closed, and the reader thread must not go on draining the flood after the call returns.
+    room(16)
     stream = _UnclosableFlood()
-    result, _ = _exec(stream, inspect={"ExitCode": None}, demux=True, max_bytes=16, timeout_seconds=0.2)
-    assert (result["truncated"], result["timed_out"]) == (True, True)
+    _, result, _ = _exec(container, stream, None, timeout_seconds=0.2)
+    assert (result["cut"], result["exit_code"]) == (True, None)
     time.sleep(0.05)
     reads_after_return = stream.reads
     time.sleep(0.3)
     assert stream.reads <= reads_after_return + 1
 
 
-def test_container_exec_returns_at_its_timeout_with_what_arrived():
-    stream = _ExecStream([b"partial\n"], block=True)
-    started = time.monotonic()
-    result, api = _exec(stream, timeout_seconds=0.2)
-    assert time.monotonic() - started < 5
-    assert result == {
-        "exit_code": None,
-        "output": "partial\n",
-        "timed_out": True,
-        "truncated": False,
-        "exec_id": "exec123456789",
-    }
-    # Closing the stream is what ends the read; the command itself keeps running, so no exit code is asked for.
-    assert stream.closed.is_set()
-    api.exec_inspect.assert_not_called()
-
-
-def test_container_exec_raises_a_read_failure():
+def test_output_that_cannot_be_read_is_a_failure(container):
     with pytest.raises(APIError, match="stream broke"):
-        _exec(_ExecStream([b"x"], error=APIError("stream broke")))
+        _exec(container, _ExecStream([(b"x", None)], error=APIError("stream broke")))
 
 
-@pytest.mark.parametrize(
-    ("kwargs", "message"),
-    [
-        ({"timeout_seconds": 0}, "timeout_seconds must be a finite number above 0"),
-        # Thread.join raises on these, and only after the command has started.
-        ({"timeout_seconds": float("nan")}, "timeout_seconds must be a finite number above 0"),
-        ({"timeout_seconds": float("inf")}, "timeout_seconds must be a finite number above 0"),
-        ({"timeout_seconds": 1e10}, "timeout_seconds must be a finite number above 0"),
-        ({"max_bytes": 0}, "max_bytes must be > 0"),
-    ],
-)
-def test_container_exec_refuses_a_bad_bound_before_touching_the_daemon(kwargs, message):
-    with _patch() as mock_client, pytest.raises(ToolInputError, match=message):
-        container_exec("web", ["true"], **kwargs)
-    mock_client.assert_not_called()
+# Thread.join raises on these too, but only once the command has started.
+@pytest.mark.parametrize("seconds", [0, -1, float("nan"), float("inf"), 1e10])
+def test_a_time_that_cannot_be_waited_is_refused_before_anything_runs(container, seconds):
+    with pytest.raises(ToolInputError, match="`timeout_seconds` must be a number above 0"):
+        container_exec("web", ["true"], timeout_seconds=seconds)
+    container.client.api.exec_create.assert_not_called()
 
 
-def test_container_commit():
-    container = MagicMock()
-    image = MagicMock()
-    image.attrs = {"Id": "img1"}
-    container.commit.return_value = image
-    with _patch() as mock_client:
-        mock_client.return_value.containers.get.return_value = container
-        result = container_commit("web", repository="myrepo", tag="v1")
-    assert result == {"Id": "img1"}
-    container.commit.assert_called_once_with(
-        repository="myrepo",
-        tag="v1",
-        message=None,
-        author=None,
-        pause=True,
-        changes=None,
-        conf=None,
-    )
+# ---------- waiting ----------
 
 
-def test_container_rename():
-    container = MagicMock()
-    with _patch() as mock_client:
-        mock_client.return_value.containers.get.return_value = container
-        container_rename("web", "api")
-    container.rename.assert_called_once_with("api")
-
-
-def test_container_update():
-    container = MagicMock()
-    with _patch() as mock_client:
-        mock_client.return_value.containers.get.return_value = container
-        container_update("web", {"cpu_shares": 512})
-    container.update.assert_called_once_with(cpu_shares=512)
+@pytest.mark.parametrize("met", [True, False])
+def test_waiting_for_a_container_to_stop_says_whether_it_did(container, met):
+    container.wait.side_effect = None if met else requests.exceptions.ReadTimeout()
+    container.wait.return_value = {"StatusCode": 3}
+    assert container_wait("web", 7) is met
+    container.wait.assert_called_once_with(timeout=7, condition="not-running")
 
 
 def test_wait_container_uses_finite_default_timeout():

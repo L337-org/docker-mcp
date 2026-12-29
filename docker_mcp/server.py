@@ -192,7 +192,7 @@ def _domain_enabled(domain: str, disabled: frozenset[str]) -> bool:
 # A domain's line is emitted only when that domain has a *registered* tool, so DOCKER_MCP_SERVER_DISABLE
 # and the read-only switches never leave the router advertising a domain the client can't actually call.
 _DOMAIN_BLURBS: dict[str, str] = {
-    "containers": "what is running, logs, resource use, why one is failing",
+    "containers": "what is running, logs, resource use, why one is failing; run, change and remove them",
     "images": "pull/push/build/tag/save/load/import, prune",
     "networks": "connect/disconnect",
     "volumes": "create/remove",

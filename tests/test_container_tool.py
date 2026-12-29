@@ -1,5 +1,6 @@
 """The `container` tool as a client calls it, on a Docker that answers from memory."""
 
+import itertools
 from unittest.mock import MagicMock, patch
 
 import docker.errors
@@ -30,7 +31,9 @@ def made(name, status="running", text="Up 5 minutes", **config):
         "Mounts": [{"Source": "/srv", "Destination": "/s", "RW": True}],
     }
     entry = {"Id": full_id, "Names": [f"/{name}"], "Image": "app:1", "State": status, "Status": text}
-    container = MagicMock(entry=entry)
+    container = MagicMock(entry=entry, id=full_id)
+    container.name = name
+    container.commit.return_value.attrs = {"Id": "sha256:" + "b" * 64, "RepoTags": ["app:latest"]}
     container.attrs = document
     container.logs.side_effect = wrote(b"2026-01-02T03:04:05Z ready\n", b"2026-01-02T03:04:06Z Error: boom\n")
     container.stats.return_value = {"memory_stats": {"usage": 2048, "limit": 4096}}
@@ -48,6 +51,18 @@ class Docker:
         self.containers.list.side_effect = lambda **_: [MagicMock(attrs=c.entry) for c in self.found.values()]
         self.containers.get.side_effect = self._get
         self.info = lambda: {"SystemTime": "2026-01-02T04:00:00Z"}
+        # What `container_write` also asks for.  One made is the first there is.
+        self.containers.create.side_effect = lambda *_, **__: next(iter(self.found.values()))
+        self.images, self.api = MagicMock(), MagicMock()
+        self.api.containers.side_effect = lambda **_: [{"Created": 1767323045, **c.entry} for c in self.found.values()]
+        self.wrote = [("stdout", "ready"), ("stderr", "careful")]
+        self.api.exec_create.return_value = {"Id": "e" * 64}
+        self.api.exec_start.side_effect = self._exec_start
+        self.api.exec_inspect.return_value = {"ExitCode": 0}
+
+    def _exec_start(self, *_, **__):
+        pairs = itertools.starmap(lambda stream, text: (stream, f"{text}\n".encode()), self.wrote)
+        return iter([(data, None) if stream == "stdout" else (None, data) for stream, data in pairs])
 
     def _get(self, wanted):
         for name, container in self.found.items():
@@ -69,6 +84,7 @@ def daemon():
     with (
         docker_clients(return_value=docker_client),
         patch("docker_mcp.backend.containers.system_events", return_value=[]),
+        patch("docker_mcp.tools.containers._SETTLE_SECONDS", 0),
     ):
         yield docker_client
 

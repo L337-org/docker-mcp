@@ -253,6 +253,48 @@ def summary(attrs: dict[str, Any]) -> Container:
     return cast(Container, drop_none(**found))
 
 
+def state_in_words(attrs: dict[str, Any] | None) -> str:
+    """A container's state in a word, with the exit code of its last run where it has ended.
+
+    Args:
+        attrs: its inspect document, or None when it is gone
+
+    Returns:
+        str: such as "running", "exited (0)" or "removed"
+    """
+    if attrs is None:
+        return "removed"
+    state = attrs.get("State") or {}
+    status = state.get("Status") or "unknown"
+    # One that has never run has no exit code, unless running it is what failed.
+    ended = status in ("exited", "dead", "restarting", "removing") or (status == "created" and state.get("ExitCode"))
+    return f"{status} ({state.get('ExitCode') or 0})" if ended else status
+
+
+def running_now(attrs: dict[str, Any]) -> bool:
+    """Whether a container is running, paused or between restarts.
+
+    Args:
+        attrs: its inspect document
+
+    Returns:
+        bool: True when it is
+    """
+    return (attrs.get("State") or {}).get("Status") in RUNNING
+
+
+def started_at(attrs: dict[str, Any]) -> datetime | None:
+    """When a container was last started.
+
+    Args:
+        attrs: its inspect document
+
+    Returns:
+        datetime or None: the time in UTC, or None if it never was
+    """
+    return moment((attrs.get("State") or {}).get("StartedAt"))
+
+
 def is_running(container: Container) -> bool:
     """Whether `docker ps` would show a container without being asked for all of them.
 

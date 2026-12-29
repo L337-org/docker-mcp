@@ -69,6 +69,14 @@ class RemoteFailureError(DockerMcpError):
     """
 
 
+class CommandFailedError(DockerMcpError):
+    """A command run in a container finished with an exit code other than 0.
+
+    Apart from `RemoteFailureError` because nothing went wrong in running it: what to do next is in its
+    output, and trying again or telling the user is no better a guess than any other.
+    """
+
+
 class CapabilityError(DockerMcpError):
     """This host or installation cannot do it at all.
 

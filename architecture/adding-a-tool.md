@@ -85,11 +85,14 @@ of that works, change the shared module, once.
    Docker sends the tool, so that a secret is planted in all of it; that then holds the tool to everything above.
    Add it to the tools `tests/test_server.py` says are offered.  Its own behaviour in `tests/test_<name>_tool.py`,
    called through the `ask` fixture as a client would; and every action against a real daemon, locally and over SSH,
-   in `tests/integration/`, with a test like `test_reading_changes_nothing` for a tool that only reads.
+   in `tests/integration/`, with a test like `test_reading_changes_nothing` for a tool that only reads.  Each action
+   that changes an object gives the state it left it in, read back from Docker, and one that fails after making
+   something names what it made.
 10. **Sizes**: raise the ceilings in `tests/test_surface_budget.py` to what the tool measures plus about two per
    cent, and add its default results there, on objects of ordinary size.
 11. **Tasks for an agent**: in `scripts/measure-agents.py`, a few everyday questions the tool should answer, on
-   objects planted for them.  Run them with `--tool <name>` and read the transcripts it saves: a call that was
+   objects planted for them.  One that changes something has a `done`, which checks the daemon afterwards, and each
+   run of it gets a daemon of its own.  Run them with `--tool <name>` and read the transcripts it saves: a call that was
    refused, repeated or not needed, or an answer unsure of something the result could have said, is a reason to change
    the tool.  A run uses model time, so an assistant asks before making one.
 12. **`README.md`**, if what an agent can do has changed.
@@ -116,8 +119,9 @@ Look here before writing a helper in a tool.  What two tools need goes in one of
 | `docker_mcp/_list.py` | For a `list`: the `label`, `project` and `filters` parameters, `engine_filters`, `count_by`, and `with_fields` for more of each row |
 | `docker_mcp/_fields.py` | The `fields` parameter, the names it accepts, and `select` |
 | `docker_mcp/_logs.py` | For log lines: the `Logs` shape, `shown`, which marks those from stderr, `errors_marked` and `shortened` |
-| `docker_mcp/backend/_log_lines.py` | For the back end: a log split into lines, redacted, its streams put in order by time, with whether there are earlier ones |
+| `docker_mcp/backend/_log_lines.py` | For the back end: a log split into lines, redacted, its streams put in order by time, with whether there are earlier ones; and a command's output, which has no times, in the order it arrived |
 | `docker_mcp/_words.py` | Sizes, times, ages, short IDs, and what an object's labels say it belongs to |
+| `docker_mcp/_plans.py` | For a `prune`: the plan a first call returns and a second carries out, and removing what is on it one by one |
 | `docker_mcp/_together.py` | Several calls to one host at the same time |
 
 ## What the shared code does with a result

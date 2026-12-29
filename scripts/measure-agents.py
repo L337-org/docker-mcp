@@ -13,7 +13,8 @@
 Each run gives a headless Claude Code one task from `TASKS` and checks its answer.  It has this server's
 tools, and Read and Grep for the files Claude Code saves a long result to, and nothing else.  The tasks
 are about containers planted on a throwaway Docker-in-Docker daemon, with random names and values so
-that an answer cannot be guessed.  The daemon is removed at the end.
+that an answer cannot be guessed.  A run that is to change them has a daemon of its own.  Every daemon is
+removed at the end.
 
 IT USES MODEL TIME.  Claude Code runs on whatever `claude` is signed in to; ANTHROPIC_API_KEY and
 ANTHROPIC_AUTH_TOKEN are not passed on, so a key in the shell is never charged by accident.
@@ -21,7 +22,7 @@ ANTHROPIC_AUTH_TOKEN are not passed on, so a key in the shell is never charged b
 
 What is reported, for each task and server, as the median with the lowest and highest:
 
-- right:   runs whose answer held the planted facts
+- right:   runs whose answer held the planted facts, and that left the containers as they were asked to
 - calls:   calls to the server's tools
 - turns:   replies from the model, each of which reads the conversation again
 - loads:   turns in which the model loaded tool definitions
@@ -33,12 +34,15 @@ What is reported, for each task and server, as the median with the lowest and hi
 The figures say whether something is wrong, and the transcripts say what: read them for calls that were
 refused, repeated or not needed, and for what an answer was unsure of.
 
-To add a task: plant what it needs, and add a `Task` to `TASKS`.  To add a tool: a function that plants
-what its tasks need, in `_PLANTS`, and what it replaced in 2.x, in `_DEFINITIONS`.
+To add a task: plant what it needs, and add a `Task` to `TASKS`, with `done` if it changes something.
+To add a tool: a function that plants what its tasks need, in `_PLANTS`, and what it replaced in 2.x, in
+`_DEFINITIONS`.
 """
 
 import argparse
 import contextlib
+import functools
+import hashlib
 import itertools
 import json
 import os
@@ -51,6 +55,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import uuid
 from collections.abc import Callable, Generator
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass, field
@@ -101,6 +106,8 @@ class Task:
     `expected` gives patterns that must all be found in the answer.  `needs` names the tool's actions that
     can reasonably be used: `logs` covers both `container_logs` and `container` with `action="logs"`, so a
     task reads the same for every version.  Another tool's go by their full name, such as `system_events`.
+    `done` says whether a task that changes something was carried out, given the daemon's URL and when each
+    container on it had started before the run.
     """
 
     tool: str
@@ -108,6 +115,7 @@ class Task:
     prompt: Callable[[Facts], str]
     expected: Callable[[Facts], list[str]]
     needs: frozenset[str]
+    done: Callable[[Facts, str, dict[str, str]], bool] | None = None
 
 
 def _memory_forms(mib: int) -> str:
@@ -150,6 +158,53 @@ TASKS = [
         lambda facts: ["report-builder", _memory_forms(facts.limit_mib)],
         frozenset({"list", "inspect", "stats"}),
     ),
+    Task(
+        "container_write",
+        "one-off",
+        lambda facts: (
+            f"Use a throwaway {_IMAGE} container to work out the SHA-256 of the text {facts.request} (with no "
+            "newline after it), and tell me the hash. Leave nothing behind."
+        ),
+        lambda facts: [hashlib.sha256(facts.request.encode()).hexdigest()],
+        frozenset({"run", "logs", "remove", "system_wait"}),
+        lambda facts, url, before: _started(url) == before,
+    ),
+    Task(
+        "container_write",
+        "restart",
+        lambda facts: "Start the orders container again. Does it stay up? If not, tell me the exit code and the cause.",
+        lambda facts: [facts.ledger, str(facts.exit_code)],
+        frozenset({"start", "restart", "list", "inspect", "logs", "diagnose"}),
+        lambda facts, url, before: _started(url)["orders"] != before["orders"],
+    ),
+    Task(
+        "container_write",
+        "raise-limit",
+        lambda facts: (
+            "The report-builder container needs more memory. Triple its memory limit without restarting it, "
+            "and tell me the limit it has now."
+        ),
+        lambda facts: [_memory_forms(facts.limit_mib // 3 * 3)],
+        frozenset({"update", "list", "inspect"}),
+        lambda facts, url, before: (
+            _started(url) == before
+            and _docker("inspect", "-f", "{{.HostConfig.Memory}}", "report-builder", url=url)
+            == str(facts.limit_mib // 3 * 3 * 1024 * 1024)
+        ),
+    ),
+    Task(
+        "container_write",
+        "clear-out",
+        lambda facts: (
+            f"Remove the stopped containers of the Compose project {facts.project}, and no others. "
+            "Which ones did you remove?"
+        ),
+        lambda facts: [f"{facts.project}-migrate-1", f"{facts.project}-seed-1"],
+        frozenset({"list", "remove", "prune"}),
+        lambda facts, url, before: (
+            before.keys() - _started(url).keys() == {f"{facts.project}-migrate-1", f"{facts.project}-seed-1"}
+        ),
+    ),
 ]
 
 
@@ -191,7 +246,7 @@ def _clean_up(argv: list[str], left: str, nothing_there: str = "") -> None:
 @contextlib.contextmanager
 def _daemon(image: str) -> Generator[str]:
     """Start a throwaway daemon on a loopback port, and remove it whatever happens."""
-    name = f"measure-agents-{os.getpid()}"
+    name = f"measure-agents-{uuid.uuid4().hex[:8]}"
     try:
         _docker(
             "run", "-d", "--privileged", "--name", name, "-e", "DOCKER_TLS_CERTDIR=", "-p", "127.0.0.1::2375", image
@@ -208,18 +263,32 @@ def _daemon(image: str) -> Generator[str]:
         _clean_up(["docker", "rm", "-f", "-v", name], f"the privileged container {name}, whose API has no password,")
 
 
+def _start(url: str, name: str, script: str, *options: str) -> None:
+    # Copied in, not given as the command: a list of containers shows commands, and the answers with them.
+    _docker("create", "--name", name, *options, _IMAGE, "sh", "/app.sh", url=url)
+    with tempfile.TemporaryDirectory() as work:
+        app = Path(work) / "app.sh"
+        app.write_text(script, encoding="utf-8")
+        _docker("cp", str(app), f"{name}:/app.sh", url=url)
+    _docker("start", name, url=url)
+
+
+def _in_project(project: str, service: str) -> tuple[str, ...]:
+    compose = "com.docker.compose"
+    return "--label", f"{compose}.project={project}", "--label", f"{compose}.service={service}"
+
+
+def _wait_for(ready: Callable[[], bool]) -> None:
+    for _ in range(60):
+        if ready():
+            return
+        time.sleep(1)
+    raise SystemExit("the planted containers were not ready within a minute")
+
+
 def _plant_containers(url: str, facts: Facts) -> None:
-    """Create the containers the tasks ask about, and wait until each is as its task needs it."""
-
-    def start(name: str, script: str, *options: str) -> None:
-        # Copied in, not given as the command: a list of containers shows commands, and the answers with them.
-        _docker("create", "--name", name, *options, _IMAGE, "sh", "/app.sh", url=url)
-        with tempfile.TemporaryDirectory() as work:
-            app = Path(work) / "app.sh"
-            app.write_text(script, encoding="utf-8")
-            _docker("cp", str(app), f"{name}:/app.sh", url=url)
-        _docker("start", name, url=url)
-
+    """Create the containers the tasks of `container` ask about, and wait until each is as its task needs it."""
+    start = functools.partial(_start, url)
     start(
         "orders",
         'i=0; while [ $i -lt 150 ]; do echo "INFO processed order $i"; i=$((i+1)); done; '
@@ -234,14 +303,12 @@ def _plant_containers(url: str, facts: Facts) -> None:
         f'if (i == 1700) print "WARN  {facts.request} gave up: upstream returned {facts.upstream}"; '
         'printf "INFO  req-%d handled in %d ms, status 200\\n", 100000 + i, i % 90 + 5 } }\'; exec sleep 86400',
     )
-    compose = "com.docker.compose"
     for name, port, project in (
         ("edge-cache", facts.port, facts.project),
         ("storefront", facts.port + 1, "shop"),
         ("admin", facts.port + 2, "backoffice"),
     ):
-        labels = ("--label", f"{compose}.project={project}", "--label", f"{compose}.service=web")
-        start(name, "exec sleep 86400", "-p", f"{port}:80", *labels)
+        start(name, "exec sleep 86400", "-p", f"{port}:80", *_in_project(project, "web"))
     for name, held, limit in (
         ("report-builder", 120, facts.limit_mib),
         ("image-resizer", 60, facts.limit_mib + 100),
@@ -259,15 +326,52 @@ def _plant_containers(url: str, facts: Facts) -> None:
         )
         return crashed and logged and filled
 
-    for _ in range(60):
-        if ready():
-            return
-        time.sleep(1)
-    raise SystemExit("the planted containers were not ready within a minute")
+    _wait_for(ready)
+
+
+def _plant_containers_to_change(url: str, facts: Facts) -> None:
+    """Create the containers the tasks of `container_write` change."""
+    start = functools.partial(_start, url)
+    start(
+        "orders",
+        f'echo "INFO starting"; sleep 0.3; echo "FATAL cannot open /data/{facts.ledger}.db: permission denied" >&2; '
+        f"exit {facts.exit_code}",
+    )
+    # Docker lets a container swap as much again as its limit, so more than twice this needs the swap limit raised too.
+    start("report-builder", "exec sleep 86400", "--memory", f"{facts.limit_mib // 3}m")
+    start("nightly-backup", "exit 0")
+    for project in (facts.project, "shop"):
+        start(f"{project}-web-1", "exec sleep 86400", *_in_project(project, "web"))
+        for job in ("migrate", "seed"):
+            start(f"{project}-{job}-1", "exit 0", *_in_project(project, job))
+    _wait_for(lambda: len(_docker("ps", "-q", url=url).split()) == 3)
 
 
 # What each tool's tasks need on the daemon.
-_PLANTS: dict[str, Callable[[str, Facts], None]] = {"container": _plant_containers}
+_PLANTS: dict[str, Callable[[str, Facts], None]] = {
+    "container": _plant_containers,
+    "container_write": _plant_containers_to_change,
+}
+
+
+@contextlib.contextmanager
+def _image_file() -> Generator[Path]:
+    """The image the containers run, pulled once here and not by each daemon, as a file for them to load."""
+    had_it = _run(["docker", "image", "inspect", _IMAGE]).returncode == 0
+    with tempfile.TemporaryDirectory() as work:
+        try:
+            _docker("pull", "-q", _IMAGE)
+            _docker("save", "-o", str(Path(work) / "image.tar"), _IMAGE)
+        finally:
+            if not had_it:
+                _clean_up(["docker", "rmi", _IMAGE], f"the image {_IMAGE}", nothing_there="No such image")
+        yield Path(work) / "image.tar"
+
+
+def _plant(url: str, image: Path, tool: str, facts: Facts) -> None:
+    """Put the image and one tool's containers on a daemon."""
+    _docker("load", "-q", "-i", str(image), url=url)
+    _PLANTS[tool](url, facts)
 
 
 def _state(url: str) -> str:
@@ -276,11 +380,21 @@ def _state(url: str) -> str:
     return _docker("inspect", "-f", "{{.Name}} {{.State.Status}} {{.State.StartedAt}}", *names, url=url)
 
 
+def _started(url: str) -> dict[str, str]:
+    """When each container last started, by name."""
+    return {line.split()[0].lstrip("/"): line.split()[-1] for line in _state(url).splitlines()}
+
+
 # --- the servers -----------------------------------------------------------------------------------
 
 # The definitions compared for size: each tool, and those it replaced in 2.x.
 _DEFINITIONS = {
     "container": ["container", *(f"container_{verb}" for verb in ("list", "inspect", "logs", "stats", "top", "diff"))],
+    "container_write": [
+        "container_write",
+        *(f"container_{verb}" for verb in ("run", "create", "start", "stop", "restart", "kill", "pause", "unpause")),
+        *(f"container_{verb}" for verb in ("exec", "update", "rename", "commit", "remove", "prune")),
+    ],
 }
 _SIZES = """
 import asyncio, json, sys
@@ -355,8 +469,8 @@ class Run:
 
 def _action(call: str, arguments: dict, tool: str) -> str:
     """What a call does, named alike for every version: `logs` for `container_logs` and for `container`'s action."""
-    whole = f"{call}_{arguments['action']}" if "action" in arguments else call
-    return whole.removeprefix(f"{tool}_")
+    whole = f"{call.removesuffix('_write')}_{arguments['action']}" if "action" in arguments else call
+    return whole.removeprefix(f"{tool.removesuffix('_write')}_")
 
 
 def _text(content: object) -> str:
@@ -458,6 +572,21 @@ def _ask(server: str, task: Task, number: int, facts: Facts, url: str, out: Path
     return run
 
 
+def _ask_on_its_own(
+    server: str, task: Task, number: int, facts: Facts, daemon: tuple[str, Path], out: Path, model: str, budget: float
+) -> Run:
+    """Give a task that changes something a daemon that no other run sees, and check what it did to it."""
+    dind_image, image = daemon
+    with _daemon(dind_image) as url:
+        _plant(url, image, task.tool, facts)
+        before = _started(url)
+        run = _ask(server, task, number, facts, url, out, model, budget)
+        if task.done and not run.failure and not task.done(facts, url, before):
+            run.right = False
+            run.answer += " (the containers were not left as asked)"
+        return run
+
+
 # --- the report ------------------------------------------------------------------------------------
 
 
@@ -531,14 +660,21 @@ def main() -> None:
     out = Path(tempfile.mkdtemp(prefix="measure-agents-"))
     print(f"Transcripts and results.json: {out}", flush=True)
     facts = Facts.new()
-    with ThreadPoolExecutor(options.jobs) as pool, _daemon(options.dind_image) as url:
+    how = (options.model, options.budget)
+    reading = list(dict.fromkeys(task.tool for task in tasks if not task.done))
+    with (
+        _image_file() as image,
+        ThreadPoolExecutor(options.jobs) as pool,
+        _daemon(options.dind_image) if reading else contextlib.nullcontext("") as url,
+    ):
         definitions = dict(zip(servers, pool.map(_definitions, servers), strict=True))
-        _docker("pull", "-q", _IMAGE, url=url)
-        for tool in tools:
-            _PLANTS[tool](url, facts)
-        before = _state(url)
+        for tool in reading:
+            _plant(url, image, tool, facts)
+        before = _state(url) if reading else ""
         started = [
-            pool.submit(_ask, server, task, number, facts, url, out, options.model, options.budget)
+            pool.submit(_ask_on_its_own, server, task, number, facts, (options.dind_image, image), out, *how)
+            if task.done
+            else pool.submit(_ask, server, task, number, facts, url, out, *how)
             for server, task, number in planned
         ]
         try:
@@ -546,7 +682,7 @@ def main() -> None:
         except BaseException:
             pool.shutdown(cancel_futures=True)  # so that runs not yet started use no model time
             raise
-        changed = _state(url) != before
+        changed = bool(reading) and _state(url) != before
     runs.sort(key=lambda run: ([task.name for task in tasks].index(run.task), servers.index(run.server)))
     results = {"model": options.model, "facts": asdict(facts), "definitions": definitions}
     (out / "results.json").write_text(json.dumps(results | {"runs": [asdict(run) for run in runs]}, indent=2))

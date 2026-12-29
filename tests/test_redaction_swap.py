@@ -61,7 +61,6 @@ def _write_tool(name="container_create"):
         command: list | None = None,
         labels: dict | None = None,
         extra_kwargs: dict | None = None,
-        conf: dict | None = None,
         updates: dict | None = None,
         buildargs: dict | None = None,
         set_overrides: list | None = None,
@@ -75,7 +74,6 @@ def _write_tool(name="container_create"):
                 "command": command,
                 "labels": labels,
                 "extra_kwargs": extra_kwargs,
-                "conf": conf,
                 "updates": updates,
                 "buildargs": buildargs,
                 "set_overrides": set_overrides,
@@ -227,7 +225,7 @@ def test_a_marker_in_a_tool_that_reaches_no_daemon_is_refused(redactor):
         ({"image": "{m}"}, "`image`", "a name or identifier"),
         ({"buildargs": {"TOKEN": "{m}"}}, "`buildargs['TOKEN']`", "recorded in the image's history"),
         ({"set_overrides": ["app.args.TOKEN={m}"]}, "`set_overrides[0]`", "passed on the command line"),
-        ({"conf": {"Labels": {"a": "{m}"}}}, "`conf['Labels']['a']`", "image metadata"),
+        ({"extra_kwargs": {"hostname": "{m}"}}, "`extra_kwargs['hostname']`", "a name or identifier"),
         ({"extra_kwargs": {"name": "{m}"}}, "`extra_kwargs['name']`", "a name or identifier"),
         ({"extra_kwargs": {"network": "{m}"}}, "`extra_kwargs['network']`", "a name or identifier"),
         ({"extra_kwargs": {"networks": ["{m}"]}}, "`extra_kwargs['networks'][0]`", "a name or identifier"),
@@ -307,8 +305,11 @@ _SCALARS = {bool, int, float, type(None)}
 def _can_hold_text(annotation: Any) -> bool:
     if annotation is inspect.Parameter.empty:
         return True
-    members = typing.get_args(annotation) if isinstance(annotation, types.UnionType) else (annotation,)
-    return any(member not in _SCALARS for member in members)
+    if typing.get_origin(annotation) is typing.Annotated:
+        return _can_hold_text(typing.get_args(annotation)[0])
+    if isinstance(annotation, types.UnionType):
+        return any(map(_can_hold_text, typing.get_args(annotation)))
+    return annotation not in _SCALARS
 
 
 def test_every_argument_of_every_write_tool_that_can_hold_text_is_classified():
@@ -330,8 +331,9 @@ def test_every_argument_of_every_write_tool_that_can_hold_text_is_classified():
     [
         # docker-py keyword arguments with no top-level argument of their own.
         ("domainname", swap.Kind.NAME),
+        ("hostname", swap.Kind.NAME),
         ("networks", swap.Kind.NAME),
-        # The Engine spec's capitalised forms, as `updates` and `conf` take them.
+        # The Engine spec's capitalised forms, as `updates` takes them.
         ("Name", swap.Kind.NAME),
         ("Hostname", swap.Kind.NAME),
         ("Image", swap.Kind.NAME),

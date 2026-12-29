@@ -1,27 +1,18 @@
 """Every action of the `container` tool against a real daemon, and over SSH where a host is given to test with."""
 
-import os
 import uuid
 
 import pytest
 import requests
 
-from docker_mcp.backend.containers import container_diff, container_inspect, container_remove, container_run
+from docker_mcp.backend.containers import container_diff, container_inspect, container_remove
 from docker_mcp.backend.system import system_wait
 from docker_mcp.server import _tool_registry
-from tests.integration.conftest import fail_unless_environmental_error
+from tests.integration.conftest import SSH_HOST, start_container
 
-_SSH_HOST = os.environ.get("DOCKER_MCP_TEST_SSH_HOST")
 # Written so the test's own source and the container's command line do not hold the line it logs.
 # The pause is because Docker times each stream apart, and so may swap lines written at the same moment.
 _SCRIPT = 'echo starting; sleep 0.2; printf "%s: no database\\n" ERROR >&2; touch /made; sleep 300'
-
-
-@pytest.fixture(params=["local", pytest.param("remote", marks=pytest.mark.skipif(not _SSH_HOST, reason="no SSH host"))])
-def host(request, configure_hosts):
-    """Each host in turn, with both configured when there are two."""
-    configure_hosts("local=local" + (f", remote={_SSH_HOST}" if _SSH_HOST else ""))
-    return request.param if _SSH_HOST else None
 
 
 @pytest.fixture
@@ -29,17 +20,8 @@ def running(host):
     """A container that logs a line and an error, changes a file and fails its health check."""
     name = f"docker-mcp-it-read-{uuid.uuid4().hex[:8]}"
     check = {"test": ["CMD-SHELL", "echo refused; exit 1"], "interval": 1_000_000_000, "retries": 1}
-    try:
-        container_run(
-            "alpine:3",
-            command=["sh", "-c", _SCRIPT],
-            name=name,
-            environment={"LEVEL": "debug"},
-            extra_kwargs={"healthcheck": check, "mem_limit": "64m"},
-            host=host,
-        )
-    except Exception as exc:  # noqa: BLE001 - narrowed below: only a named environmental cause skips
-        fail_unless_environmental_error(exc, what="starting the container to read")
+    options = {"environment": {"LEVEL": "debug"}, "healthcheck": check, "mem_limit": "64m"}
+    start_container(name, ["sh", "-c", _SCRIPT], host, **options)
     system_wait(kind="container", target=name, until="healthy", timeout_seconds=20, poll_interval=0.5, host=host)
     yield name
     container_remove(name, force=True, host=host)
@@ -131,7 +113,7 @@ def test_reading_changes_nothing(read, running, host, monkeypatch):
     assert state() == before
 
 
-@pytest.mark.skipif(not _SSH_HOST, reason="no SSH host")
+@pytest.mark.skipif(not SSH_HOST, reason="no SSH host")
 def test_several_hosts_in_one_call(ask, host, running):
     found = ask("container", action="list", host="*", name=running).structured_content
     assert [row["host"] for row in found["containers"]] == [host]

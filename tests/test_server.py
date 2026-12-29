@@ -112,7 +112,7 @@ def test_the_server_offers_these_tools_and_no_prompts_or_resources():
     result = subprocess.run(  # noqa: S603 - fixed argv, sys.executable, no shell; trusted test input
         [sys.executable, "-c", code], capture_output=True, text=True, env=_env_with([]), check=True
     )
-    assert result.stdout.splitlines() == ["['container']", "0", "0", "0"]
+    assert result.stdout.splitlines() == ["['container', 'container_write']", "0", "0", "0"]
 
 
 def test_every_tool_is_registered_by_default():
@@ -246,7 +246,12 @@ def test_readonly_env_registers_exactly_the_read_only_tools():
 
 
 def test_no_destructive_env_registers_exactly_the_non_destructive_tools():
-    expected = _names_by_effect(Effect.READ_ONLY, Effect.MUTATING)
+    # A tool with some destructive actions stays, without them.
+    expected = {
+        name
+        for name, record in _tool_registry.items()
+        if any(OPERATIONS[record.tool.operation(action)] is not Effect.DESTRUCTIVE for action in record.tool.actions)
+    }
     assert _registered_names(["DOCKER_MCP_SERVER_NO_DESTRUCTIVE=1"]) == expected
 
 
@@ -543,16 +548,6 @@ def test_router_domain_lines_track_registered_domains_under_every_switch():
 
 
 # ---------- typed parameter schemas ----------
-
-
-def test_run_container_restart_policy_schema_is_typed():
-    # The RestartPolicy TypedDict must surface as a structured schema (enum'd Name field),
-    # not an opaque dict, so the agent knows the valid keys/values without guessing.
-    schema = _registered_tools()["container_run"].parameters
-    assert "RestartPolicy" in schema.get("$defs", {})
-    rp = schema["$defs"]["RestartPolicy"]["properties"]
-    assert set(rp) == {"Name", "MaximumRetryCount"}
-    assert set(rp["Name"]["enum"]) == {"no", "always", "on-failure", "unless-stopped"}
 
 
 def test_node_update_advertises_its_closed_values_and_refuses_unknown_keys():
