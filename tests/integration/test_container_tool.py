@@ -8,6 +8,7 @@ import requests
 
 from docker_mcp.backend.containers import container_diff, container_inspect, container_remove
 from docker_mcp.backend.system import system_wait
+from docker_mcp.objects import containers as model
 from docker_mcp.server import _tool_registry
 from tests.integration.conftest import SSH_HOST, start_container
 
@@ -55,7 +56,19 @@ def test_list_and_inspect_agree(read, running):
     assert row["raw"] == {"hostconfig.memory": 64 * 1024 * 1024}
     assert "LEVEL=debug" in container["environment"]
     assert container["limits"]["memory"] == "64 MiB"
-    assert len(read("inspect", container=running, full=True)["container"]["raw"]["Id"]) == 64
+    document = read("inspect", container=running, full=True)["container"]["raw"]
+    assert len(document["Id"]) == 64
+    known = {name.casefold() for name in model.Container.__annotations__}
+    assert {key for key in document if key.casefold() in known} == set(model.IN_BOTH)
+    # Each of Docker's own names is found in any case, whatever this Docker has.
+    others = {key.lower(): value for key, value in document.items() if key not in model.IN_BOTH}
+    found = read("inspect", container=running, fields=list(others))["container"]["raw"]
+    found = {key.lower(): value for key, value in found.items()}
+    # Its check runs every second, and is among these only while it does.
+    assert "execids" in found
+    assert found | {"execids": None} == others | {"execids": None}
+    [row] = read("list", name=["no-such-container", running])["containers"]
+    assert row["name"] == running
     [row] = read("list", name=running, fields=["State.Pid", "limits"])["containers"]
     assert row["raw"]["State.Pid"] > 0
     assert row["limits"] == container["limits"]
@@ -109,7 +122,7 @@ def test_reading_changes_nothing(read, running, host, monkeypatch):
         # Its check runs every second, whoever is looking, and is listed in the second while it does.
         document["State"].pop("Health")
         document.pop("ExecIDs")
-        return document, container_diff(running, host=host)
+        return document, container_diff(running, host=host)["changes"]
 
     # What else is on the daemon may change under other hands, so what is asked of it is checked instead.
     asked = []

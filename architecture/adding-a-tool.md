@@ -73,19 +73,21 @@ of that works, change the shared module, once.
      others take `<its name> | None = None`;
    - `host: str | None` says it reaches Docker.  It is called once for each host;
    - its return annotation is the shape;
-   - its docstring is the line a client reads about it, so it says what the result is for.  The names of its
-     parameters are added after it, so do not list them.  It has no `Args:` or `Returns:`: mark it
+   - its docstring is the line a client reads about it: what comes back, for one that reads, and what it does, for one
+     that changes something.  One whose name says it all, such as `start`, has none.  The names of its parameters are
+     added after it, so do not list them.  It has no `Args:` or `Returns:`: mark it
      `# noqa: DOC101,DOC103,DOC201`.
 
    With `rows`, a client can also give `match`, `regex`, `limit` and `cursor`, and with `in_time_order=True`,
    `context`.  Take `match` only where the action itself does something different for a search.
-   Rank rows with `largest_first=`, not in the function, which sees one host.
+   Rank rows with `largest_first=`, not in the function, which sees one host.  Where a search that finds nothing
+   leaves the client no nearer, `none_matched=` gives something else from the same rows, as `logs` does its errors.
    An action that covers every object when `target` is left out returns a union of two shapes, with the rows in the
    second; for one named object there are none, so these parameters are refused.
-6. **`register(Tool(...))`**: the name, what the tool is for, its actions, which parameter names the object
-   (`target`) and how to find the right name (`not_found`).  Everything else follows from the actions: a tool that
-   changes nothing can be asked about several hosts at once, and an action whose rows are not about one object gives
-   one list for all of them.
+6. **`register(Tool(...))`**: the name, a title for a person asked to allow it, what the tool is for, its actions, which
+   parameter names the object (`target`) and how to find the right name (`not_found`).  Everything else follows from the
+   actions: a tool that changes nothing can be asked about several hosts at once, and an action whose rows are not about
+   one object gives one list for all of them.
 7. **`docker_mcp/server.py`**: make the domain's line in `_DOMAIN_BLURBS` say what its tools are for, without
    listing their actions.
 8. **`docker_mcp/tools/__init__.py`**: import the module.
@@ -103,7 +105,9 @@ of that works, change the shared module, once.
    run of it gets a daemon of its own.  Run them with `--tool <name>` and read the transcripts it saves: a call that was
    refused, repeated or not needed, or an answer unsure of something the result could have said, is a reason to change
    the tool.  A run uses model time, so an assistant asks before making one.
-12. **`README.md`**, if what an agent can do has changed.
+12. **Its rating**: `uv run scripts/measure-definitions.py --against <branch>` scores its definition as Glama will, and
+   the tools as a set.  Read why each mark was lost.  This uses model time too, so an assistant asks first.
+13. **`README.md`**, if what an agent can do has changed.
 
 ## Names that mean the same on every tool
 
@@ -115,11 +119,11 @@ Use these where they apply, and explain them nowhere else: the server's instruct
 | `match`, `regex`, `context` | Which rows or lines to keep |
 | `limit`, `cursor` | Paging |
 | `since`, `until` | `10m` for ten minutes ago, RFC 3339, or a unix time |
+| `host` | One label; several, or `*` for all, where the tool allows it |
 
 A time in a result is UTC to the second, such as `2026-01-02T03:04:05Z`, in a field called `at` or ending in `_at`, and
 how long ago it was is in words.  `docker_mcp/_words.py` writes both.  Keep a time exact until then: one rounded early
 compares wrongly with one that was not.  Only what `raw` and `full` give is as Docker wrote it.
-| `host` | One label; several, or `*` for all, where the tool allows it |
 
 ## What every tool shares
 

@@ -32,23 +32,23 @@ from tests.test_tool_contract import CALLS, EXAMPLES
 
 # Each tool, prompt or resource added raises its ceiling to what it measures plus about two per cent: enough that
 # ordinary rewording does not trip the gate, little enough that real growth does.
-MAX_SINGLE_TOOL_WIRE_BYTES = 15_750
-MAX_TOOL_WIRE_BYTES = 27_530
+MAX_SINGLE_TOOL_WIRE_BYTES = 16_360
+MAX_TOOL_WIRE_BYTES = 28_690
 MAX_PROMPT_WIRE_BYTES = 0
 MAX_RESOURCE_WIRE_BYTES = 0  # resources and templates together
 # The default rendering only: the host caveat adds to it, and `tests/test_server.py` checks the longest
 # rendering against `INSTRUCTIONS_CHAR_LIMIT`, so this ceiling only has to stop the default creeping up.
 MAX_INSTRUCTIONS_BYTES = 660
-MAX_TOTAL_WIRE_BYTES = 28_190
+MAX_TOTAL_WIRE_BYTES = 29_340
 # What each action's default result may take on the sample objects below, held to the same two per cent.
 MAX_DEFAULT_RESULT_BYTES = {
     "container list": 5_039,
-    "container inspect": 849,
+    "container inspect": 955,
     "container logs": 10_097,
     "container stats": 361,
     "container stats of all": 7_880,
     "container top": 602,
-    "container diff": 615,
+    "container diff": 650,
     "container diagnose": 3_745,
     "container_write run": 290,
     "container_write run with wait": 20_068,
@@ -63,7 +63,7 @@ MAX_DEFAULT_RESULT_BYTES = {
     "container_write update": 285,
     "container_write rename": 228,
     "container_write commit": 242,
-    "container_write remove": 112,
+    "container_write remove": 135,
     "container_write prune": 1_299,
     "container_write prune with dry_run": 2_870,
 }

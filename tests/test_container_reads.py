@@ -70,7 +70,7 @@ def test_a_running_container_has_no_exit_code_and_a_stopped_one_does(client):
         State={"Status": "exited", "ExitCode": 0, "StartedAt": ago(hours=5), "FinishedAt": ago(hours=3, seconds=2)},
     )
     assert stopped["exit_code"] == 0
-    assert stopped["state_age"] == "3 hours"
+    assert stopped["state_age"] == "3 hours ago"
 
 
 def test_long_ids_are_short_in_a_summary(client):
@@ -88,7 +88,7 @@ def test_a_restarting_container_is_described_by_its_last_exit(client):
         "FinishedAt": ago(minutes=3, seconds=2),
     }
     summary = inspected(client, State=state)
-    assert (summary["exit_code"], summary["state_age"]) == (137, "3 minutes")
+    assert (summary["exit_code"], summary["state_age"]) == (137, "3 minutes ago")
 
 
 def test_a_container_that_never_ran_has_an_exit_code_only_if_it_failed_to_start(client):
@@ -113,9 +113,17 @@ def test_a_summary_leaves_out_what_is_only_a_default(client):
         HostConfig={"RestartPolicy": {"Name": "no", "MaximumRetryCount": 0}},
         Config={"WorkingDir": "/", "User": ""},
     )
-    assert not {"oom_killed", "error", "health", "restart_count", "restart_policy", "working_dir", "user"} & set(
-        summary
-    )
+    assert not {"oom_killed", "error", "health", "restart_count", "restart_policy", "working_dir"} & set(summary)
+
+
+def test_root_is_named_where_docker_leaves_the_user_blank(client):
+    assert inspected(client, Config={"User": ""})["user"] == "root"
+    assert inspected(client, Config={"User": "app"})["user"] == "app"
+    assert "user" not in inspected(client, Config={"User": ""}, Platform="windows")
+
+
+def test_usage_leaves_out_what_was_not_used():
+    assert not {"network_received", "network_sent", "disk_read", "disk_written"} & model.usage({}).keys()
 
 
 def test_restarts_are_counted_when_there_is_a_policy(client):
@@ -163,6 +171,9 @@ def test_compose_and_swarm_labels_become_project_and_service(client):
     summary = inspected(client, Config={"Labels": labels, "Env": ["A=1"]})
     assert (summary["project"], summary["service"], summary["labels"]) == ("shop", "api", {"team": "core"})
     assert summary["environment"] == ["A=1"]
+    usual, own = "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin", "PATH=/opt/bin:/usr/bin"
+    assert inspected(client, Config={"Env": [usual, "A=1"]})["environment"] == ["A=1"]
+    assert inspected(client, Config={"Env": [own]})["environment"] == [own]
     assert inspected(client, Config={"Labels": {"com.docker.swarm.service.name": "s"}})["service"] == "s"
 
 
@@ -200,9 +211,9 @@ def test_filters_reach_docker_as_filters(client):
         ("Up 2 hours (healthy)", {"state_age": "2 hours", "health": "healthy"}),
         ("Up 3 seconds (health: starting)", {"state_age": "3 seconds", "health": "starting"}),
         ("Up 3 days (Paused)", {"state_age": "3 days"}),
-        ("Exited (137) 3 weeks ago", {"state_age": "3 weeks", "exit_code": 137}),
-        ("Exited (0) About a minute ago", {"state_age": "About a minute", "exit_code": 0}),
-        ("Restarting (1) 4 seconds ago", {"state_age": "4 seconds", "exit_code": 1}),
+        ("Exited (137) 3 weeks ago", {"state_age": "3 weeks ago", "exit_code": 137}),
+        ("Exited (0) About a minute ago", {"state_age": "About a minute ago", "exit_code": 0}),
+        ("Restarting (1) 4 seconds ago", {"state_age": "4 seconds ago", "exit_code": 1}),
         ("Created", {}),
         ("Something new", {}),
         ("", {}),
@@ -231,9 +242,46 @@ def test_a_row_and_a_summary_write_ports_and_networks_alike(client):
         NetworkSettings=networks,
     )
     published = {"Ports": {"80/tcp": [{"HostIp": "0.0.0.0", "HostPort": "8080"}]}}  # noqa: S104
-    summary = inspected(client, NetworkSettings=networks | published)
+    summary = inspected(client, NetworkSettings=networks | published, State={"Status": "running"})
     assert row["ports"] == summary["ports"] == ["0.0.0.0:8080->80/tcp"]
     assert row["networks"] == summary["networks"] == {"n": "10.0.0.2", "off": "no address"}
+
+
+def test_one_that_is_not_running_has_the_ports_it_was_asked_to_publish(client):
+    bindings = {
+        "80/tcp": [{"HostIp": "", "HostPort": "8080"}, {"HostIp": "::1", "HostPort": "81"}],
+        "53/udp": [{"HostIp": "127.0.0.1", "HostPort": ""}],
+        "443/tcp": [{"HostIp": "", "HostPort": ""}],
+    }
+    config = {"ExposedPorts": {"80/tcp": {}, "9/tcp": {}}}
+    summary = inspected(client, State={"Status": "exited"}, HostConfig={"PortBindings": bindings}, Config=config)
+    assert summary["ports"] == [
+        "127.0.0.1:any->53/udp",
+        "8080->80/tcp",
+        "9/tcp",
+        "[::1]:81->80/tcp",
+        "any->443/tcp",
+    ]
+
+
+def test_what_it_was_given_on_its_networks_is_shown(client):
+    labels = {"com.docker.compose.project": "shop", "com.docker.compose.service": "api"}
+    own = {"IPAMConfig": None, "Aliases": ["web", "api", FULL_ID[:12]]}
+    given = {"IPAMConfig": {"IPv4Address": "10.0.0.9"}, "Aliases": ["web", "cache"], "DriverOpts": {"a": "b"}}
+    networks = {"Networks": {"front": own, "back": given}}
+    summary = inspected(client, Name="/web", NetworkSettings=networks, Config={"Labels": labels})
+    assert summary["other_settings"] == {
+        "IPAMConfig": {"back": {"IPv4Address": "10.0.0.9"}},
+        "Aliases": {"back": ["cache"]},
+        "DriverOpts": {"back": {"a": "b"}},
+    }
+
+
+def test_nothing_is_a_setting_where_docker_leaves_the_default_blank(client):
+    summary = inspected(client, HostConfig={"Init": False, "CpuShares": 0}, Config={"StopTimeout": 0})
+    assert summary["other_settings"] == {"Init": False, "StopTimeout": 0}
+    summary = inspected(client, HostConfig={"Init": None}, Config={"StopTimeout": None})
+    assert not summary.get("other_settings")
 
 
 def test_a_linked_containers_row_has_its_own_name_and_an_untagged_image_a_short_id(client):
@@ -355,13 +403,9 @@ def test_usage_is_worked_out_as_docker_stats_does(container):
         "memory_limit_bytes": 500 * MIB,
         "memory_limit": "500 MiB",
         "memory_percent": 30.0,
-        "network_received_bytes": 2 * MIB,
         "network_received": "2 MiB",
-        "network_sent_bytes": 10,
         "network_sent": "10 B",
-        "disk_read_bytes": 8,
         "disk_read": "8 B",
-        "disk_written_bytes": 4,
         "disk_written": "4 B",
         "processes": 7,
     }
@@ -410,9 +454,9 @@ def test_a_stopped_container_has_no_processes_to_list(container):
 
 def test_changes_are_words(container):
     container.diff.return_value = [{"Kind": 0, "Path": "/a"}, {"Kind": 1, "Path": "/b"}, {"Kind": 2, "Path": "/c"}]
-    assert model.changes(containers.container_diff("web")) == ["changed /a", "added /b", "deleted /c"]
+    assert model.changes(containers.container_diff("web")["changes"]) == ["changed /a", "added /b", "deleted /c"]
     container.diff.return_value = None
-    assert containers.container_diff("web") == []
+    assert containers.container_diff("web") == {"changes": [], "document": container.attrs}
 
 
 def test_events_are_read_up_to_the_daemons_own_time_and_only_the_telling_ones(client):
@@ -420,7 +464,7 @@ def test_events_are_read_up_to_the_daemons_own_time_and_only_the_telling_ones(cl
     events = [{"time": 1767323045, "Action": "die", "Actor": {"Attributes": {"exitCode": "3"}}}]
     with patch("docker_mcp.backend.containers.system_events", return_value=events) as read:
         past = containers.container_past("web", "2026-01-01T00:00:00Z", TELLING_EVENTS)
-    assert past == {"events": events, "done": []}
+    assert past == {"events": events, "done": [], "read_at": moment("2026-01-02T03:04:05Z")}
     asked = read.call_args.kwargs
     assert asked["until"] == "2026-01-02T03:04:05Z"
     assert asked["filters"]["container"] == "web"

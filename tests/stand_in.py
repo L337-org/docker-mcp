@@ -110,7 +110,7 @@ def through_the_route(name: str, operation: Callable[..., Any], *, command_line:
     Returns:
         Callable: takes the arguments and returns what the client gets of the function's result
     """
-    route = Route(StandIn(name, "", {"call": _as_action(operation)}), command_line=command_line)
+    route = Route(StandIn(name, "", "", {"call": _as_action(operation)}), command_line=command_line)
 
     def call(**arguments: Any) -> Any:
         return (route(action="call", **arguments).structured_content or {})["raw"]
@@ -119,7 +119,7 @@ def through_the_route(name: str, operation: Callable[..., Any], *, command_line:
 
 
 TOOLS = {
-    name: StandIn(name, "A back-end operation.", {"call": _as_action(operation)})
+    name: StandIn(name, name.replace("_", " ").capitalize(), "A back-end operation.", {"call": _as_action(operation)})
     for name, operation in operations().items()
 }
 for stand_in in TOOLS.values():

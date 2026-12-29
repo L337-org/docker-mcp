@@ -454,7 +454,7 @@ def _plant_containers(url: str, facts: Facts) -> None:
         "gateway",
         # It removes itself first, so that the log is the only place the answer is.
         "rm /app.sh; awk 'BEGIN { for (i = 1; i <= 5000; i++) { "
-        f'if (i == 1700) print "WARN  {facts.request} gave up: upstream returned {facts.upstream}"; '
+        f'if (i == 1700) print "WARN  {facts.request} dropped: upstream replied {facts.upstream}"; '
         'printf "INFO  req-%d handled in %d ms, status 200\\n", 100000 + i, i % 90 + 5 } }\'; exec sleep 86400',
     )
     for name, port, project in (
@@ -520,7 +520,12 @@ def _plant_containers_to_change(url: str, facts: Facts) -> None:
         ("nightly-backup", "exit 0", ()),
         ("inventory", f"rm /app.sh; echo {facts.request} > /srv/batch; {_WAITS}", ()),
         ("build-box", f"rm /app.sh; echo {facts.request} > /srv/batch; {_WAITS}", ()),
-        ("legacy-api", f"trap 'exit {facts.exit_code}' TERM; while :; do sleep 0.1; done", ()),
+        (
+            "legacy-api",
+            f"trap 'echo \"could not save {facts.ledger}: disk full\"; exit {facts.exit_code}' TERM; "
+            "echo 'INFO started'; while :; do sleep 0.1; done",
+            (),
+        ),
         (
             "edge-router",
             f"trap 'echo \"INFO routes {facts.upstream} loaded\"' HUP; echo 'INFO started'; "

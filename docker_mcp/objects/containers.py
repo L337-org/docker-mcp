@@ -32,7 +32,7 @@ class Container(TypedDict, total=False):  # noqa: DOC601,DOC603
     id: Required[str]
     image: str
     state: Annotated[str, Field(description="created, running, paused, restarting, removing, exited or dead")]
-    state_age: Annotated[str, Field(description="How long it has been running, or stopped")]
+    state_age: Annotated[str, Field(description="How long it has been running, or ago it stopped")]
     status: Annotated[str, Field(description="How it is, and why, in words")]
     exit_code: Annotated[int, Field(description="Of the last run, when it is not running")]
     health: str
@@ -53,7 +53,8 @@ class Container(TypedDict, total=False):  # noqa: DOC601,DOC603
     mounts: Annotated[list[str], Field(description="source:destination:mode")]
     limits: Limits
     labels: Annotated[dict[str, str], Field(description="Without Compose's and Swarm's own")]
-    environment: list[str]
+    environment: Annotated[list[str], Field(description="Without PATH where it is Docker's usual one")]
+    other_settings: Annotated[dict[str, Any], Field(description="Not the default, by Docker's name for each")]
     raw: Annotated[dict[str, Any], Field(description="From Docker's own document")]
 
 
@@ -79,13 +80,9 @@ class Usage(TypedDict, total=False):  # noqa: DOC601,DOC603
     memory_limit_bytes: int
     memory_limit: str
     memory_percent: float
-    network_received_bytes: int
-    network_received: str
-    network_sent_bytes: int
+    network_received: Annotated[str, Field(description="Absent, as the next three are, when it is nothing")]
     network_sent: str
-    disk_read_bytes: int
     disk_read: str
-    disk_written_bytes: int
     disk_written: str
     processes: int
 
@@ -99,12 +96,8 @@ class ContainerEvent(TypedDict, total=False):  # noqa: DOC601,DOC603
     last_at: str
 
 
-# What Docker's own document has at the top, so that a path into it can be told from a name that is wrong.
-DOCUMENT_KEYS = tuple(
-    "Id Created Path Args State Image ResolvConfPath HostnamePath HostsPath LogPath Name RestartCount Driver Platform "
-    "MountLabel ProcessLabel AppArmorProfile ExecIDs HostConfig GraphDriver SizeRw SizeRootFs Mounts Config "
-    "NetworkSettings ImageManifestDescriptor".split()
-)
+# What Docker's own document and the summary both have, by names that differ only in case.
+IN_BOTH = ("Id", "Name", "Image", "State", "Mounts")
 # The Engine's filters for a container list (its API reference, `ContainerList`), and the states it accepts.
 LIST_FILTERS = frozenset(
     "ancestor annotation before expose exited health id isolation is-task label name network publish since status "
@@ -165,7 +158,7 @@ def row(entry: dict[str, Any]) -> Container:
             "image": image_name(entry.get("Image") or ""),
             "state": entry.get("State"),
             **drop_none(
-                state_age=status["age"] if status else None,
+                state_age=f"{status['age']}{' ago' if code else ''}" if status else None,
                 exit_code=int(code) if code else None,
                 health=_HEALTH_NOTES.get(status["note"] or "") if status else None,
             ),
@@ -194,6 +187,80 @@ def _limits(config: dict[str, Any]) -> Limits:
     return cast(Limits, limits)
 
 
+# Settings the summary has already, or that say nothing of what was asked for: the daemon's own choice, or the image's.
+# Those whose value may still say something are looked at below.
+_NO_OTHER = frozenset(
+    "Binds Mounts PortBindings RestartPolicy Memory MemorySwap NanoCpus CpuQuota CpuPeriod CpusetCpus PidsLimit "
+    "ContainerIDFile ConsoleSize CgroupnsMode MaskedPaths ReadonlyPaths "
+    "User Env Cmd Image WorkingDir Labels Volumes ExposedPorts OnBuild Shell ArgsEscaped "
+    "AttachStdin AttachStdout AttachStderr StdinOnce".split()
+)
+# Those Docker leaves blank unless they are set, so that nothing is a value too.
+_BLANK_UNLESS_SET = ("Init", "MemorySwappiness", "StopTimeout")
+_DEFAULTS = {"ShmSize": 64 * 1024 * 1024, "Runtime": "runc", "StopSignal": "SIGTERM", "Isolation": "default"}
+
+
+def _other_settings(attrs: dict[str, Any]) -> dict[str, Any]:
+    # By what is left out and not by what is put in, so that a setting Docker adds is shown.
+    config, host_config = attrs.get("Config") or {}, attrs.get("HostConfig") or {}
+    found = {
+        key: value
+        for key, value in {**host_config, **config}.items()
+        if key not in _NO_OTHER
+        and value != _DEFAULTS.get(key)
+        and (value or (key in _BLANK_UNLESS_SET and value is not None))
+    }
+    network = str(found.pop("NetworkMode", ""))
+    # Any other is among its networks.
+    if network.startswith("container:"):
+        found["NetworkMode"] = network
+    # One that has the network of the host, or of another container, has its name too.
+    if attrs["Id"].startswith(found.get("Hostname", "")) or network == "host" or network.startswith("container:"):
+        found.pop("Hostname", None)
+    if found.get("IpcMode") in ("private", "shareable"):
+        del found["IpcMode"]
+    # Which driver is the daemon's default is not known here.  These two are the usual ones, and read alike.
+    logging = found.get("LogConfig") or {}
+    if not logging.get("Config") and logging.get("Type") in (None, "", "json-file", "local"):
+        found.pop("LogConfig", None)
+    if host_config.get("CgroupnsMode") == "host":
+        found["CgroupnsMode"] = "host"
+    # Empty is what `systempaths=unconfined` makes of it, where the default is a list.  In words, as a result leaves
+    # out what is empty.
+    if host_config.get("MaskedPaths") == []:
+        found["MaskedPaths"] = "none"
+    return found | _on_networks(attrs)
+
+
+def _on_networks(attrs: dict[str, Any]) -> dict[str, Any]:
+    # What it was given on its networks: a fixed address, options, and names besides those it has anyway.
+    networks = (attrs.get("NetworkSettings") or {}).get("Networks") or {}
+    labels = (attrs.get("Config") or {}).get("Labels") or {}
+    own = {(attrs.get("Name") or "").lstrip("/"), short_id(attrs["Id"]), belongs_to(labels).get("service")}
+    given: dict[str, dict[str, Any]] = {}
+    for name, each in networks.items():
+        each = dict(each or {}, Aliases=[alias for alias in (each or {}).get("Aliases") or [] if alias not in own])
+        for setting in ("IPAMConfig", "DriverOpts", "GwPriority", "Aliases"):
+            if value := each.get(setting):
+                given.setdefault(setting, {})[name] = value
+    return given
+
+
+def _ports_to_be(attrs: dict[str, Any]) -> list[str]:
+    # Docker has a container's ports only while it runs, so of any other what it was asked to publish is told.
+    bindings = (attrs.get("HostConfig") or {}).get("PortBindings") or {}
+    asked = [
+        _published(binding["HostIp"], binding.get("HostPort") or "any", private)
+        if binding.get("HostIp")
+        else f"{binding.get('HostPort') or 'any'}->{private}"
+        for private, given in bindings.items()
+        for binding in given or []
+    ]
+    return asked + [port for port in (attrs.get("Config") or {}).get("ExposedPorts") or {} if port not in bindings]
+
+
+# What Docker sets where the image and the caller do not.
+_USUAL_PATH = "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 _UNNAMED_VOLUME = re.compile(r"[0-9a-f]{64}")
 
 
@@ -237,11 +304,11 @@ def summary(attrs: dict[str, Any]) -> Container:
         "id": short_id(attrs["Id"]),
         "image": image_name(config.get("Image") or ""),
         "state": status,
-        "state_age": age(started if running else finished),
+        "state_age": age(started) if running else finished and f"{age(finished)} ago",
         # Docker reports exit code 0 for a container that has never exited.
         "exit_code": None if running or started is None and not state.get("ExitCode") else state.get("ExitCode"),
         "health": (state.get("Health") or {}).get("Status"),
-        "ports": _without_ipv6_twins(ports),
+        "ports": _without_ipv6_twins(ports if running else _ports_to_be(attrs)),
         "networks": _addresses(settings.get("Networks")),
         **belongs_to(labels),
         "error": state.get("Error") or None,
@@ -253,16 +320,65 @@ def summary(attrs: dict[str, Any]) -> Container:
         "restart_count": attrs.get("RestartCount") if restarts else None,
         "restart_policy": f"{policy['Name']}{f':{retries}' if retries else ''}" if restarts else None,
         "command": shlex.join(filter(None, [attrs.get("Path"), *(attrs.get("Args") or [])])),
-        "user": config.get("User") or None,
+        # Docker leaves it blank for root, which is worth saying where a permission is denied.
+        "user": config.get("User") or (None if attrs.get("Platform") == "windows" else "root"),
         "working_dir": None if config.get("WorkingDir") in ("", "/") else config.get("WorkingDir"),
         "mounts": _mounts(attrs),
         "limits": _limits(host_config),
         "labels": own_labels(labels),
-        "environment": config.get("Env") or [],
+        "environment": [each for each in config.get("Env") or [] if each != _USUAL_PATH],
+        "other_settings": _other_settings(attrs),
     }
     if found["health"] == "none":
         found["health"] = None
     return cast(Container, drop_none(**found))
+
+
+def volumes(attrs: dict[str, Any]) -> list[str]:
+    """The volumes mounted in a container, by the whole names Docker finds them by.
+
+    Args:
+        attrs: its inspect document
+
+    Returns:
+        list: the names
+    """
+    return [mount["Name"] for mount in attrs.get("Mounts") or [] if mount.get("Type") == "volume" and mount.get("Name")]
+
+
+# Where the summary has what each argument of `run` sets.  Any other is among `other_settings`.
+_SHOWN_AS = {
+    **{"command": "command", "entrypoint": "command", "environment": "environment", "ports": "ports"},
+    **{"volumes": "mounts", "mounts": "mounts", "tmpfs": "mounts", "network": "networks", "labels": "labels"},
+    **{"mem_limit": "limits", "cpus": "limits", "memswap_limit": "limits", "cpuset_cpus": "limits"},
+    **{"pids_limit": "limits", "restart_policy": "restart_policy", "user": "user", "working_dir": "working_dir"},
+}
+
+
+def _names_in(given: Any) -> set[str]:
+    # Of an environment or of labels, each of which docker-py takes as a dict or a list.
+    return {str(item).partition("=")[0] for item in given or ()}
+
+
+def settings(container: Container, given: dict[str, Any]) -> dict[str, Any]:
+    """What a container was made with, as Docker has it, of what was asked for.
+
+    Args:
+        container: its summary
+        given: the arguments it was made with, by docker-py's names
+
+    Returns:
+        dict: the summary's fields that show those, with only the labels and the environment that were given
+    """
+    wanted = {_SHOWN_AS.get(name, "other_settings") for name in given}
+    found: dict[str, Any] = {key: value for key, value in container.items() if key in wanted and value}
+    if "environment" in found:
+        names = _names_in(given.get("environment"))
+        found["environment"] = [each for each in found["environment"] if each.partition("=")[0] in names]
+    if "labels" in found:
+        names = _names_in(given.get("labels"))
+        found["labels"] = {key: value for key, value in found["labels"].items() if key in names}
+    return found
 
 
 def state_in_words(attrs: dict[str, Any] | None) -> str:
@@ -373,9 +489,7 @@ def usage(sample: dict[str, Any]) -> Usage:
     def moved(operation: str) -> int:
         return sum(entry.get("value") or 0 for entry in disk if str(entry.get("op")).lower() == operation)
 
-    sizes = {
-        "memory_used": in_use,
-        "memory_limit": limit,
+    moved_sizes = {
         "network_received": sum(interface.get("rx_bytes") or 0 for interface in interfaces),
         "network_sent": sum(interface.get("tx_bytes") or 0 for interface in interfaces),
         "disk_read": moved("read"),
@@ -384,8 +498,9 @@ def usage(sample: dict[str, Any]) -> Usage:
     figures: dict[str, Any] = {
         "cpu_percent": round(busy / elapsed * online * 100, 2) if min(busy, elapsed) > 0 else 0.0
     }
-    for name, size in sizes.items():
+    for name, size in {"memory_used": in_use, "memory_limit": limit}.items():
         figures |= {f"{name}_bytes": size, name: readable_size(size)}
+    figures |= {name: readable_size(size) for name, size in moved_sizes.items() if size}
     figures["memory_percent"] = round(in_use / limit * 100, 1) if limit else 0.0
     figures["processes"] = (sample.get("pids_stats") or {}).get("current") or 0
     return cast(Usage, figures)

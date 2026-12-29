@@ -4,6 +4,7 @@ import re
 from datetime import datetime
 from unittest.mock import MagicMock
 
+import docker.errors
 import pytest
 import requests
 import urllib3
@@ -156,7 +157,8 @@ def test_a_start_says_what_came_of_it(web, write, monkeypatch, action, states, r
     if policy:
         expected = expected | {"restart_policy": policy}
     assert found == {"name": "web", "id": "776562000000", "state_before": "exited"} | expected
-    assert len(slept) == len(states) - 1
+    # Not those between readings of the events.
+    assert slept.count(tool._SETTLE_SECONDS) == len(states) - 1
 
 
 def test_starting_one_that_runs_does_not_count_its_restarts_from_before(web, write):
@@ -203,7 +205,15 @@ def test_a_change_is_not_lost_when_why_cannot_be_read(web, write, monkeypatch):
 @pytest.mark.parametrize(
     ("action", "after", "expected"),
     [
-        ("stop", ("exited", 0), {"state": "exited", "exit_code": 0, "status": "Stopped by `container_write`."}),
+        (
+            "stop",
+            ("exited", 0),
+            {
+                "state": "exited",
+                "exit_code": 0,
+                "status": "Stopped by `container_write`: exited by itself after SIGTERM.",
+            },
+        ),
         (
             "kill",
             ("exited", 137),
@@ -239,7 +249,45 @@ def test_a_signal_is_given_a_moment_to_act(web, write):
 
 def test_a_signal_it_lives_through_is_said_to_be(web, write):
     becomes(web, ("running", 0), ("running", 0))
-    assert write("kill", container="web", signal="HUP")["status"] == "Still running a second after the signal."
+    # Docker has no event for it here, so whatever is in the log may be from before.
+    found = write("kill", container="web", signal="HUP")
+    assert found["status"] == "Still running a second after the signal."
+    assert "lines" not in found
+
+
+def test_a_signal_gives_what_was_logged_after_it(web, write, monkeypatch):
+    sent = {"time": 1767326400, "timeNano": 1767326400_500000000, "Action": "kill"}
+    sent |= {"Actor": {"ID": web.id, "Attributes": {"signal": "1"}}}
+    monkeypatch.setattr("docker_mcp.backend.containers.system_events", lambda **_: [sent])
+    before = b"2026-01-02T04:00:00.400000000Z started\n"
+    web.logs.side_effect = wrote(before + b"2026-01-02T04:00:00.600000000Z routes loaded\n")
+    becomes(web, ("running", 0), ("running", 0))
+    assert write("kill", container="web", signal="HUP")["lines"] == ["routes loaded"]
+    web.logs.side_effect = wrote(before)
+    found = write("kill", container="web", signal="HUP")
+    assert found["status"] == "Still running a second after the signal.  Nothing logged since."
+    many = b"".join(b"2026-01-02T04:00:01Z line %d\n" % number for number in range(60))
+    web.logs.side_effect = wrote(many)
+    lines = write("kill", container="web", signal="HUP")["lines"]
+    assert (len(lines), lines[-1]) == (20, "line 59")
+    web.logs.side_effect = docker.errors.DockerException("no log")
+    found = write("kill", container="web", signal="HUP")
+    assert "no log" in found["unavailable"]["lines"]
+    assert "Nothing logged" not in found["status"]
+
+
+@pytest.mark.parametrize(
+    ("code", "signal", "given"), [(79, "", True), (0, "", False), (143, "", False), (137, "", False), (130, "2", False)]
+)
+def test_a_stop_gives_the_log_of_one_that_ended_in_an_error_of_its_own(web, write, monkeypatch, code, signal, given):
+    sent = {"time": 1767326400, "Action": "kill", "Actor": {"ID": web.id, "Attributes": {"signal": signal or "15"}}}
+    monkeypatch.setattr("docker_mcp.backend.containers.system_events", lambda **_: [sent])
+    web.logs.side_effect = wrote(b"2026-01-02T03:00:00Z started\n2026-01-02T04:00:01Z could not save\n")
+    web.attrs["Config"]["StopSignal"] = signal
+    becomes(web, ("exited", code))
+    assert write("stop", container="web").get("lines") == (["could not save"] if given else None)
+    # It ended before this stop, which has nothing to do with why.
+    assert "lines" not in write("stop", container="web")
 
 
 @pytest.mark.parametrize("action", ["start", "restart"])
@@ -271,7 +319,7 @@ def test_a_start_that_goes_well_says_what_that_rests_on(web, write):
 
 
 def test_the_log_is_read_only_for_what_starting_it_came_to(web, write):
-    becomes(web, ("exited", 3))
+    becomes(web, ("exited", 143))
     write("stop", container="web")
     becomes(web, ("exited", 0))
     write("start", container="web")
@@ -339,6 +387,28 @@ def test_what_is_asked_for_reaches_docker(daemon, write, action):  # noqa: F811
         "tty": True,
     }
     assert daemon.found["web"].start.called is (action == "run")
+
+
+@pytest.mark.parametrize("action", ["run", "create"])
+def test_a_new_container_is_shown_as_docker_has_it(web, write, action):
+    more = {"CapAdd": ["CAP_NET_ADMIN"], "Memory": 64 * 1024 * 1024}
+    web.attrs["Config"] |= {
+        "Env": ["LEVEL=debug", "FROM_THE_IMAGE=1"],
+        "Labels": {"team": "a", "docker-mcp-server.managed": "true"},
+    }
+    web.attrs |= {"HostConfig": more, "Path": "serve"}
+    asked = {"environment": {"LEVEL": "debug"}, "labels": {"team": "a"}, "mem_limit": "64m", "command": "serve"}
+    settings = write(action, image="app:1", **asked, extra_kwargs={"cap_add": ["NET_ADMIN"]})["settings"]
+    assert settings.pop("limits")["memory"] == "64 MiB"
+    assert settings == {
+        "command": "serve",
+        "environment": ["LEVEL=debug"],
+        "labels": {"team": "a"},
+        "other_settings": {"CapAdd": ["CAP_NET_ADMIN"]},
+    }
+    # Only what was asked for: the image and the server set the rest.
+    assert write(action, image="app:1", environment=["LEVEL=debug"])["settings"] == {"environment": ["LEVEL=debug"]}
+    assert "settings" not in write(action, image="app:1", name="web")
 
 
 @pytest.mark.parametrize(
@@ -418,6 +488,8 @@ def test_one_that_started_is_never_said_not_to_have(web, refused, arguments, set
     assert "'web'" in text
     if not arguments:
         assert text.endswith("Do not repeat it: read its state first.")
+    # `auto_remove` was asked for, and nothing will do it now.
+    assert ("It is not removed by itself now" in text) == bool(arguments)
     web.remove.assert_not_called()
 
 
@@ -438,6 +510,39 @@ def test_one_that_cannot_start_is_removed_if_it_was_to_be(web, daemon, refused):
     web.remove.side_effect = lambda **_: daemon.found.pop("web")
     assert "It was removed again." in refused("run", image="app:1", wait=True, auto_remove=True)
     web.remove.assert_called_once_with(v=True, force=False)
+
+
+@pytest.fixture
+def warned(daemon):  # noqa: F811
+    """Docker ignores a setting of every container it makes or changes, and says so."""
+
+    def create(*_, **__):
+        daemon.containers.client.api.create_container()
+        return daemon.found["web"]
+
+    daemon.api.create_container.return_value = {"Id": "x", "Warnings": ["limit discarded"]}
+    daemon.containers.create.side_effect = create
+    daemon.found["web"].update.return_value = {"Warnings": ["limit discarded"]}
+
+
+def test_what_docker_warned_of_is_in_the_result(warned, web, ends, write):
+    for action in ("create", "run"):
+        assert write(action, image="app")["warnings"] == ["limit discarded"]
+    assert write("update", container="web", cpus=1)["warnings"] == ["limit discarded"]
+    ends(0)
+    assert write("run", image="app", wait=True)["warnings"] == ["limit discarded"]
+
+
+def test_what_docker_warned_of_is_in_a_failure_too(warned, web, ends, refused):
+    ends(3)
+    failed = refused("run", image="app", wait=True)
+    assert "exit code 3" in failed
+    assert failed.endswith("Docker warned as it was made: limit discarded")
+    web.start.side_effect = error(400, "no such binary")
+    for wait in (True, False):
+        failed = refused("run", image="app", wait=wait)
+        assert "no such binary" in failed
+        assert failed.endswith("Docker warned as it was made: limit discarded")
 
 
 def test_one_that_can_be_neither_started_nor_removed_is_named(web, refused):
@@ -635,6 +740,33 @@ def test_update_changes_what_is_given_and_shows_what_there_now_is(web, write, re
     assert "give what to change" in refused("update", container="web")
 
 
+@pytest.mark.parametrize(
+    ("has", "asked", "both", "said"),
+    [
+        ((100, 200), {"mem_limit": "300m"}, 400, "keep its 100 MiB of swap"),
+        # Docker would take this one, and leave it 50 MiB of swap.
+        ((100, 200), {"mem_limit": "150m"}, 250, "keep its 100 MiB of swap"),
+        ((100, 100), {"mem_limit": "300m"}, 300, "stay without swap"),
+        ((100, 200), {"mem_limit": "50m"}, None, None),
+        ((100, 200), {"mem_limit": "300m", "extra_kwargs": {"memswap_limit": -1}}, None, None),
+        ((100, -1), {"mem_limit": "300m"}, None, None),
+        ((0, 0), {"mem_limit": "300m"}, None, None),
+        ((100, 200), {"cpus": 2}, None, None),
+    ],
+)
+def test_more_memory_does_not_cost_a_container_its_swap(web, write, has, asked, both, said):
+    memory, swap = (each << 20 if each > 0 else each for each in has)
+    web.attrs["HostConfig"] = {"Memory": memory, "MemorySwap": swap}
+    status = write("update", container="web", **asked)["status"]
+    given = web.update.call_args.kwargs.get("memswap_limit")
+    if both is None:
+        assert given == (asked.get("extra_kwargs") or {}).get("memswap_limit")
+        assert "swap" not in status
+    else:
+        assert given == both << 20
+        assert status.endswith(f"Its limit of memory and swap together was raised too, to {said}.")
+
+
 def test_a_cpu_limit_docker_py_cannot_change_is_said_to_be_one(web, refused):
     web.update.side_effect = error(409, "CPU Period cannot be updated as NanoCPUs has already been set")
     assert "`docker update --cpus 2` can, in a shell" in refused("update", container="web", cpus=2)
@@ -662,9 +794,35 @@ def test_rename_and_commit_say_what_they_made(web, write):
 def test_removing_one(web, write):
     found = write("remove", container="web", force=True)
     assert found == {"name": "web", "id": "776562000000", "state_before": "running", "state": "removed"} | {
-        "status": "Removed."
+        "status": "Removed.  It had no volumes."
     }
     web.remove.assert_called_once_with(v=False, force=True)
+
+
+def test_what_became_of_its_volumes_is_said(web, daemon, write):  # noqa: F811
+    unnamed = "ab" * 32
+    web.attrs["Mounts"] = [
+        {"Type": "volume", "Name": "data"},
+        {"Type": "volume", "Name": unnamed},
+        {"Type": "bind", "Source": "/srv"},
+    ]
+    daemon.volumes = MagicMock()
+    found = write("remove", container="web")
+    assert (found["status"], found["volumes_kept"]) == ("Removed.", ["data", unnamed])
+    # Docker was asked to remove none, so there is nothing to ask it.
+    daemon.volumes.get.assert_not_called()
+
+    def get(name):
+        if name == unnamed:
+            raise NotFound("no such volume")
+
+    daemon.volumes.get.side_effect = get
+    found = write("remove", container="web", anonymous_volumes=True)
+    assert (found["volumes_kept"], found["volumes_removed"]) == (["data"], [unnamed])
+    daemon.volumes.get.side_effect = docker.errors.DockerException("no answer")
+    found = write("remove", container="web", anonymous_volumes=True)
+    assert (found["state"], "no answer" in found["unavailable"]["volumes"]) == ("removed", True)
+    assert not {"volumes_kept", "volumes_removed"} & set(found)
 
 
 def test_one_is_forced_only_when_that_is_asked_for(web, write):
@@ -702,7 +860,7 @@ def test_a_dry_run_removes_nothing_until_its_plan_is_given_back(stopped, write):
         "id": "610000000000",
         "state": "exited",
         "exit_code": 1,
-        "state_age": "2 days",
+        "state_age": "2 days ago",
         "size": "3 KiB",
         "image": "app:1",
         "project": "shop",
@@ -799,10 +957,33 @@ def test_one_started_before_a_prune_reached_it_is_left(stopped, write):
 def test_there_may_be_nothing_to_prune(stopped, write):
     stopped.found = {}
     assert write("prune", dry_run=True) == {
-        "note": "Nothing matches, so there is nothing to remove.",
+        "note": "Nothing stopped matches, so there is nothing to remove.",
         "containers": [],
         "frees": "0 B",
     }
+
+
+def test_a_prune_says_which_that_match_were_not_stopped(stopped, write, monkeypatch):
+    stopped.found["pg"] = made("pg", "paused", "Up 5 minutes (Paused)")
+
+    def listed(filters, **_):
+        states = filters["status"]
+        return [
+            {"Created": 1767323045, **each.entry} for each in stopped.found.values() if each.entry["State"] in states
+        ]
+
+    stopped.api.containers.side_effect = listed
+    others = {"web": "running", "pg": "paused"}
+    planned = write("prune", project="shop", dry_run=True)
+    assert planned["left_alone"] == others
+    done = write("prune", project="shop")
+    assert (done["removed"], done["left_alone"]) == (["a", "b", "c"], others)
+    # None is left to remove, and those are still why something is there.
+    assert write("prune", project="shop", dry_run=True)["left_alone"] == others
+    # Everything that runs is no news where nothing was chosen.
+    assert "left_alone" not in write("prune")
+    monkeypatch.setattr(tool, "_LEFT_SHOWN", 1)
+    assert write("prune", project="shop")["left_alone"] == {"web": "running", "and 1 more": "not stopped"}
 
 
 def test_a_long_plan_says_what_it_does_not_show(stopped, write, monkeypatch):

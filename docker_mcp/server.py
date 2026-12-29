@@ -406,29 +406,6 @@ def finalize_instructions() -> None:
         pass
 
 
-# Acronyms that a naive title-case of a snake_case tool name gets wrong (e.g. "scout_cves" ->
-# "Scout Cves"). Keyed by the title-cased word so `_title_for` can substitute in place.
-_TITLE_ACRONYMS: dict[str, str] = {"Cves": "CVEs", "Sbom": "SBOM"}
-
-
-def _title_for(name: str) -> str:
-    """Human-readable display title for a tool, derived from its snake_case name.
-
-    For example "container_list" becomes "Container List", so every tool has one without
-    hand-authoring them. Distinct from the schema `title` `_slim_schema` strips - this is the
-    ToolAnnotations field some directories (e.g. the Claude Connectors Directory) require
-    independent of prose.
-
-    Args:
-        name: the tool's name
-
-    Returns:
-        str: a human title, with known acronyms cased correctly
-    """
-    words = name.replace("_", " ").title().split(" ")
-    return " ".join(_TITLE_ACRONYMS.get(word, word) for word in words)
-
-
 def _annotations_for(tool: Tool) -> ToolAnnotations:
     """The hints a client groups tools and asks for approval by.
 
@@ -439,7 +416,7 @@ def _annotations_for(tool: Tool) -> ToolAnnotations:
         ToolAnnotations: the annotations advertised for it
     """
     return ToolAnnotations(
-        title=_title_for(tool.name),
+        title=tool.title,
         read_only_hint=tool.effect is Effect.READ_ONLY,
         destructive_hint=tool.effect is Effect.DESTRUCTIVE,
     )
@@ -465,7 +442,7 @@ _SCHEMA_NAME_MAPS = frozenset(
 def _slim_schema(node: Any) -> None:
     """Slim a JSON Schema in place, dropping annotations the client already has.
 
-    Applied recursively, and to annotations that only restate a default. All three transforms
+    Applied recursively, and to annotations that only restate a default. All four transforms
     are display-only - call-time validation runs off
     the tool's separate `fn_metadata`, so none changes behaviour - and were measured to be
     information-free:
@@ -481,8 +458,10 @@ def _slim_schema(node: Any) -> None:
     - **`additionalProperties: true`**: the JSON Schema default - an explicit `true` says nothing
       an omitted key wouldn't. A *schema-valued* `additionalProperties` (e.g. `dict[str, str]`) is
       meaningful and kept.
+    - **`default: null`**: absence from `required` says already that it may be left out.  Any other default is a
+      value the client could not know, and is kept.
 
-    `tests/test_server.py` asserts none of the three survive on any registered tool.
+    `tests/test_server.py` asserts none of the four survive on any registered tool.
 
     Args:
         node: the schema fragment to slim, modified in place
@@ -500,6 +479,9 @@ def _slim_schema(node: Any) -> None:
                     node.setdefault(key, value)
             else:
                 node["anyOf"] = non_null
+        # After the anyOf, which goes by it.
+        if node.get("default", ...) is None:
+            node.pop("default")
         # After the anyOf hoist, so a hoisted `additionalProperties: true` (the null branch of a
         # `dict[str, Any] | None` param lives in anyOf[0]) is also caught.
         if node.get("additionalProperties") is True:
@@ -537,7 +519,6 @@ def _apply_host_schema(parameters: dict[str, Any], tool: Tool) -> None:
                 {"type": "string", "enum": [*labels, ALL_HOSTS]},
                 {"type": "array", "items": {"type": "string", "enum": labels}},
             ],
-            "default": None,
             "description": f"`{ALL_HOSTS}` for all; omit for {default!r}.",
         }
         return
@@ -546,7 +527,7 @@ def _apply_host_schema(parameters: dict[str, Any], tool: Tool) -> None:
         host["description"] = "Target host label (required when multiple hosts are configured)."
         parameters["required"] = [*parameters.get("required", []), HOST]
     else:
-        host |= {"default": None, "description": f"Target host label; omit to use the default ({default!r})."}
+        host["description"] = f"Target host label; omit to use the default ({default!r})."
     parameters["properties"][HOST] = host
 
 
@@ -557,7 +538,9 @@ def register(tool: Tool) -> None:
         tool: the tool; each of its actions must be in `docker_mcp/_operations.py`
     """
     offered = dataclasses.replace(
-        tool, actions={name: action for name, action in tool.actions.items() if _offers(tool.operation(name))}
+        tool,
+        actions={name: action for name, action in tool.actions.items() if _offers(tool.operation(name))},
+        to_change="" if READONLY else tool.to_change,
     )
     domain = next(iter(tool.actions.values())).run.__module__.rsplit(".", 1)[-1]
     # A read-only server leaves out a whole tool that changes things, with any action in it that only reads.

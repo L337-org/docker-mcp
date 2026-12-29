@@ -133,7 +133,10 @@ def page(
         rows = sorted(rows, key=action.largest_first, reverse=True)
     if shared["match"] is not None:
         header["searched"] = len(rows)
-        rows, header["matched"] = _search(rows, shared["match"], bool(shared["regex"]), shared[CONTEXT] or 0)
+        found, header["matched"] = _search(rows, shared["match"], bool(shared["regex"]), shared[CONTEXT] or 0)
+        if not found and action.none_matched is not None:
+            header |= action.none_matched(rows)
+        rows = found
     return first_rows(
         identity,
         header,

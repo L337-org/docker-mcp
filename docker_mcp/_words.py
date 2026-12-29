@@ -73,9 +73,19 @@ def age(since: datetime | None) -> str | None:
     Returns:
         str or None: such as "2 minutes", or None without a time
     """
-    if since is None:
-        return None
-    seconds = max(int((datetime.now(UTC) - since).total_seconds()), 0)
+    return None if since is None else lasting((datetime.now(UTC) - since).total_seconds())
+
+
+def lasting(duration: float) -> str:
+    """How long something took, in the words the Engine uses in its own lists.
+
+    Args:
+        duration: how many seconds
+
+    Returns:
+        str: such as "2 minutes"
+    """
+    seconds = max(int(duration), 0)
     minutes, hours = seconds // 60, round(seconds / 3600)
     for below, text in (
         (seconds < 1, "Less than a second"),

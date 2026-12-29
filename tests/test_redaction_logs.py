@@ -53,7 +53,7 @@ def test_an_unexpected_failures_text_is_redacted_with_its_cause_and_the_tracebac
             raise ZeroDivisionError(f"bad {SECRET}") from exc
 
     with pytest.raises(ToolError, match="failed unexpectedly: ZeroDivisionError"):
-        Route(Tool("container", "", {"list": fails}))(action="list", host=None)
+        Route(Tool("container", "", "", {"list": fails}))(action="list", host=None)
     text = log.getvalue()
     assert SECRET not in text
     assert "ZeroDivisionError: bad [REDACTED:" in text and "KeyError: 'cause [REDACTED:" in text

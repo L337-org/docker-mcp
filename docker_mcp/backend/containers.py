@@ -5,17 +5,20 @@ Their lifecycle, and reaching inside a running one for logs, execution, stats an
 
 # library of mcp tools relating to container management
 
+import contextlib
 import math
 import re
 import threading
 import time
 from collections.abc import Callable, Iterable
-from typing import Any, Literal, TypedDict, cast
+from datetime import datetime
+from typing import Any, Literal, NotRequired, TypedDict, cast
 
 import docker.errors
 import requests.exceptions
 import urllib3.exceptions
 from docker.models.containers import Container
+from docker.utils import parse_bytes
 
 from docker_mcp._failures import ANTICIPATED, reason
 from docker_mcp._words import moment
@@ -186,18 +189,32 @@ def container_top(id_or_name: str, ps_args: str | None = None, host: str | None 
     return redact_arrival(cast(dict, container.top(ps_args=ps_args)), host)
 
 
-def container_diff(id_or_name: str, host: str | None = None) -> list[dict[str, Any]]:
-    """List what a container has changed in its own file system since it was created; volumes are not part of it.
+class Difference(TypedDict):
+    """What a container has changed in its own file system.
+
+    Attributes:
+        changes: the `Path` of each change and its `Kind`: 0 changed, 1 added, 2 deleted
+        document: the container's inspect document
+    """
+
+    changes: list[dict[str, Any]]
+    document: dict[str, Any]
+
+
+def container_diff(id_or_name: str, host: str | None = None) -> Difference:
+    """List what a container has changed in its own file system since it was created; no mount is part of it.
 
     Args:
         id_or_name: the container
         host: the host label to target, or None for the default
 
     Returns:
-        list: the `Path` of each change and its `Kind`: 0 changed, 1 added, 2 deleted
+        Difference: the changes, and the container they are of
     """
+    container = _get_client(host).containers.get(id_or_name)
     # docker-py's stubs type `Kind` as text or a number; the Engine sends the number.
-    return redact_arrival(cast(list[dict[str, Any]], _get_client(host).containers.get(id_or_name).diff() or []), host)
+    changes = cast(list[dict[str, Any]], container.diff() or [])
+    return {"changes": redact_arrival(changes, host), "document": redact_arrival(container.attrs, host)}
 
 
 # More than the Engine keeps, so the newest are never the ones cut off.
@@ -211,10 +228,12 @@ class Past(TypedDict):
     Attributes:
         events: Docker's document for each event, oldest first
         done: what this server did to it, by the clock those events have
+        read_at: when that was read, by the same clock, or None when the daemon did not say
     """
 
     events: list[dict[str, Any]]
     done: list[Done]
+    read_at: datetime | None
 
 
 def container_past(full_id: str | None, since: str, events: list[str] | None = None, host: str | None = None) -> Past:
@@ -244,7 +263,7 @@ def container_past(full_id: str | None, since: str, events: list[str] | None = N
     theirs = moment(now)
     # Without that clock there is no telling which events are this server's doing, so none is said to be.
     done = done_to(full_id, theirs.timestamp() - (asked + answered) / 2) if theirs else []
-    return {"events": redact_arrival(found, host), "done": done}
+    return {"events": redact_arrival(found, host), "done": done, "read_at": theirs}
 
 
 # --- changing containers -----------------------------------------------------------------------------------
@@ -283,6 +302,51 @@ def _change(container: Container, host: str | None, action: str, act: Callable[[
     return {"before": before, "after": redact_arrival(container.attrs, host)}
 
 
+class _Through:
+    # Something of docker-py's with a few of its attributes replaced, for one call and nobody else's.
+    def __init__(self, target: Any, **replaced: Any) -> None:
+        self.__dict__ |= replaced | {"_target": target}
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._target, name)
+
+
+def _hearing(client: Any, warnings: list[str]) -> Any:
+    """The client's containers, whose `create` also notes what Docker warned of.
+
+    docker-py's own `create` drops it, and with it that Docker ignored a setting.
+
+    Args:
+        client: docker-py's client
+        warnings: where to add each warning
+
+    Returns:
+        Any: docker-py's `ContainerCollection`
+    """
+
+    def create_container(**options: Any) -> dict[str, Any]:
+        answer = client.api.create_container(**options)
+        warnings.extend(answer.get("Warnings") or [])
+        return answer
+
+    # docker-py makes a new one each time it is asked, so this one is not shared.
+    containers = client.containers
+    containers.client = _Through(client, api=_Through(client.api, create_container=create_container))
+    return containers
+
+
+class Created(TypedDict):
+    """A container just made.
+
+    Attributes:
+        document: Docker's document for it
+        warnings: what Docker warned of, such as a setting it ignored
+    """
+
+    document: dict[str, Any]
+    warnings: list[str]
+
+
 # docker-py refuses an option it does not have with a bare TypeError, which would pass for a fault here.
 _NO_SUCH_OPTION = "`extra_kwargs` has an option docker-py does not: {}"
 
@@ -293,7 +357,7 @@ def container_create(
     extra_kwargs: dict[str, Any] | None = None,
     created_by: str = "container_create",
     host: str | None = None,
-) -> dict[str, Any]:
+) -> Created:
     """Create a container without starting it, pulling its image first if the host does not have it.
 
     Args:
@@ -304,7 +368,7 @@ def container_create(
         host: the host label to target, or None for the default
 
     Returns:
-        dict: Docker's document for the container
+        Created: it, and what Docker warned of
 
     Raises:
         ToolInputError: docker-py has no such option
@@ -312,18 +376,20 @@ def container_create(
     options = dict(extra_kwargs or {})
     options |= drop_none(labels=with_provenance(options.get("labels"), created_by))
     client = _get_client(host)
+    warnings: list[str] = []
+    containers = _hearing(client, warnings)
     began = time.time()
     try:
         try:
-            container = client.containers.create(image, command, **options)
+            container = containers.create(image, command, **options)
         except docker.errors.ImageNotFound:
             client.images.pull(image, platform=options.get("platform"))
             began = time.time()
-            container = client.containers.create(image, command, **options)
+            container = containers.create(image, command, **options)
     except TypeError as exc:
         raise ToolInputError(_NO_SUCH_OPTION.format(exc)) from exc
     note(cast(str, container.id), "create", began)
-    return redact_arrival(container.attrs, host)
+    return {"document": redact_arrival(container.attrs, host), "warnings": redact_arrival(warnings, host)}
 
 
 def container_start(id_or_name: str, host: str | None = None) -> Change:
@@ -442,25 +508,62 @@ def container_rename(id_or_name: str, name: str, host: str | None = None) -> Cha
     return _change(container, host, "rename", lambda: container.rename(name))
 
 
-def container_update(id_or_name: str, updates: dict[str, Any], host: str | None = None) -> Change:
+class Update(Change):
+    """What changing a container's limits did.
+
+    Attributes:
+        kept_swap: the bytes of swap it kept by having its limit of both raised with the one of memory, absent when
+            that was not done
+        warnings: what Docker warned of, such as a setting it ignored; absent when nothing
+    """
+
+    kept_swap: NotRequired[int]
+    warnings: NotRequired[list[str]]
+
+
+def _swap_to_keep(updates: dict[str, Any], has: dict[str, Any]) -> int | None:
+    # Docker limits memory and swap together, and refuses to raise the memory above that.  Below it the swap would
+    # shrink by as much as the memory grew, which nobody asked for either.
+    memory, both = has.get("Memory") or 0, has.get("MemorySwap") or 0
+    if not updates.get("mem_limit") or "memswap_limit" in updates or not 0 < memory <= both:
+        return None
+    return both - memory if parse_bytes(updates["mem_limit"]) > memory else None
+
+
+def container_update(id_or_name: str, updates: dict[str, Any], host: str | None = None) -> Update:
     """Change a container's limits or restart policy, without recreating it.
 
     Args:
         id_or_name: the container
-        updates: the arguments of docker-py's `Container.update`
+        updates: the arguments of docker-py's `Container.update`; a higher `mem_limit` without a `memswap_limit`
+            keeps the swap the container has
         host: the host label to target, or None for the default
 
     Returns:
-        Change: it before and after
+        Update: it before and after, and the swap it was made to keep
 
     Raises:
         ToolInputError: docker-py has no such option
     """
     container = _get_client(host).containers.get(id_or_name)
+    swap = _swap_to_keep(updates, container.attrs.get("HostConfig") or {})
+    if swap is not None:
+        updates = updates | {"memswap_limit": parse_bytes(updates["mem_limit"]) + swap}
+    warnings: list[str] = []
+
+    def update() -> None:
+        warnings.extend((container.update(**updates) or {}).get("Warnings") or [])
+
     try:
-        return _change(container, host, "update", lambda: container.update(**updates))
+        change = _change(container, host, "update", update)
     except TypeError as exc:
         raise ToolInputError(_NO_SUCH_OPTION.format(exc)) from exc
+    done = Update(**change)
+    if swap is not None:
+        done["kept_swap"] = swap
+    if warnings:
+        done["warnings"] = redact_arrival(warnings, host)
+    return done
 
 
 def container_remove(
@@ -482,6 +585,24 @@ def container_remove(
     before = redact_arrival(container.attrs, host)
     container.remove(v=anonymous_volumes, force=force)
     return before
+
+
+def volumes_left(names: list[str], host: str | None = None) -> list[str]:
+    """Which volumes there still are.
+
+    Args:
+        names: the volumes
+        host: the host label to target, or None for the default
+
+    Returns:
+        list: the names of those not removed
+    """
+    left: list[str] = []
+    for name in names:
+        with contextlib.suppress(docker.errors.NotFound):
+            _get_client(host).volumes.get(name)
+            left.append(name)
+    return left
 
 
 def container_commit(
@@ -541,10 +662,12 @@ class Prunable(TypedDict):
     Attributes:
         read_at: the host's own time just before they were read, or None if it did not say
         containers: Docker's list entry for each, with `SizeRw`, the bytes it has written, where there are any
+        not_stopped: Docker's list entry for each other that was chosen; empty where none were, or only by state
     """
 
     read_at: str | None
     containers: list[dict[str, Any]]
+    not_stopped: list[dict[str, Any]]
 
 
 def container_prunable(
@@ -568,7 +691,7 @@ def container_prunable(
     unwanted = [label.partition("=") for label in chosen.pop("label!", [])]
     states = [state for state in _PRUNABLE if state in chosen.get("status", _PRUNABLE)]
     if not states:
-        return {"read_at": read_at, "containers": []}
+        return {"read_at": read_at, "containers": [], "not_stopped": []}
     before = None if until is None else _event_time(until, "until")
     # The low-level call, because the high-level one cannot ask for sizes.
     found = client.api.containers(all=True, size=True, filters=chosen | {"status": states})
@@ -579,7 +702,18 @@ def container_prunable(
             return False
         return before is None or entry["Created"] < before
 
-    return {"read_at": read_at, "containers": redact_arrival([entry for entry in found if wanted(entry)], host)}
+    stopped = [entry for entry in found if wanted(entry)]
+    others: list[dict[str, Any]] = []
+    if chosen and not chosen.keys() & {"status", "exited"}:
+        running = client.api.containers(all=True, filters=chosen | {"status": sorted(RUNNING)})
+        # Read after, so one may have stopped since, or been started.
+        ids = {entry["Id"] for entry in found}
+        others = [each for each in running if each["Id"] not in ids and each.get("State") in RUNNING and wanted(each)]
+    return {
+        "read_at": read_at,
+        "containers": redact_arrival(stopped, host),
+        "not_stopped": redact_arrival(others, host),
+    }
 
 
 class Execution(LogReading):

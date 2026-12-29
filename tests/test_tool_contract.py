@@ -179,7 +179,7 @@ def _values(node):
 
 def test_the_description_lists_what_each_action_takes(advertised):
     for name, tool in OFFERED.items():
-        described = re.split(r"^- (\w+): ", advertised[name].description, flags=re.M)[1:]
+        described = re.split(r"^- (\w+)(?:: |\.  )", advertised[name].description, flags=re.M)[1:]
         for action, text in zip(described[::2], described[1::2], strict=True):
             words = re.findall(r"\w+", text.strip().splitlines()[-1])
             listed = set(words) - {"Needs", "Takes", "takes", "nothing", "else"}
@@ -530,7 +530,7 @@ def test_a_quoted_password_in_a_command_does_not_hide_every_quote_mark_after_it(
 
 def test_an_empty_log_on_a_redacted_host_is_an_answer(daemon, ask, redacted):  # noqa: F811
     daemon.found["web"].logs.side_effect = wrote()
-    assert ask("container", action="logs", container="web").structured_content == {"lines": []}
+    assert ask("container", action="logs", container="web").structured_content == {"lines": [], "whole_log": True}
 
 
 @pytest.mark.parametrize(("tool", "action", "arguments"), CALLS)

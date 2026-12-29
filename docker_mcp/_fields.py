@@ -1,7 +1,9 @@
 """Choosing which fields of an object a result carries: `fields` and `full`, the same on every tool that has them."""
 
 from collections.abc import Iterable
-from typing import Any
+from typing import Annotated, Any
+
+from pydantic import Field
 
 from docker_mcp._actions import closest, names
 from docker_mcp._output import RAW
@@ -9,8 +11,14 @@ from docker_mcp.exceptions import ToolInputError
 
 # Given where the object has them, so a row can be told from its neighbours.
 IDENTITY = ("name", "id")
-# The type of the `fields` parameter.
-Fields = list[str] | None
+# The types of the two parameters.
+Fields = Annotated[
+    list[str] | None,
+    Field(
+        description="Only these fields: names from the summary, or paths in Docker's own document, such as `Config.Env`"
+    ),
+]
+Full = Annotated[bool, Field(description="Docker's own document instead, as `raw`")]
 _MISSING = object()
 
 
@@ -48,35 +56,25 @@ def _spelt(name: str, known: Iterable[str]) -> str | None:
     return same[0] if len(same) == 1 else None
 
 
-def as_spelt(fields: Iterable[str] | None, known: Iterable[str], document_keys: Iterable[str]) -> list[str] | None:
-    """The fields asked for as the summary or the document spells them, before anything is read.
+def as_spelt(fields: Iterable[str] | None, known: Iterable[str], in_both: Iterable[str]) -> list[str] | None:
+    """The fields asked for as the summary spells them, before anything is read.
 
     Args:
         fields: the fields asked for, in any case, or None
         known: the summary's fields
-        document_keys: the top-level keys of Docker's own document
+        in_both: the top-level keys of Docker's own document that differ from one of those only in case
 
     Returns:
         list or None: a summary's field, or else a path, for each; None when none were asked for
-
-    Raises:
-        ToolInputError: a field is neither
     """
     if fields is None:
         return None
-    known, document_keys, spelt = list(known), list(document_keys), []
+    known, in_both, spelt = list(known), set(in_both), []
     for field in fields:
         # `State` is Docker's own and `state` the summary's, so what is spelt right for either is that one.
-        found = field if field in document_keys else _spelt(field, known) or _spelt(field, document_keys)
-        if found or _looks_raw(field):
-            spelt.append(found or field)
-            continue
-        near = closest(field, known)
-        hint = f"did you mean `{near}`? " if near else ""
-        raise ToolInputError(
-            f"`fields` has an unknown name: {hint}Summary fields are {names(known)}; anything else is a path into "
-            "Docker's own document, such as `State.Pid`."
-        )
+        found = field if field in in_both else _spelt(field, known)
+        # Any other name is looked for in the document itself, in any case, so nothing here need know what Docker has.
+        spelt.append(found or (field if _looks_raw(field) else field[:1].upper() + field[1:]))
     return spelt
 
 
@@ -120,16 +118,20 @@ def _near_miss(node: Any, parts: list[str]) -> str | None:
     return None
 
 
-def _raw_value(document: dict[str, Any], path: str) -> Any:
+def _raw_value(document: dict[str, Any], path: str, summary: Iterable[str]) -> Any:
     parts = path.split(".")
     value = _follow(document, parts)
     if value is not _MISSING:
         return value
-    if near := _near_miss(document, parts):
-        raise ToolInputError(f"`fields` has a path Docker's document does not: did you mean `{near}`?")
+    near = _near_miss(document, parts)
+    if len(parts) == 1:
+        near = closest(path, summary) or near
+    if near:
+        raise ToolInputError(f"`fields` has an unknown name or path: did you mean `{near}`?")
     if _spelt(parts[0], document) is None:
         raise ToolInputError(
-            f"`fields` has a path Docker's document does not. Its top-level keys are {names(document)}."
+            f"`fields` has an unknown name or path. The summary has {names(summary)}; Docker's own document has "
+            f"{names(document)}."
         )
     # Docker leaves out what is not set, so a path that goes no further may be right.
     return None
@@ -157,5 +159,5 @@ def select(summary: Any, document: dict[str, Any], fields: list[str] | None, ful
     chosen |= {field: summary[field] for field in asked if field in summary}
     paths = [field for field in asked if _looks_raw(field)]
     if paths:
-        chosen[RAW] = {path: _raw_value(document, path) for path in paths}
+        chosen[RAW] = {path: _raw_value(document, path, summary) for path in paths}
     return chosen

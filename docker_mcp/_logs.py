@@ -14,7 +14,11 @@ _ERROR_LINE = re.compile(
     r"(?i:\b(?:err|errors?|fatal|panic|exceptions?|critical|crit|emerg|traceback|fail|failed|failure)\b)"
     # A class name, such as ConnectionError.
     r"|[a-z](?:Error|Exception)\b"
+    # What programs, shells and the kernel say went wrong without any of those words.
+    r"|(?i:\b(?:denied|refused|killed|aborted|segmentation fault|core dumped|out of memory|timed out|gave up)\b)"
+    r"|(?i:\b(?:no such (?:file|host|device)|not found|cannot|can(?:'|no)?t|could(?: not|n't)|unable to)\b)"
 )
+_WARNING_LINE = re.compile(r"(?i:\bwarn(?:ing)?\b)")
 # Only stderr is marked, as most lines are not from it.  By its whole name, since much of what goes there is no error.
 _STDERR = "stderr: "
 _SHOWN_FROM_STDERR = re.compile(rf"^(\d{{4}}-\d\d-\S+Z )?{_STDERR}")
@@ -27,6 +31,10 @@ class Logs(Rows):  # noqa: DOC601,DOC603
     first_at: NotRequired[Annotated[str, Field(description="When the first line read was written")]]
     last_at: NotRequired[Annotated[str, Field(description="When the last line read was written")]]
     earlier_lines: NotRequired[Annotated[bool, Field(description="There are lines before these: raise `tail`")]]
+    whole_log: NotRequired[Annotated[bool, Field(description="Present when every line Docker has was read")]]
+    like_errors: NotRequired[
+        Annotated[list[str], Field(description="When nothing matched: the last that look like errors or warnings")]
+    ]
 
 
 class ErrorLine(TypedDict):  # noqa: DOC601,DOC603
@@ -103,6 +111,27 @@ def looks_like_an_error(text: str) -> bool:
         bool: whether it does
     """
     return bool(_ERROR_LINE.search(text))
+
+
+def last_like_errors(lines: Iterable[str], most: int, count: int) -> list[str]:
+    """The last lines that look like errors and the last like warnings, to offer where a search found nothing.
+
+    Args:
+        lines: the lines as `shown` gave them
+        most: how many characters of each to keep
+        count: how many lines of each kind to give, so that many of one do not push out the other
+
+    Returns:
+        list: those lines, oldest first
+    """
+    errors: list[tuple[int, str]] = []
+    warnings: list[tuple[int, str]] = []
+    for at, line in enumerate(lines):
+        if looks_like_an_error(text := as_written(line)):
+            errors.append((at, line))
+        elif _WARNING_LINE.search(text):
+            warnings.append((at, line))
+    return [shortened(line, most) for _, line in sorted(errors[-count:] + warnings[-count:])]
 
 
 def errors_marked(lines: Iterable[LogLine], most: int) -> list[str | ErrorLine]:

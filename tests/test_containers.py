@@ -65,7 +65,7 @@ def container():
 
 def test_a_container_is_made_with_docker_pys_options_and_its_provenance(container):
     options = {"name": "web", "labels": {"team": "infra", "docker-mcp-server.tool": "mine"}}
-    assert container_create("nginx", ["nginx", "-t"], options) == container.attrs
+    assert container_create("nginx", ["nginx", "-t"], options) == {"document": container.attrs, "warnings": []}
     args, kwargs = container.client.containers.create.call_args
     assert (args, kwargs["name"]) == (("nginx", ["nginx", "-t"]), "web")
     # A label the caller gives wins over the one of the same name.
@@ -83,9 +83,35 @@ def test_the_provenance_label_names_what_made_it(container, created_by):
 def test_a_missing_image_is_pulled_for_its_platform_then_the_container_made(container):
     client = container.client
     client.containers.create.side_effect = [docker.errors.ImageNotFound("no such image"), container]
-    assert container_create("alpine:3", extra_kwargs={"platform": "linux/arm64"}) == container.attrs
+    assert container_create("alpine:3", extra_kwargs={"platform": "linux/arm64"})["document"] == container.attrs
     client.images.pull.assert_called_once_with("alpine:3", platform="linux/arm64")
     assert client.containers.create.call_count == 2
+
+
+def test_what_docker_warned_of_is_kept_though_docker_py_drops_it():
+    # docker-py's own client, so that it is its own `create` this listens to.
+    client = docker.DockerClient(base_url="tcp://127.0.0.1:1", version="1.44")
+    answers = [{"Id": "abc", "Warnings": ["OomKillDisable discarded."]}, {"Id": "abc", "Warnings": None}]
+    with (
+        patch("docker_mcp.backend.containers._get_client", return_value=client),
+        patch.object(client.api, "create_container", side_effect=answers) as asked,
+        patch.object(client.api, "inspect_container", return_value=_document()),
+    ):
+        assert container_create("alpine", "true") == {
+            "document": _document(),
+            "warnings": ["OomKillDisable discarded."],
+        }
+        # Nothing of one is left for the next.
+        assert container_create("alpine")["warnings"] == []
+        assert client.api.create_container is asked
+        assert client.containers.client is client
+
+
+def test_what_docker_warned_of_an_update_is_kept(container):
+    container.update.return_value = {"Warnings": ["limit discarded"]}
+    assert container_update("web", {"cpu_shares": 512}).get("warnings") == ["limit discarded"]
+    container.update.return_value = {"Warnings": None}
+    assert "warnings" not in container_update("web", {"cpu_shares": 512})
 
 
 def test_an_option_docker_py_does_not_have_is_the_callers_to_correct(container):
@@ -195,9 +221,14 @@ def _prunable(container, *entries, **arguments):
 def test_only_stopped_containers_can_be_pruned_and_their_sizes_are_read(container):
     found, asked = _prunable(container, _entry("a"), filters={"label": ["x"]})
     assert found == ["a"]
-    asked.assert_called_once_with(
-        all=True, size=True, filters={"label": ["x"], "status": ["created", "exited", "dead"]}
-    )
+    stopped, others = asked.call_args_list
+    assert stopped.kwargs == {
+        "all": True,
+        "size": True,
+        "filters": {"label": ["x"], "status": ["created", "exited", "dead"]},
+    }
+    # Without sizes, which Docker takes long to work out for one that runs.
+    assert others.kwargs == {"all": True, "filters": {"label": ["x"], "status": ["paused", "restarting", "running"]}}
 
 
 def test_a_state_asked_for_narrows_a_prune_and_never_widens_it(container):

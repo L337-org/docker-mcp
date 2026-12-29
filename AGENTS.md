@@ -125,6 +125,10 @@ uv run scripts/measure-redaction.py agents
 # turns, errors and tokens. Reports only; uses model time on your Claude login, and a throwaway
 # privileged dind daemon. --tool runs one tool's tasks; --server, --task, --runs and --model narrow it too.
 uv run scripts/measure-agents.py --tool container
+
+# Score tool definitions as Glama does for its rating, with its published method, before and after a change.
+# Reports only; uses model time on your Claude login. --tool narrows it.
+uv run scripts/measure-definitions.py --against release/3.0.0
 ```
 
 ## Architecture
@@ -352,30 +356,26 @@ and no obvious symptom.
 Applies to **every tool description added or modified in the PR** - a ratchet, not a sweep of
 untouched neighbours. Push back on any of these:
 
-1. **Summary** is a specific verb plus resource, with the distinguishing trait up front where a sibling
-   could be confused.
-2. **A usage-guidance paragraph is present** (1-5 sentences between the summary and `Args:`), and
-   carries at least one discriminator naming the sibling tool(s) an agent could reach for instead,
-   **by exact tool name** - never "the kill tool". Preconditions, side effects and irreversibility must
-   be in prose: `readOnlyHint` / `destructiveHint` annotations do not substitute.
-3. **For a CLI-backed tool, the error behaviour is stated** - that a non-zero CLI exit is a failure
+1. **What it is for comes first**, as a specific verb plus resource.  An action whose name says it all has no docstring.
+2. **The nearest other tool is named, by exact name** - never "the kill tool" - with when to use it instead. So is what
+   an agent could get wrong: what a call needs, and side effects its name does not suggest. Text that neither changes
+   what an agent does nor counts towards the Glama rating is a finding; so is a missing fact that would do either.
+3. **What data is lost is always said, in prose**: `readOnlyHint` / `destructiveHint` annotations do not substitute.
+4. **For a CLI-backed tool, the error behaviour is stated** - that a non-zero CLI exit is a failure
    whose error carries `returncode`, `stdout` and `stderr`, or that it raises `RemoteFailureError`. Do not let a docstring
-   promise "never raises": a missing binary or plugin, or a subprocess timeout, still raises. Saying
-   neither is the more common failure and is now gated by
-   `test_every_cli_backed_tool_states_its_error_convention`.
-4. **`Args:` entries add what the schema cannot carry** - format, accepted values, defaults,
-   units, interactions. An entry echoing the parameter name (`name: The volume name`) is a
-   finding. The type is **not** repeated: the annotation already reaches the client in
-   `inputSchema`.
-5. **`Returns:` names the shape**, not just the type. For a full engine inspect document, say
-   which document it is rather than enumerating an arbitrary subset of its keys.
-   `dict: The X's attrs` identifies neither form and is a finding.
+   promise "never raises": a missing binary or plugin, or a subprocess timeout, still raises.
+   `test_every_cli_backed_tool_states_its_error_convention` gates it.
+5. **A parameter's or a result key's description adds what the schema cannot carry** - format, units, interactions. One
+   echoing the name (`name: The volume name`) or repeating the type is a finding, and so is a tool with 80% or
+   fewer of its parameters described. A back-end operation no tool calls yet
+   has a `Returns:` that names the shape, not just the type: which document it is, or its load-bearing keys.
 6. **Tool descriptions are strict ASCII, no symbol exception**
    (`tests/test_docs.py::test_advertised_tool_descriptions_are_plain_ascii` enforces it).
    Shipped prose more widely is British English in ASCII punctuation - watch in particular for text
    moved out of `AGENTS.md`, which is exempt and so carries Americanisms and em dashes that become
    defects the moment they land in a shipping file.
-7. **Every factual claim is verified** against docker-py docs or the Engine API spec.
+7. **Every factual claim is verified** against docker-py docs, the Engine API spec or a real daemon, including what a
+   result says in words.
 
 The test: reading only this docstring while holding every other tool name and nothing else, could an
 agent pick this tool over its neighbours and call it correctly first time?

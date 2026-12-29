@@ -1,6 +1,7 @@
 """What a container's events are put together as, and what a diagnosis says they and the rest show."""
 
 from dataclasses import replace
+from datetime import UTC, datetime
 from typing import Any
 from unittest.mock import MagicMock, patch
 
@@ -205,12 +206,23 @@ def test_only_so_much_is_kept():
 # --- the findings ---------------------------------------------------------------------------------------
 
 
-def found(*events, state="exited", code=0, errors=(), log_lines: int | None = 3, usage=None, done=(), **document: Any):
+def found(
+    *events,
+    state="exited",
+    code=0,
+    errors=(),
+    log_lines: int | None = 3,
+    last_line=None,
+    usage=None,
+    done=(),
+    **document: Any,
+):
     """The findings on a container in a state, that had these events since it started."""
     status = {"Status": state, "ExitCode": code, "StartedAt": "1970-01-01T00:00:01Z", **document.pop("State", {})}
     document = {"Id": "a" * 64, "State": status, **document}
     happened = None if events == (None,) else diagnosis.history(document, [*MADE, *events], done)
-    evidence = diagnosis.Evidence(document, model.summary(document), happened, list(errors), log_lines, usage)
+    logged = {"errors": list(errors), "log_lines": log_lines, "last_line": last_line}
+    evidence = diagnosis.Evidence(document, model.summary(document), happened, usage=usage, **logged)
     return diagnosis.findings(evidence)
 
 
@@ -222,7 +234,10 @@ BOOM = [(None, "Error: boom")]
 @pytest.mark.parametrize(
     ("events", "code", "expected"),
     [
-        (STOPPED, 0, "Stopped on request."),
+        (STOPPED, 0, "Stopped on request: exited by itself after SIGTERM."),
+        # Told to stop with SIGKILL, or with a signal that is not known.
+        ((killed(20, 9), event(20, "stop"), died(20, 137)), 137, "Stopped on request."),
+        ((event(20, "stop"), died(20, 0)), 0, "Stopped on request."),
         (
             FORCED,
             137,
@@ -242,7 +257,7 @@ def test_a_container_that_is_down_and_did_not_fail(events, code, expected):
 
 
 def test_who_stopped_it_is_said_where_it_was_this_server():
-    assert found(*STOPPED, done=[Done("a", "stop", 20, 21)]) == [f"Stopped{US}."]
+    assert found(*STOPPED, done=[Done("a", "stop", 20, 21)]) == [f"Stopped{US}: exited by itself after SIGTERM."]
     ours = [Done("a", "kill", 20, 21)]
     assert found(killed(20, 9), died(20, 137), code=137, done=ours) == [f"Killed{US} with SIGKILL."]
 
@@ -264,11 +279,24 @@ def test_one_that_failed(code, meaning):
 
 
 @pytest.mark.parametrize(
+    ("ended", "after"),
+    [("10.4", " after 0.4 s"), ("19", " after 9.0 s"), ("09", ""), (None, "")],
+)
+def test_a_failure_says_how_long_that_run_lasted(ended, after):
+    state = {"StartedAt": "1970-01-01T00:00:10Z"}
+    if ended:
+        state["FinishedAt"] = f"1970-01-01T00:00:{ended}Z"
+    assert found(died(20, 3), code=3, State=state)[0] == f"Failed with exit code 3{after}."
+    assert found(event(20, "oom"), died(20, 137), code=137, State=state)[0].startswith(f"Failed{after}: out of memory")
+    state["FinishedAt"] = "1970-01-01T03:00:10Z"
+    assert found(died(20, 3), code=3, State=state)[0] == "Failed with exit code 3 after 3 hours."
+
+
+@pytest.mark.parametrize(
     ("lines", "why"),
     [
         (None, "its log could not be read"),
         (0, "its log is empty"),
-        (3, "nothing like an error in the last 3 lines logged"),
     ],
 )
 def test_a_failure_nothing_explains_is_said_to_be_one(lines, why):
@@ -455,7 +483,7 @@ def test_a_status_is_how_it_is_and_why_in_a_line():
     assert status(state="running", State=HEALTHY) == "Running for about a minute.  Health check passes."
     assert status(state="running", just="Started.") == "Started."
     assert status(event(5, "pause"), state="paused") == "Paused."
-    assert status(*STOPPED, just="Started.") == "Started.  Stopped on request."
+    assert status(*STOPPED, just="Started.") == "Started.  Stopped on request: exited by itself after SIGTERM."
     # That the log was not looked at is no reason to say that nothing was found in it.
     assert status(died(20, 3), code=3) == "Failed with exit code 3."
 
@@ -499,3 +527,46 @@ def test_how_the_run_a_restart_ended_did_so(happened, expected):
 )
 def test_the_events_are_read_only_where_they_would_say_more(document, needed):
     assert diagnosis.needs_past(document) is needed
+
+
+def test_a_failure_with_no_error_logged_gives_its_last_line():
+    state = {"StartedAt": "1970-01-01T00:00:10Z"}
+
+    def last(at, text):
+        return found(died(20, 3), code=3, last_line=(datetime.fromtimestamp(at, UTC), text), State=state)[1]
+
+    assert last(15, "loading rules") == 'Last line logged: "loading rules".'
+    # What an earlier run wrote says nothing about this one.
+    assert last(5, "loading rules") == "Cause not found: that run logged nothing."
+
+
+def test_one_killed_by_no_request_is_not_left_without_a_cause():
+    [why, _] = found(died(20, 137), code=137)
+    assert why.startswith("Failed with exit code 137 (usually SIGKILL).  Nobody asked Docker to stop it;")
+    # Somebody did ask, or Docker noted the reason.
+    assert "Nobody" not in found(killed(19.5, 9), died(20, 137), code=137)[0]
+    assert "Nobody" not in found(event(19.5, "oom"), died(20, 137), code=137)[0]
+
+
+def test_when_a_container_was_last_signalled():
+    assert diagnosis.last_signalled([killed(5, 1), killed(20.25, 1)]) == datetime.fromtimestamp(20.25, UTC)
+    assert diagnosis.last_signalled([]) is None
+
+
+def test_an_end_docker_is_about_to_tell_of_is_known_to_be_missing():
+    state = {"Status": "exited", "StartedAt": "1970-01-01T00:00:10Z", "FinishedAt": "1970-01-01T00:00:20Z"}
+    now = datetime.fromtimestamp(20.1, UTC)
+
+    def lacks(*events, at: datetime | None = now, **more):
+        return diagnosis.lacks_its_end({"State": state | more}, list(events), at)
+
+    assert lacks()
+    assert lacks(*MADE)
+    # The end of the run before is not this one's.
+    assert lacks(*MADE, died(9, 1), event(10, "start"))
+    assert not lacks(*MADE, died(20, 1))
+    # Long over, not over, or not known.
+    assert not lacks(at=datetime.fromtimestamp(60, UTC))
+    assert not lacks(Status="running")
+    assert not lacks(FinishedAt="0001-01-01T00:00:00Z")
+    assert not lacks(at=None)

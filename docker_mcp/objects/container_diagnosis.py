@@ -10,7 +10,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
-from docker_mcp._words import moment, written
+from docker_mcp._words import lasting, moment, written
 from docker_mcp.backend._record import Done
 from docker_mcp.objects.containers import Container, ContainerEvent, Usage
 
@@ -25,6 +25,8 @@ _SIGNALS = {1: "HUP", 2: "INT", 3: "QUIT", 4: "ILL", 6: "ABRT", 7: "BUS", 8: "FP
 _SIGNALS |= {12: "USR2", 13: "PIPE", 14: "ALRM", 15: "TERM", 18: "CONT", 19: "STOP", 28: "WINCH"}
 _NUMBERS = {name: number for number, name in _SIGNALS.items()}
 _KILL, _TERM = 9, 15
+_KILLED = 128 + _KILL
+_JUST_NOW = timedelta(seconds=5)
 # How long after a signal an exit is put down to it, and after running out of memory.
 _SIGNAL_SECONDS = 10
 _OOM_SECONDS = 2
@@ -243,6 +245,14 @@ def _ignored(happening: Happening) -> str:
     return f"ignored {_signal_name(happening.signal)}, so killed after {happening.forced_after} s"
 
 
+def _how_it_went(happening: Happening) -> str:
+    # A SIGKILL leaves it no choice, and one signalled in a way its events do not tell of may have had none.
+    if happening.forced_after is not None:
+        return f": {_ignored(happening)}"
+    chose = happening.signal not in (None, _KILL)
+    return f": exited by itself after {_signal_name(happening.signal)}" if chose else ""
+
+
 def _how_it_stopped(happening: Happening) -> str:
     code = "" if happening.exit_code is None else f"exit code {happening.exit_code}"
     if happening.forced_after is None:
@@ -310,6 +320,7 @@ class Evidence:
         errors: the lines of its log that look like errors, with when each was written if that is known; None when the
             log was not looked at.
         log_lines: how many lines were read, or None when the log could not be.
+        last_line: the last of them, as `errors` has them, or None when there is none.
         usage: what it is using, when that was looked at.
     """
 
@@ -318,6 +329,7 @@ class Evidence:
     happened: list[Happening] | None
     errors: list[tuple[datetime | None, str]] | None = None
     log_lines: int | None = None
+    last_line: tuple[datetime | None, str] | None = None
     usage: Usage | None = None
 
 
@@ -335,6 +347,17 @@ def _quoted(text: str, most: int = _QUOTED) -> str:
     return f'"{text}"' if len(text) <= most else f'"{text[:most]}..."'
 
 
+def _after(document: dict[str, Any]) -> str:
+    # How long the run that failed lasted, which its age since then was taken for.
+    state = document.get("State") or {}
+    started, finished = moment(state.get("StartedAt")), moment(state.get("FinishedAt"))
+    if not (started and finished) or finished < started:
+        return ""
+    seconds = (finished - started).total_seconds()
+    long = lasting(seconds)
+    return f" after {seconds:.1f} s" if seconds < 60 else f" after {long[:1].lower()}{long[1:]}"
+
+
 def _why_down(evidence: Evidence, last: Happening | None) -> tuple[str, bool]:
     # Why it is not running, and whether that is a failure whose cause is still to be found.
     code = evidence.shown.get("exit_code")
@@ -347,15 +370,20 @@ def _why_down(evidence: Evidence, last: Happening | None) -> tuple[str, bool]:
     # That somebody asked for it is what tells it from a failure, which 137 is otherwise taken for.
     by = _BY_US if last.ours else " on request"
     if last.kind == "stop":
-        return f"Stopped{by}" + (f": {_ignored(last)}." if last.forced_after is not None else "."), False
+        return f"Stopped{by}{_how_it_went(last)}.", False
     if last.kind == "kill":
         return f"Killed{by} with {_signal_name(last.signal)}.", False
     if last.out_of_memory:
         limit = (evidence.shown.get("limits") or {}).get("memory")
-        return f"Failed: out of memory, {f'limit {limit}' if limit else 'with no limit of its own'}.", False
+        given = f"limit {limit}" if limit else "with no limit of its own"
+        return f"Failed{_after(evidence.document)}: out of memory, {given}.", False
     if last.exit_code == 0:
         return "Finished with exit code 0.", False
-    return f"Failed with exit code {code}{_meaning(code)}.", True
+    failed = f"Failed with exit code {code}{_meaning(code)}{_after(evidence.document)}."
+    if code == _KILLED:
+        # Docker does not always note that it was for memory, so that is offered and not said.
+        failed += "  Nobody asked Docker to stop it; the usual cause is too little memory."
+    return failed, True
 
 
 def _down(evidence: Evidence) -> tuple[list[str], bool]:
@@ -425,12 +453,12 @@ def _how_long(shown: Container) -> list[str]:
     return [f"Running for {since[:1].lower()}{since[1:]}." if since else "Running."]
 
 
-def _errors_since_it_started(evidence: Evidence, up: bool) -> list[str]:
+def _since_it_started(evidence: Evidence, up: bool, lines: list[tuple[datetime | None, str]]) -> list[str]:
     started = moment((evidence.document.get("State") or {}).get("StartedAt"))
     # The log keeps what earlier runs wrote, which says nothing about the last one.  One that failed may have written
     # its first lines before Docker noted that it had started.
     since = started and started - timedelta(seconds=0 if up else 1)
-    return [text for at, text in evidence.errors or [] if since is None or (at or since) >= since]
+    return [text for at, text in lines if since is None or (at or since) >= since]
 
 
 def _what_went_well(evidence: Evidence) -> list[str]:
@@ -449,7 +477,7 @@ def findings(evidence: Evidence, just: str = "") -> list[str]:
         list: a sentence or two each, most important first; never empty
     """
     up = evidence.shown.get("state") in ("running", "paused")
-    errors = _errors_since_it_started(evidence, up)
+    errors = _since_it_started(evidence, up, evidence.errors or [])
     last = [f"Last line logged like an error: {_quoted(errors[-1])}."] if errors else []
     if up:
         found = ([just] if just else _how_long(evidence.shown)) + _up(evidence) + last
@@ -460,10 +488,66 @@ def findings(evidence: Evidence, just: str = "") -> list[str]:
     down, unexplained = _down(evidence)
     found = ([just] if just else []) + down
     if unexplained and evidence.errors is not None:
-        lines = evidence.log_lines
-        log = "its log could not be read" if lines is None else "its log is empty" if not lines else ""
-        found += last or [f"Cause not found: {log or f'nothing like an error in the last {lines} lines logged'}."]
+        found += last or [_no_error_logged(evidence)]
     return found
+
+
+def _no_error_logged(evidence: Evidence) -> str:
+    if evidence.log_lines is None:
+        return "Cause not found: its log could not be read."
+    if evidence.last_line is None:
+        return "Cause not found: its log is empty."
+    # Whatever it wrote last is the best there is to go on, and may well say why in words not looked for.
+    written = _since_it_started(evidence, False, [evidence.last_line])
+    return f"Last line logged: {_quoted(written[0])}." if written else "Cause not found: that run logged nothing."
+
+
+def lacks_its_end(document: dict[str, Any], events: list[dict[str, Any]], read_at: datetime | None) -> bool:
+    """Whether a container has only just ended, and Docker's events do not say so yet.
+
+    Docker shows one as exited up to a tenth of a second before it has the event, or gives no events at all then.
+
+    Args:
+        document: its inspect document
+        events: Docker's events for it
+        read_at: when those were read, by the daemon's clock, or None when that is not known
+
+    Returns:
+        bool: False too for one that ended longer ago, whose events may simply be gone
+    """
+    state = document.get("State") or {}
+    started, finished = moment(state.get("StartedAt")), moment(state.get("FinishedAt"))
+    if state.get("Status") in ("running", "paused", "created") or not (started and finished and read_at):
+        return False
+    if read_at - finished > _JUST_NOW:
+        return False
+    return not any(each.ended is not None and each.ended >= started.timestamp() for each in history({}, events, []))
+
+
+def ended_with_its_own_code(document: dict[str, Any]) -> bool:
+    """Whether a stopped container gave an exit code of its own choosing, and not 0.
+
+    Args:
+        document: its inspect document
+
+    Returns:
+        bool: False where the code only says that it was killed, or ended on the signal that asked it to stop
+    """
+    code = (document.get("State") or {}).get("ExitCode") or 0
+    return code not in (0, _KILLED, 128 + _stop_signal(document))
+
+
+def last_signalled(events: list[dict[str, Any]]) -> datetime | None:
+    """When a container was last sent a signal, by the clock its log lines have too.
+
+    Args:
+        events: Docker's events for it
+
+    Returns:
+        datetime or None: when, or None when no event says so
+    """
+    sent = [each for each in history({}, events, []) if each.signal is not None]
+    return datetime.fromtimestamp(sent[-1].at, UTC) if sent else None
 
 
 def before_it_started_again(happened: list[Happening] | None) -> str:

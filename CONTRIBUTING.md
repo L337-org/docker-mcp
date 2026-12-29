@@ -28,7 +28,7 @@ The practical mental model for finding your way around:
 │   ├── _logs.py           # how every tool shows log lines (private)
 │   ├── _operations.py     # what each operation does to state, and the hosts that refuse it (private)
 │   ├── _output.py         # what a result looks like and how it is published (private)
-│   ├── _plans.py          # what a prune will remove, kept until it is told to (private)
+│   ├── _plans.py          # removing what a prune found, and the plan a dry run gives (private)
 │   ├── _rows.py           # the rows of a result: joined over hosts, searched and paged (private)
 │   ├── _together.py       # calls made at the same time, with a limit for each host (private)
 │   ├── _words.py          # how every tool writes sizes, times, ages, IDs and labels (private)

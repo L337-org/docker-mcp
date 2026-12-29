@@ -1,5 +1,6 @@
 """Every action of the `container_write` tool against a real daemon, and over SSH where a host is given to test with."""
 
+import re
 import time
 import uuid
 
@@ -7,6 +8,7 @@ import pytest
 
 from docker_mcp.backend.containers import container_inspect, container_list, container_remove, container_stop
 from docker_mcp.backend.images import image_remove
+from docker_mcp.backend.volumes import volume_remove
 from docker_mcp.server import _tool_registry
 from tests.integration.conftest import SSH_HOST
 
@@ -18,11 +20,11 @@ _US = " by `container_write`"
 _SAID = {
     "start": "Started, and still up a second later.",
     "restart": "Started, and still up a second later.",
-    "stop": f"Stopped{_US}.",
+    "stop": f"Stopped{_US}: exited by itself after SIGTERM.",
     "kill": f"Killed{_US} with SIGTERM.",
     "pause": f"Paused{_US}.",
     "unpause": "Running again.",
-    "remove": "Removed.",
+    "remove": "Removed.  It had no volumes.",
 }
 
 
@@ -98,6 +100,10 @@ def test_run_makes_what_was_asked_for(new, inspect):
     )
     assert (made["state"], made["restart_policy"]) == ("running", "on-failure:3")
     assert sorted(port.split("->")[1] for port in made["ports"]) == ["80/tcp", "81/udp"]
+    settings = made["settings"]
+    assert (settings["environment"], settings["working_dir"]) == (["LEVEL=debug"], "/usr")
+    assert (settings["mounts"], settings["limits"]["cpus"]) == (["/tmp:/host:ro"], 0.5)
+    assert settings["other_settings"]["Hostname"] == "box"
     document = inspect(made["name"])
     config, host_config = document["Config"], document["HostConfig"]
     assert "LEVEL=debug" in config["Env"]
@@ -112,7 +118,7 @@ def test_run_makes_what_was_asked_for(new, inspect):
 def test_one_that_does_not_stay_up_is_said_not_to(new, write):
     ended = new(_FAILS)
     assert (ended["state"], ended["exit_code"]) == ("exited", 4)
-    assert ended["status"].startswith("Started, but did not stay up.  Failed with exit code 4.")
+    assert ended["status"].startswith("Started, but did not stay up.  Failed with exit code 4 after ")
     assert ended["status"].endswith('Last line logged like an error: "FATAL no such file".')
     # Still up when first looked at, and not a second later.
     late = new(["sh", "-c", "sleep 0.6; exit 5"])
@@ -171,11 +177,85 @@ def test_a_diagnosis_knows_what_was_done_through_this_tool(new, write, ask, host
     assert findings[0].startswith(f"Stopped{us}: ignored SIGTERM, so killed after 0 s.")
 
 
+def test_a_signal_gives_what_it_made_the_container_log(new, write):
+    name = new(["sh", "-c", "trap 'echo reloaded' HUP; echo begun; while :; do sleep 0.1; done"])["name"]
+    found = write("kill", container=name, signal="HUP")
+    assert (found["lines"], found["status"]) == (["reloaded"], "Still running a second after the signal.")
+    found = write("kill", container=name, signal="WINCH")
+    assert found["status"] == "Still running a second after the signal.  Nothing logged since."
+
+
+def test_what_is_said_of_a_failure_that_logs_no_error(new, write, ask, host):
+    where = {} if host is None else {"host": host}
+
+    def findings(name):
+        return ask("container", action="diagnose", container=name, **where).structured_content["findings"]
+
+    failed = new(["sh", "-c", "echo loading rules; exit 4"])
+    why, last = findings(failed["name"])
+    assert re.fullmatch(r"Failed with exit code 4 after \d\.\d s\.", why)
+    assert last == 'Last line logged: "loading rules".'
+    # Ended by a SIGKILL that Docker neither sent nor was told of.
+    killed = new(["sh", "-c", "echo begun; sleep 0.1; kill -9 $$; exit 137"])
+    [why, last] = findings(killed["name"])
+    assert "Nobody asked Docker to stop it; the usual cause is too little memory." in why
+    assert last == 'Last line logged: "begun".'
+
+
+def test_settings_that_are_not_the_default_are_shown(new, ask, host):
+    where = {} if host is None else {"host": host}
+    more = {"cap_add": ["NET_ADMIN"], "read_only": True, "hostname": "elsewhere"}
+    names = [new(_WAITS)["name"], new(_WAITS, extra_kwargs=more)["name"]]
+    plain, other = (
+        ask("container", action="inspect", container=name, **where).structured_content["container"] for name in names
+    )
+    assert "other_settings" not in plain
+    # Docker 28 and later write a capability with its prefix.
+    [capability] = other["other_settings"].pop("CapAdd")
+    assert capability.removeprefix("CAP_") == "NET_ADMIN"
+    assert other["other_settings"] == {"ReadonlyRootfs": True, "Hostname": "elsewhere"}
+
+
+def test_a_setting_docker_ignores_is_said_to_be(new):
+    # No Docker on control groups v2, which every one these run on is, can do this.
+    ignored = {"oom_kill_disable": True}
+    for action in ("create", "run"):
+        [warning] = new(_WAITS, action=action, mem_limit="64m", extra_kwargs=ignored)["warnings"]
+        assert "OomKillDisable" in warning
+    assert "warnings" not in new(_WAITS)
+
+
+def test_a_stop_that_ends_in_an_error_says_what_was_logged(new, write):
+    script = "echo started; trap 'echo could not save; exit 79' TERM; while :; do sleep 0.1; done"
+    name = new(["sh", "-c", script])["name"]
+    stopped = write("stop", container=name)
+    assert (stopped["exit_code"], stopped["lines"]) == (79, ["could not save"])
+
+
 def test_stop_kills_one_that_will_not_stop(new, write):
     name = new(["sh", "-c", "trap '' TERM; while :; do sleep 0.1; done"])["name"]
     assert write("stop", container=name, stop_timeout_seconds=0)["exit_code"] == 137
     assert write("restart", container=name)["state"] == "running"
     assert write("kill", container=name)["exit_code"] == 137
+
+
+def test_a_container_not_started_has_the_ports_it_will_have(new):
+    made = new(_WAITS, action="create", ports=["127.0.0.1:18080:80", "81/udp"])
+    assert made["ports"] == ["127.0.0.1:18080->80/tcp", "any->81/udp"]
+
+
+def test_removing_one_says_what_became_of_its_volumes(new, write, host):
+    named = f"docker-mcp-it-{uuid.uuid4().hex[:8]}"
+    unnamed = {"mounts": [{"Type": "volume", "Target": "/cache"}]}
+    names = [new(["true"], action="create", volumes=[f"{named}:/data"], extra_kwargs=unnamed)["name"] for _ in range(2)]
+    try:
+        kept = write("remove", container=names[0])["volumes_kept"]
+        assert (len(kept), named in kept) == (2, True)
+        volume_remove(next(name for name in kept if name != named), host=host)
+        found = write("remove", container=names[1], anonymous_volumes=True)
+        assert (found["volumes_kept"], len(found["volumes_removed"])) == ([named], 1)
+    finally:
+        volume_remove(named, host=host)
 
 
 def test_a_running_container_is_removed_only_by_force(new, write, refused):
@@ -236,6 +316,10 @@ def test_update_and_rename(new, write, refused, inspect):
     assert {key: changed["limits"][key] for key in ("memory", "cpus")} == {"memory": "128 MiB", "cpus": 0.5}
     assert changed["restart_policy"] == "unless-stopped"
     assert inspect(name)["HostConfig"]["RestartPolicy"]["Name"] == "unless-stopped"
+    # More than it had of memory and swap together, which Docker refuses by itself.
+    raised = write("update", container=name, mem_limit="512m")
+    assert (raised["limits"]["memory"], raised["limits"]["memory_and_swap"]) == ("512 MiB", "576 MiB")
+    assert "keep its 64 MiB of swap" in raised["status"]
     assert "docker-py does not" in refused("update", container=name, extra_kwargs={"colour": "red"})
     renamed = write("rename", container=name, name=f"{name}-new")
     assert (renamed["name"], renamed["renamed_from"]) == (f"{name}-new", name)
@@ -259,6 +343,7 @@ def test_prune_by_plan(new, write, run_id, host):
     running = new(_WAITS)["name"]
     planned = write("prune", label=run_id, dry_run=True)
     assert {container["name"] for container in planned["containers"]} == {going, busy, gone}
+    assert planned["left_alone"] == {running: "running"}
     write("start", container=busy)
     write("remove", container=gone)
     late = new(_FAILS)["name"]
@@ -272,7 +357,12 @@ def test_prune_by_plan(new, write, run_id, host):
 def test_prune_without_a_plan(new, write, run_id, host):
     names = {new(_FAILS)["name"], new(["true"], action="create")["name"]}
     running = new(_WAITS)
-    assert set(write("prune", label=run_id)["removed"]) == names
+    paused = new(_WAITS)["name"]
+    write("pause", container=paused)
+    done = write("prune", label=run_id)
+    assert set(done["removed"]) == names
+    assert done["left_alone"] == {running["name"]: "running", paused: "paused"}
+    write("remove", container=paused, force=True)
     assert [item["Id"][:12] for item in container_list({"label": [run_id]}, host=host)] == [running["id"]]
     assert write("prune", label=run_id)["removed"] == []
 

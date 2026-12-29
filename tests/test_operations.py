@@ -19,6 +19,7 @@ _NOT_OPERATIONS = {
     "containers.container_past": "part of what the `container` tool reads to diagnose one",
     "containers.container_prunable": "what a prune would remove, read before it removes any",
     "containers.container_wait": "part of running a container to its end",
+    "containers.volumes_left": "tells, of a container that was removed, which of its volumes were not",
     "docs.enabled_sections": "says which sections to offer",
     "docs.fetch_section": "fetches a documentation page, and reaches no daemon",
     "docs.section_url": "a lookup `fetch_section` uses",
