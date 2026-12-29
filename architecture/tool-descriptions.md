@@ -51,8 +51,9 @@ real docstring the discriminator must name an actually-registered sibling tool.)
 A description has two jobs of equal weight: it gets an agent to the right call, and it holds the server's rating on
 Glama, which sets it apart from other Docker servers.  Every session pays for it, so a fact is in it because an agent
 without it would choose or call the tool wrongly, or do harm nobody expected, or because the rating counts it.  Leave out
-what the name, the schema or the result already says: neither has a use for it.  Where in doubt, run the tasks in `scripts/measure-agents.py` and read what the agents did.  Where they keep using a tool in a way it was
-not made for, change the tool: a `prune` that gave a plan first was reworded, and they still listed everything before it.
+what the name, the schema or the result already says: neither has a use for it.  Where in doubt, run the tasks in
+`scripts/measure-agents.py` and read what the agents did.  Where they keep using a tool in a way it was not made for,
+change the tool and not its wording.
 
 This applies to **every description added or modified in a PR** (a ratchet: untouched ones are cleaned
 opportunistically, not churned):
@@ -80,16 +81,15 @@ opportunistically, not churned):
    operation no tool calls yet has a `Returns:` that names the shape and not just the type: the load-bearing keys of a
    computed result, or which document a full one is ("full inspect payload, as `docker inspect`").
 8. **Every claim is verified** against the live docker-py docs, the Engine API spec or a real daemon, as the Docker SDK
-   Policy says.  So is what a result says in words: "any other setting is the default" was false until it was tried on
-   containers with unusual settings.
+   Policy says.  So is what a result says in words, on objects with unusual settings too.
 
 The rating is worked out by a [published method](https://tdqs.dev/spec), on Glama's six-dimension Tool Definition Quality
-rubric (<https://glama.ai/mcp/servers/L337-org/docker-mcp/score>): Purpose Clarity 25%, Usage Guidelines 20%, Behavioral
-Transparency 20%, Parameter Semantics 15%, Conciseness & Structure 10%, Contextual Completeness 10%.  Those are Glama's
-own names, quoted verbatim.  Repeating what the schema or the annotations say earns nothing.  The worst tool makes up
-40% of what the tools score together, so one weak description costs the whole server.  Score a new or changed description
-before merging it: `uv run scripts/measure-definitions.py --against <branch>` does it by the same method, and says what
-lost each mark.
+rubric (<https://glama.ai/mcp/servers/L337-org/docker-mcp/score>): Purpose Clarity, Usage Guidelines, Behavioral
+Transparency, Parameter Semantics, Conciseness & Structure and Contextual Completeness, the ones that count for most
+first.  Those are Glama's own names, quoted verbatim.  Repeating what the schema or the annotations say earns nothing.
+The worst tool counts for more than its share, so one weak description costs the whole server.  Score a new or changed
+description before merging it: `uv run scripts/measure-definitions.py --against <branch>` does it by the same method, and
+says what lost each mark.
 
 **Division of labour across the three discovery layers.** For a lazy-loading client (e.g. Claude
 Code), tool schemas load on demand; what is always in context is only (1) the **tool names** and

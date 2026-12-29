@@ -25,8 +25,8 @@ What is reported:
 - reasons: why each mark of the checkout's was below 5
 - falls:   with `--against`, each tool whose average is lower than it was
 
-Marks vary: one wording has had 4.0 and 4.5 from the same model.  So compare averages, from one model,
-and do not read a difference inside that spread as a change.  Glama may use another model, so its figure
+Marks for one wording vary from run to run.  So compare averages, from one model, and do not read a
+difference inside the spread of the runs as a change.  Glama may use another model, so its figure
 will not be the same.
 
 With `--against`, a tool whose definition is the same on both sides is scored once.  To take up a newer
