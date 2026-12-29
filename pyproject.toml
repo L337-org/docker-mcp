@@ -196,4 +196,6 @@ dev = [
     "ruff>=0.15.12",
     "pydoclint>=0.9.1",
     "pre-commit>=4.6.0",
+    # Glama's scorer of tool definitions, exact because a new version may mark the same definition differently.
+    "tdqs==0.1.0",
 ]

@@ -396,6 +396,7 @@ dev = [
     { name = "pyright" },
     { name = "pytest" },
     { name = "ruff" },
+    { name = "tdqs" },
 ]
 
 [package.metadata]
@@ -418,6 +419,7 @@ dev = [
     { name = "pyright", specifier = ">=1.1.409" },
     { name = "pytest", specifier = ">=9.0.3" },
     { name = "ruff", specifier = ">=0.15.12" },
+    { name = "tdqs", specifier = "==0.1.0" },
 ]
 
 [[package]]
@@ -1106,6 +1108,22 @@ dependencies = [
 sdist = { url = "https://files.pythonhosted.org/packages/48/bb/3d8757f21e9a53d9035c9eb039a777047139a16bfdbedfc7a58241c3d914/starlette-1.10.0.tar.gz", hash = "sha256:b8399098d4c1e3522734f7235dc79b1fc967f96cf139c81e0fa30479e0685f9b", size = 2734356, upload-time = "2026-10-24T15:04:12.342Z" }
 wheels = [
     { url = "https://files.pythonhosted.org/packages/88/2e/947cfe02def9371c07cd5bf5b6b61c829e9aecb9904db02a66cfafbc1eec/starlette-1.10.0-py3-none-any.whl", hash = "sha256:478c0ab3b4ced6e82719849c118fa406f0278a3499c1a898cd15cd31bdc38ce4", size = 80571, upload-time = "2026-10-24T15:04:10.371Z" },
+]
+
+[[package]]
+name = "tdqs"
+version = "0.1.0"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "anyio" },
+    { name = "httpx" },
+    { name = "mcp" },
+    { name = "pydantic" },
+    { name = "typing-extensions" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/02/ce/9028524d8a59626f705220431447cd5c221e1305015e9d648176f2f1f001/tdqs-0.1.0.tar.gz", hash = "sha256:d20b6bf8c49c4e05b43b5ed2fbd5d2ae1fd2eee2dbc3b61dada57d31c8262f15", size = 50296, upload-time = "2026-09-03T01:17:41.693Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/23/64/abc0726a3f7da232125ea5add3e2ee19e1bb7c8d23143e80d7ff43fe4f60/tdqs-0.1.0-py3-none-any.whl", hash = "sha256:7acdd5dc2edfe892b647d1f9f64caf672c2c4e9836ed2849ebbd59725dc91f11", size = 72039, upload-time = "2026-09-03T01:17:40.273Z" },
 ]
 
 [[package]]

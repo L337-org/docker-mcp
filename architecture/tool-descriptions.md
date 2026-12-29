@@ -89,7 +89,7 @@ Transparency, Parameter Semantics, Conciseness & Structure and Contextual Comple
 first.  Those are Glama's own names, quoted verbatim.  Repeating what the schema or the annotations say earns nothing.
 The worst tool counts for more than its share, so one weak description costs the whole server.  Score a new or changed
 description before merging it: `uv run scripts/measure-definitions.py --against <branch>` does it by the same method, and
-says what lost each mark.
+says what lost each mark.  A unit test runs the part of it that needs no model.
 
 **Division of labour across the three discovery layers.** For a lazy-loading client (e.g. Claude
 Code), tool schemas load on demand; what is always in context is only (1) the **tool names** and

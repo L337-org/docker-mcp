@@ -1,8 +1,4 @@
-#!/usr/bin/env -S uv run --script
-# /// script
-# requires-python = ">=3.14"
-# dependencies = ["tdqs==0.1.0"]
-# ///
+#!/usr/bin/env -S uv run
 """Score the tools' definitions as Glama does for the rating this project shows, on your own Claude login.
 
     uv run scripts/measure-definitions.py                            # every tool in the checkout
@@ -19,7 +15,7 @@ ANTHROPIC_AUTH_TOKEN are not passed on, so a key in the shell is never charged b
 
 What is reported:
 
-- notes:   what `tdqs lint` finds, with no model
+- notes:   what `tdqs lint` finds, with no model; a unit test fails on any
 - scores:  for each tool, out of 5, the average of the runs with the lowest and highest; A is 3.5 or more
 - server:  with every tool scored, all of them together, and how well they work as a set
 - reasons: why each mark of the checkout's was below 5
@@ -30,7 +26,7 @@ difference inside the spread of the runs as a change.  Glama may use another mod
 will not be the same.
 
 With `--against`, a tool whose definition is the same on both sides is scored once.  To take up a newer
-version of the method, change the version of `tdqs` above, and score both sides again.
+version of the method, change the version of `tdqs` in `pyproject.toml`, and score both sides again.
 """
 
 import argparse
@@ -47,6 +43,8 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
+
+import tdqs
 
 _REPO = Path(__file__).resolve().parent.parent
 _CHECKOUT = "checkout"
@@ -300,8 +298,6 @@ def _measure(
     Returns:
         tuple: the tools' scores, the sets' scores, and the calls that failed
     """
-    import tdqs  # noqa: PLC0415  (only this script's own environment has it, and the unit tests have not)
-
     made: dict[tuple[str, int], str] = {}  # which version a definition was first seen in, and scored for
     planned: list[tuple[str, str, int, Callable[[], Any]]] = []
     hashes = {
@@ -379,8 +375,6 @@ def _measure(
 
 def main() -> None:
     """Read the definitions, have them scored, and print the report."""
-    import tdqs  # noqa: PLC0415  (only this script's own environment has it, and the unit tests have not)
-
     parser = argparse.ArgumentParser(description=(__doc__ or "").split("\n\n", 1)[0])
     parser.add_argument("--tool", action="append", help="a tool to score; repeat for more; default: all, and the set")
     parser.add_argument("--against", metavar="REF", help="a branch, tag or commit to score as well")

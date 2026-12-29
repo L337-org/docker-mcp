@@ -1,7 +1,6 @@
 """Unit tests for scripts/measure-definitions.py: how the model is asked, and what the report makes of the answers.
 
-The script has `tdqs` in an environment of its own, so `_Method` stands in for it here.  The real one, and the
-model, are checked by running the script.
+`_Method` stands in for `tdqs`, whose marks come from a model.  The two together are checked by running the script.
 """
 
 import importlib.util
@@ -144,7 +143,7 @@ class _Method:
 @pytest.fixture
 def method(monkeypatch):
     stand_in = _Method()
-    monkeypatch.setitem(sys.modules, "tdqs", stand_in)
+    monkeypatch.setattr(script, "tdqs", stand_in)
     return stand_in
 
 

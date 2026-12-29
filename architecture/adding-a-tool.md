@@ -106,7 +106,8 @@ of that works, change the shared module, once.
    refused, repeated or not needed, or an answer unsure of something the result could have said, is a reason to change
    the tool.  A run uses model time, so an assistant asks before making one.
 12. **Its rating**: `uv run scripts/measure-definitions.py --against <branch>` scores its definition as Glama will, and
-   the tools as a set.  Read why each mark was lost.  This uses model time too, so an assistant asks first.
+   the tools as a set.  Read why each mark was lost.  What needs no model, such as too few parameters described, fails
+   `tests/test_tool_contract.py`.  This uses model time too, so an assistant asks first.
 13. **`README.md`**, if what an agent can do has changed.
 
 ## Names that mean the same on every tool
