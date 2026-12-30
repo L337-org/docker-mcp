@@ -326,7 +326,7 @@ def test_a_hard_link_leaves_the_file_it_shares_as_it_was(expand):
     assert (stat.S_IMODE(found[0].st_mode), found[0].st_mtime) == (0o755, 1_700_000_000)
 
 
-def test_a_hard_link_the_disk_cannot_have_is_said_to_be_left_out(expand, monkeypatch):
+def test_a_hard_link_that_cannot_be_made_is_said_to_be_left_out(expand, monkeypatch):
     def unsupported(*args, **kwargs):
         raise OSError(errno.ENOTSUP, "Operation not supported")
 
@@ -334,7 +334,7 @@ def test_a_hard_link_the_disk_cannot_have_is_said_to_be_left_out(expand, monkeyp
     into, found = expand(tar(("bin", *DIR), ("bin/perl", "#!"), ("bin/perl5", HARD, "bin/perl")), "/usr/bin")
     assert written(into) == {"perl": "#!"}
     assert (found.files, found.written) == (1, ["perl"])
-    assert found.left_out == ["perl5, the same file as perl, as this disk has no hard links"]
+    assert found.left_out == ["perl5, the same file as perl, which could not be linked to"]
 
 
 @pytest.mark.parametrize("path", ["nginx/nginx.conf", "nginx/link", "nginx/hard", "nginx.conf"])

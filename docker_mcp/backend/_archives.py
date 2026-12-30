@@ -793,9 +793,9 @@ def expand(
             raise ToolInputError(f"{exc}, which is not safe to expand, so nothing was. {_WITHOUT}") from exc
     for member in members:
         if member.islnk() and not os.path.lexists(into / member.name):
-            # Not every disk has hard links, and `tarfile` says nothing of one it could not make.
+            # `tarfile` says nothing of a link it could not make, as on a disk that has no hard links.
             skipped.append(member)
-            part.leave_out(f"{member.name}, the same file as {member.linkname}, as this disk has no hard links")
+            part.leave_out(f"{member.name}, the same file as {member.linkname}, which could not be linked to")
     not_written = {member.name for member in skipped}
     written = [member.name for member in members if not member.isdir() and member.name not in not_written]
     size = sum(member.size for member in members if member.isreg())
