@@ -226,6 +226,8 @@ CI (`.github/workflows/premerge.yaml`) runs on every pull request and push to `m
 - `pydoclint` - every docstring agrees with its signature; run `uv run pydoclint docker_mcp` locally.
 - CI installs with `uv sync --locked`, which **fails** if `uv.lock` disagrees with `pyproject.toml` rather than silently re-locking. If you change a dependency, run `uv lock` and commit the updated lockfile alongside `pyproject.toml`.
 
+Not required: `Check tool definitions` - what the rating on Glama takes marks off for without a model; run `uv run scripts/measure-definitions.py --lint` locally. It uses the newest release of Glama's method, so it can fail with nothing wrong in your change.
+
 `AGENTS.md` is the single instruction file, so there is no documentation pair to keep in step and
 no mirror check. A rule belongs in it, or in the `architecture/` file that owns the detail.
 

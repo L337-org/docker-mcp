@@ -1,13 +1,16 @@
 #!/usr/bin/env -S uv run --script
 # /// script
 # requires-python = ">=3.14"
-# dependencies = ["tdqs==0.1.0"]
+# dependencies = ["tdqs"]
+# [tool.uv]
+# upgrade = true
 # ///
 """Score the tools' definitions as Glama does for the rating this project shows, on your own Claude login.
 
     uv run scripts/measure-definitions.py                            # every tool in the checkout
     uv run scripts/measure-definitions.py --tool container           # one tool
     uv run scripts/measure-definitions.py --against release/3.0.0    # also as they are on a branch, tag or commit
+    uv run scripts/measure-definitions.py --lint                     # only what needs no model, as CI does
 
 A definition is what a client is sent: the name, title, description, schemas and annotations.  The method,
 https://tdqs.dev/spec, is Glama's, and so are the prompts, the arithmetic and the notes that need no model:
@@ -15,7 +18,12 @@ all come from its `tdqs` package.  Only the model is another, a headless Claude 
 
 IT USES MODEL TIME.  Claude Code runs on whatever `claude` is signed in to; ANTHROPIC_API_KEY and
 ANTHROPIC_AUTH_TOKEN are not passed on, so a key in the shell is never charged by accident.
-`--budget` caps each call, at list price.  It is a report, not a CI gate.
+`--budget` caps each call, at list price.  The scores are a report, not a CI gate.  `--lint` calls no model, and
+fails if a definition would lose marks whatever a model made of it.
+
+`tdqs` is in this script's own environment and not among the project's development dependencies, since it would
+hold the `mcp` the server is built and tested with to the versions it works with itself.  It is the newest there
+is at each run, and not pinned, so that this marks as Glama does now.
 
 What is reported:
 
@@ -29,8 +37,8 @@ Marks for one wording vary from run to run.  So compare averages, from one model
 difference inside the spread of the runs as a change.  Glama may use another model, so its figure
 will not be the same.
 
-With `--against`, a tool whose definition is the same on both sides is scored once.  To take up a newer
-version of the method, change the version of `tdqs` above, and score both sides again.
+With `--against`, a tool whose definition is the same on both sides is scored once.  Score both sides in one
+run, as the method may have changed since an earlier one: the first line says which it was.
 """
 
 import argparse
@@ -42,15 +50,17 @@ import statistics
 import subprocess
 import tarfile
 import tempfile
-from collections.abc import Callable, Iterable, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass, field
+from importlib import metadata
 from pathlib import Path
 from typing import Any
 
 _REPO = Path(__file__).resolve().parent.parent
 _CHECKOUT = "checkout"
 _TOP = 5
+_DESCRIBED = 80  # the percentage of its parameters a tool must have more than described
 _NOT_PASSED_ON = ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN")
 # What a client is sent for `tools/list`.
 _LIST = """
@@ -173,6 +183,38 @@ class Claude:
         return answer["result"]
 
 
+# --- what needs no model ---------------------------------------------------------------------------
+
+
+def _notes(tools: Sequence[Any], wanted: Sequence[str]) -> tuple[list[str], list[str]]:
+    """What `tdqs lint` finds: what loses marks, and what only a model could tell.
+
+    Args:
+        tools: the tools, as `tdqs` reads them
+        wanted: the tools to look at, or none for all
+
+    Returns:
+        tuple: a line for each, of the two kinds
+    """
+    import tdqs  # noqa: PLC0415  (only this script's own environment has it, and the unit tests have not)
+
+    report = tdqs.lint_server(server_name="docker-mcp-server", tools=tools)
+    costly, unsure = [], []
+    for note in report.findings:
+        if not wanted or note.tool in wanted:
+            # That a cheaper tool may be chosen instead is reported beside the score, and is not part of it.
+            (unsure if note.rule == "shadow-candidate" else costly).append(f"- {note.message}")
+    # The lint is content with exactly this many, and the marks are not.
+    costly += [
+        f"- {tool.name}: {_DESCRIBED}% of its parameters have a schema description, and it takes more than that."
+        for tool in report.tools
+        if (not wanted or tool.name in wanted)
+        and tool.context_signals.param_count
+        and tool.context_signals.schema_description_coverage == _DESCRIBED
+    ]
+    return costly, unsure
+
+
 # --- the scores ------------------------------------------------------------------------------------
 
 
@@ -286,7 +328,7 @@ def _report(notes: list[str], scores: list[Score], sets: list[Score], failures: 
 
 
 def _measure(
-    versions: dict[str, Sequence[Any]], wanted: list[str], runs: int, jobs: int, claude: Claude
+    versions: Mapping[str, Sequence[Any]], wanted: list[str], runs: int, jobs: int, claude: Claude
 ) -> tuple[list[Score], list[Score], list[str]]:
     """Score the tools wanted, and with none named, each version's as a set.
 
@@ -384,6 +426,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=(__doc__ or "").split("\n\n", 1)[0])
     parser.add_argument("--tool", action="append", help="a tool to score; repeat for more; default: all, and the set")
     parser.add_argument("--against", metavar="REF", help="a branch, tag or commit to score as well")
+    parser.add_argument("--lint", action="store_true", help="only what needs no model; fails if marks would be lost")
     parser.add_argument("--runs", type=int, default=3, help="how many times to score each")
     parser.add_argument("--model", default="claude-haiku-5-5")
     parser.add_argument("--budget", type=float, default=0.05, help="most one call may cost, in dollars at list price")
@@ -391,6 +434,11 @@ def main() -> None:
     options = parser.parse_args()
     if min(options.runs, options.jobs) < 1:
         parser.error("--runs and --jobs must be at least 1")
+    if options.lint and options.against:
+        parser.error("--lint looks at the checkout only, so it cannot be used with --against")
+    # Said before anything can fail, as a newer one may be why it did.
+    method = {"tdqs": metadata.version("tdqs"), "method": tdqs.SPEC_VERSION}
+    print(f"tdqs {method['tdqs']}, version {method['method']} of the method", flush=True)
     listed = {_CHECKOUT: _definitions(_REPO, _CHECKOUT)}
     if options.against:
         listed = {options.against: _definitions_at(options.against)} | listed
@@ -398,13 +446,18 @@ def main() -> None:
     wanted = options.tool or []
     if unknown := set(wanted) - {tool.name for tool in versions[_CHECKOUT]}:
         parser.error(f"the checkout has no tool {', '.join(map(repr, sorted(unknown)))}")
-    found = tdqs.lint_server(server_name="docker-mcp-server", tools=versions[_CHECKOUT]).findings
-    notes = [f"- {note.message}" for note in found if not wanted or note.tool in wanted]
+    costly, unsure = _notes(versions[_CHECKOUT], wanted)
+    notes = costly + unsure
+    if options.lint:
+        print("\n".join([f"{len(wanted or versions[_CHECKOUT])} tools, {len(notes)} notes", *notes]), flush=True)
+        if costly:
+            raise SystemExit(f"{len(costly)} of these would lose marks whatever a model made of the definition")
+        return
     out = Path(tempfile.mkdtemp(prefix="measure-definitions-")) / "results.json"
     with tempfile.TemporaryDirectory() as empty:
         claude = Claude(options.model, options.budget, empty)
         scores, sets, failures = _measure(versions, wanted, options.runs, options.jobs, claude)
-    results = {"model": options.model, "method": tdqs.SPEC_VERSION, "definitions": listed}
+    results = {"model": options.model, **method, "definitions": listed}
     out.write_text(json.dumps(results | {"scores": [asdict(s) for s in [*scores, *sets]]}, indent=2), encoding="utf-8")
     print(f"\n{_report(notes, scores, sets, failures, options.against)}")
     print(f"\n{len(claude.costs)} calls, ${sum(claude.costs):.3f} at list price.  Every answer: {out}")
