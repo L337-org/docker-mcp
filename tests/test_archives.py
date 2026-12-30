@@ -1,8 +1,10 @@
 """Looking inside an archive and expanding one, when nothing in it can be trusted."""
 
+import errno
 import gzip
 import io
 import os
+import stat
 import sys
 import tarfile
 
@@ -308,6 +310,31 @@ def test_one_folder_of_it_can_be_expanded(expand, path):
     # What it shared with is not there, so there is one more file, and not two.
     assert found.left_out == ["up -> ../nginx.conf"] and found.size == 10 + 19
     assert (into / "hard").stat().st_ino == (into / "again").stat().st_ino
+
+
+def test_a_hard_link_leaves_the_file_it_shares_as_it_was(expand):
+    archive = tar(("bin", *DIR), ("bin/perl", "#!"), ("bin/perl5", HARD, "bin/perl"))
+    given = io.BytesIO()
+    with tarfile.open(fileobj=archive) as plain, tarfile.open(fileobj=given, mode="w") as made:
+        for entry in plain:
+            data = plain.extractfile(entry) if entry.isreg() else None
+            made.addfile(entry.replace(mode=0o755, mtime=1_700_000_000, deep=False), data)
+    given.seek(0)
+    into, _ = expand(given, "/usr/bin")
+    found = [(into / name).stat() for name in ("perl", "perl5")]
+    assert found[0].st_ino == found[1].st_ino
+    assert (stat.S_IMODE(found[0].st_mode), found[0].st_mtime) == (0o755, 1_700_000_000)
+
+
+def test_a_hard_link_the_disk_cannot_have_is_said_to_be_left_out(expand, monkeypatch):
+    def unsupported(*args, **kwargs):
+        raise OSError(errno.ENOTSUP, "Operation not supported")
+
+    monkeypatch.setattr(os, "link", unsupported)
+    into, found = expand(tar(("bin", *DIR), ("bin/perl", "#!"), ("bin/perl5", HARD, "bin/perl")), "/usr/bin")
+    assert written(into) == {"perl": "#!"}
+    assert (found.files, found.written) == (1, ["perl"])
+    assert found.left_out == ["perl5, the same file as perl, as this disk has no hard links"]
 
 
 @pytest.mark.parametrize("path", ["nginx/nginx.conf", "nginx/link", "nginx/hard", "nginx.conf"])

@@ -570,7 +570,7 @@ def _advertise(tool: Tool, domain: str) -> Any:
     call.__name__ = tool.name
     # What the SDK builds the input and output schemas from.
     setattr(call, "__signature__", tool.signature.replace(return_annotation=published(tool)))  # noqa: B010
-    mcp.tool(name=tool.name, description=tool.description, annotations=_annotations_for(tool))(call)
+    mcp.tool(name=tool.name, description=tool.described(DISABLED_DOMAINS), annotations=_annotations_for(tool))(call)
     registered = mcp._tool_manager.get_tool(tool.name)
     assert registered is not None  # noqa: S101 - the line above registered it
     _slim_schema(registered.parameters)

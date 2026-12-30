@@ -197,6 +197,16 @@ def test_an_expanded_folder_can_be_mounted(host, call, named, source, shared_fol
     assert ran["lines"] == ["conf", "current", "tool"]
 
 
+def test_a_program_with_two_names_still_runs_when_expanded(call, named, tmp_path):
+    script = "mkdir /srv/app && cd /srv/app && cp /bin/busybox tool && ln tool twin && touch -d @1700000000 tool"
+    name = named("twins")
+    call("container_write", "run", image=_IMAGE, command=["sh", "-c", script], name=name, wait=True)
+    call("container_write", "download", container=name, path="/srv/app", extract=True, dest_dir=str(tmp_path))
+    tool, twin = ((tmp_path / "app" / each).stat() for each in ("tool", "twin"))
+    assert tool.st_ino == twin.st_ino and os.access(tmp_path / "app" / "tool", os.X_OK)
+    assert tool.st_mtime == 1_700_000_000
+
+
 def test_a_whole_container_is_expanded_and_copied(call, source, tmp_path):
     ref = call("container_write", "export", container=source)["file"]
     everything = tmp_path / "all"

@@ -532,6 +532,7 @@ register(
         target="container",
         not_found='Use action "list" for the containers there are.',
         to_change="To change one, use `container_write`.",
+        without={"files": {"  For files already saved from one, use `file`.": ""}},
     )
 )
 
@@ -1620,5 +1621,6 @@ register(
         },
         target="container",
         not_found='Use action "list" of `container` for the containers there are.',
+        without={"files": {", for the `file` tool to read": ""}},
     )
 )

@@ -769,8 +769,9 @@ class Storage:
         # Less than was set is half of the disk's free space, which raising the setting would not change.
         more = f"raise {LIMIT_VAR}" if limit == self._limit else "free some of the disk, half of which they may take"
         return ToolInputError(
-            f"{why} the {readable_size(limit)} there is for temporary files, so nothing was saved. Give a "
-            f"`dest_dir` to keep it elsewhere, delete temporary files, or have the user {more}."
+            f"{why} the {readable_size(limit)} there is for temporary files, so nothing was saved. Save less of it, "
+            f"give a `dest_dir` without `extract` to keep it elsewhere as a tar, delete temporary files, or have the "
+            f"user {more}."
         )
 
     def _committed(  # noqa: DOC503 - anything else is raised again as it is

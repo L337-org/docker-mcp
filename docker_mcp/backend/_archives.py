@@ -8,6 +8,7 @@ another's is changed.  Whoever asked is told of both.
 """
 
 import hashlib
+import os
 import posixpath
 import stat
 import tarfile
@@ -693,8 +694,9 @@ class _Part:
                     within = self._from_top(shares) if _is_in(shares, self._top) else None
                     # One that shares with a file not expanded is a file itself, and any more share with that.
                     if (first := self._name_of(within) if within else copied.setdefault(shares, name)) != name:
-                        hard.append(tarfile.TarInfo(name))
-                        hard[-1].type, hard[-1].linkname = tarfile.LNKTYPE, first
+                        # Extracting a link sets the mode and time of the file it shares, so it has that file's.
+                        hard.append(entry.replace(name=name, linkname=first, deep=False))
+                        hard[-1].type, hard[-1].size = tarfile.LNKTYPE, 0
                         continue
             if entry.isreg():
                 files.append(entry.replace(name=name, deep=False))
@@ -789,6 +791,11 @@ def expand(
             tar.extractall(into, members=members, filter=checked)  # noqa: S202 - `data_filter`, as `checked` has it
         except tarfile.FilterError as exc:
             raise ToolInputError(f"{exc}, which is not safe to expand, so nothing was. {_WITHOUT}") from exc
+    for member in members:
+        if member.islnk() and not os.path.lexists(into / member.name):
+            # Not every disk has hard links, and `tarfile` says nothing of one it could not make.
+            skipped.append(member)
+            part.leave_out(f"{member.name}, the same file as {member.linkname}, as this disk has no hard links")
     not_written = {member.name for member in skipped}
     written = [member.name for member in members if not member.isdir() and member.name not in not_written]
     size = sum(member.size for member in members if member.isreg())

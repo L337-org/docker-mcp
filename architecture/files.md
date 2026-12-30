@@ -8,10 +8,10 @@ Docker.  What a user can do with them is in the README, under "Files the server 
 - **A tool never returns a file's contents to pass them on.** It saves the file and returns a reference: `f` and eight
   hex digits.  Only text read on purpose reaches the agent.
 - **Looking saves nothing.**  `read` and `contents` of `container` take what they need from the archive as Docker sends
-  it, and stop.  Agents asked about a stopped container loaded only the tools that read, and gave up when the only way
-  was to save a copy first.  Docker keeps every other call about a container waiting while it sends an archive of
+  it, and stop.  An agent asked about a stopped container may load only the tools that read, and gives up if the only
+  way is to save a copy first.  Docker keeps every other call about a container waiting while it sends an archive of
   it, a stop among them, so they stop after ten seconds.  Docker Desktop, unlike Docker on Linux, reads on to the end
-  even then: after the start of a 1.5 GB file was read, an inspect waited 16 seconds.  Nothing here can end that.
+  even then, so calls about a container wait after the start of a large file is read.  Nothing here can end that.
 - **The index is the only authority on what the server saved.**  A caller names a file by its reference or its exact
   path, and anything not in the index is refused, whatever is on disk.  A name never reaches the file system as a path.
 - **Kept or temporary is decided once**, by whether `dest_dir` was given.  A kept file is the user's: it never expires,
@@ -36,11 +36,11 @@ Docker.  What a user can do with them is in the README, under "Files the server 
   in it, which goes only in a folder that is new or empty: a number cannot keep loose files apart from what is there.
   They are moved into that folder one by one, not the folder replaced, since it may be mounted or somebody's working
   folder.
-- **`extract` leaves no archive**, unless expanding it failed.  Agents never used the one it left, and did not always say
-  that a copy of a file with a password in it was still there.
-- **`keep` moves an archive, and does not copy it.**  It was `copy`, and left the temporary one: four of six agents then
-  deleted that, and the other two left it without a word.  So the reference now leads to the kept one.
-- **An upload is checked by reading it back** (`_uploads.py`), by SHA-256.  Agents looked for themselves until it was.
+- **`extract` leaves no archive**, unless expanding it failed.  An agent does not use the one it would leave, and may not
+  say that a copy of a file with a password in it is still there.
+- **`keep` moves an archive, and does not copy it.**  A copy would leave the temporary one, to be deleted with
+  another call or left without a word.  So the reference leads to the kept one from then on.
+- **An upload is checked by reading it back** (`_uploads.py`), by SHA-256.  An agent that is not told looks for itself.
   What cannot be told, for want of time or for a link on the way, is said not to be checked, never to be wrong.
 - **What leaves the storage is what arrived in it.**  The index has the SHA-256 of an archive as Docker sent it, taken
   before it is compressed or written, and all of it is read and compared before it is uploaded, expanded or kept.  A
@@ -86,7 +86,7 @@ Every server run by one user shares the folder, so each has to be right with ano
 - Going back in a compressed archive means reading it again from the start.  So files are expanded in the order they are
   in, and a file that hard links share is read once.
 - A disk that ignores case, as on macOS, writes `README` and `readme` to one file without a word.  Debian images have
-  several such pairs, and not all of them are the same file.
+  such pairs, and not all of them are the same file.
 
 ## Why not
 

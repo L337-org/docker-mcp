@@ -19,7 +19,7 @@ import inspect
 import re
 import textwrap
 from collections.abc import Callable, Collection, Iterable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from functools import cached_property
 from types import NoneType, UnionType
 from typing import Annotated, Any, Literal, Union, get_args, get_origin, get_type_hints
@@ -185,6 +185,7 @@ class Tool:
         target: the parameter naming the object acted on, for errors.
         not_found: what to do when Docker has no such object, added to that error.
         to_change: for a tool that only reads, which to use to change something; a read-only server leaves it out.
+        without: for each domain it names the tools of, what in its description does, and what to say if that is off.
     """
 
     name: str
@@ -194,6 +195,7 @@ class Tool:
     target: str = ""
     not_found: str = ""
     to_change: str = ""
+    without: Mapping[str, Mapping[str, str]] = field(default_factory=dict)
 
     def operation(self, name: str) -> str:
         """The name `docker_mcp/_operations.py` has an action's rules under.
@@ -249,6 +251,21 @@ class Tool:
             for name, action in self.actions.items()
         ]
         return "\n".join([f"{self.about}  {self.to_change}".rstrip(), "", *lines])
+
+    def described(self, off: Collection[str]) -> str:
+        """Its description, for a server with some domains off.
+
+        Args:
+            off: the domains
+
+        Returns:
+            str: the description, which names no tool of theirs
+        """
+        said = self.description
+        for domain in self.without.keys() & set(off):
+            for words, instead in self.without[domain].items():
+                said = said.replace(words, instead)
+        return said
 
     @cached_property
     def signature(self) -> inspect.Signature:  # noqa: DOC201 - an attribute

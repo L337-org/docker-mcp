@@ -172,20 +172,21 @@ def _unmapped_path_message(path: Path, *, for_write: bool, folder: bool = False)
             "write to",
             ("it would land in the container's ephemeral filesystem and be lost when the container exits"),
         )
+        instead = ""
     else:
         verb, consequence = "read from", "no such path is visible inside the container"
+        instead = " Where the tool takes `data`, a small payload can use that instead, which needs no mount."
     parent = path if folder else path.parent
     return (
         f"Cannot {verb} {path}: {consequence}. This docker-mcp-server is running in a container, so "
         f"host paths must be bind-mounted in. Add a mount for the directory to the `docker run` args "
         f"in your MCP client config - e.g. `-v {parent}:{parent}` (using the same path inside and out "
-        f"keeps host and container paths identical) - then retry. Where the tool takes `data`, a small payload can "
-        f"use that instead, which needs no mount."
+        f"keeps host and container paths identical) - then retry.{instead}"
     )
 
 
 def assert_host_writable(dest_path: str, *, folder: bool = False) -> None:
-    """Pre-flight guard for the `*_to_file` tools: refuse a destination that isn't on a host bind mount.
+    """Refuse a `dest_path` or `dest_dir` that is not on a host bind mount, before anything is written.
 
     A no-op outside a container. Inside one, a write to a non-mounted path silently lands in the
     container's overlay layer and vanishes on `--rm`, so we fail up front with mount instructions

@@ -26,7 +26,7 @@ from docker_mcp.redaction.disk import COMPRESSED
 
 logger = logging.getLogger(__name__)
 
-# How much of an archive is copied at a time.
+# How long to leave between looking for what has expired.
 _SWEEP_SECONDS = 60 * 60
 
 

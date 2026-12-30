@@ -246,6 +246,22 @@ def test_no_destructive_env_registers_exactly_the_non_destructive_tools():
 
 @pytest.mark.parametrize("switch", [None, "DOCKER_MCP_SERVER_READONLY=1", "DOCKER_MCP_SERVER_NO_DESTRUCTIVE=1"])
 def test_a_description_names_no_tool_that_is_left_out(switch):
+    described = _descriptions([switch] if switch else [])
+    named = {name for text in described.values() for name in _ALL_TOOLS if f"`{name}`" in text}
+    assert named <= described.keys()
+    assert ("container_write" in named) == (switch != "DOCKER_MCP_SERVER_READONLY=1")
+
+
+def test_a_description_names_no_tool_of_a_domain_that_is_off():
+    described = _descriptions(["DOCKER_MCP_SERVER_DISABLE=files"])
+    off = _names_by_domain("files")
+    assert off and not off & described.keys()
+    # What `download` gives is called `file` too, whether or not there is a tool of that name.
+    text = "\n".join(described.values()).replace("give a `file` to pass on", "")
+    assert [name for name in off if f"`{name}`" in text] == []
+
+
+def _descriptions(env_vars: list[str]) -> dict[str, str]:
     code = (
         "import json, docker_mcp\n"
         "from docker_mcp import server\n"
@@ -255,13 +271,10 @@ def test_a_description_names_no_tool_that_is_left_out(switch):
         [sys.executable, "-c", code],
         capture_output=True,
         text=True,
-        env=_env_with([switch] if switch else []),
+        env=_env_with(env_vars),
         check=True,
     )
-    described = json.loads(result.stdout)
-    named = {name for text in described.values() for name in _ALL_TOOLS if f"`{name}`" in text}
-    assert named <= described.keys()
-    assert ("container_write" in named) == (switch != "DOCKER_MCP_SERVER_READONLY=1")
+    return json.loads(result.stdout)
 
 
 def test_default_env_registers_all_tools():

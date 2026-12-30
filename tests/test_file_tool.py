@@ -157,6 +157,15 @@ def test_what_is_deleted_to_make_room_is_said(web, call, monkeypatch):
     assert second["deleted_for_room"] == [first["file"]]
 
 
+def test_one_too_large_to_extract_is_refused_with_what_would_work(web, call, refused, monkeypatch, tmp_path):
+    chosen = _storage.settings()
+    monkeypatch.setattr(_storage, "_settings", _storage.Settings(chosen.base, 10, 24.0))
+    given = {"container": "web", "path": "/etc", "dest_dir": str(tmp_path / "out")}
+    why = refused("container_write", "download", **given, extract=True)
+    assert "Save less of it, give a `dest_dir` without `extract`" in why
+    assert call("container_write", "download", **given)["status"] == "Kept."
+
+
 # --- reading in a container, with nothing saved ----------------------------------------------------------------
 
 APP = {
