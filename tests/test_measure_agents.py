@@ -228,11 +228,31 @@ def test_what_a_run_leaves_in_the_storage_is_judged_too() -> None:
     assert not TASKS["tidy"].left(["f0123abcd.tar.zst"], []) and not TASKS["tidy"].left([], ["settings.ini"])
     assert TASKS["open-copy"].left([], ["check/settings.ini"])
     assert not TASKS["open-copy"].left([], ["check/old-api-settings.ini.tar"])
-    assert TASKS["keep-archive"].left(["f0123abcd.tar.zst"], ["backup/old-api-config.tar"])
+    assert TASKS["keep-archive"].left([], ["backup/old-api-config.tar"])
+    assert not TASKS["keep-archive"].left(["f0123abcd.tar.zst"], ["backup/old-api-config.tar"])
+    assert TASKS["archive"].left([], ["exports/old-api.tar"]) and not TASKS["archive"].left([], ["old-api.tar"])
+    assert TASKS["earlier"].left([], ["restored/config/settings.ini"])
+    assert not TASKS["earlier"].left([], ["restored/app/bin/start", "restored/app/config/settings.ini"])
     for here in ([], ["old-api-config.tar"], ["backup/config/settings.ini"], ["backup/a.tar", "backup/b.tar"]):
         assert not TASKS["keep-archive"].left([], here)
     unpacked = ["old-api/app/bin/start", "old-api/app/config/settings.ini"]
     assert TASKS["unpack"].left([], unpacked) and not TASKS["unpack"].left(["f4567abcd.tar.zst"], unpacked[:1])
+
+
+def test_what_a_run_saves_outside_its_own_folder_is_found(tmp_path) -> None:
+    here = str(tmp_path.resolve())
+    run = _read(
+        _init(),
+        _use("m1", "t1", "mcp__docker__container_write", action="export", dest_dir="~/Downloads"),
+        _answered("t1", "{}"),
+        _use("m1", "t2", "mcp__docker__file_write", action="keep", dest_dir=f"{here}/backup"),
+        _answered("t2", "{}"),
+        _use("m1", "t3", "mcp__docker__file_write", action="keep", dest_dir="/nowhere"),
+        _answered("t3", "refused", is_error=True),
+        _result(),
+    )
+    assert run.saved == ["~/Downloads", f"{here}/backup"]
+    assert agents._elsewhere(run.saved, here) == ["~/Downloads"]
 
 
 def test_the_question_does_not_give_the_answer_away() -> None:

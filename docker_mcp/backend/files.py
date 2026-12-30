@@ -8,7 +8,7 @@ import functools
 import logging
 import threading
 import time
-from collections.abc import Callable, Generator, Iterable, Iterator
+from collections.abc import Callable, Generator, Iterable
 from contextlib import contextmanager
 from dataclasses import replace
 from pathlib import Path
@@ -27,7 +27,6 @@ from docker_mcp.redaction.disk import COMPRESSED
 logger = logging.getLogger(__name__)
 
 # How much of an archive is copied at a time.
-_CHUNK = 1024 * 1024
 _SWEEP_SECONDS = 60 * 60
 
 
@@ -76,10 +75,8 @@ def redacted[T](value: T, origin: Origin) -> T:
     return value if label is None else wire.REDACTOR.redact(value, label)
 
 
-def _with_archive[T](  # noqa: DOC503 - raised outside its handler, so as not to chain
-    file: str, use: Callable[[Storage, IO[bytes], Stored], T], *, whole: bool = False
-) -> T:
-    """Do something with a stored archive, its errors redacted, as they quote names that came from a container.
+def _with_archive[T](file: str, use: Callable[[Storage, IO[bytes], Stored], T], *, whole: bool = False) -> T:
+    """Do something with a stored archive, its errors redacted.
 
     Args:
         file: its reference or path
@@ -88,17 +85,36 @@ def _with_archive[T](  # noqa: DOC503 - raised outside its handler, so as not to
 
     Returns:
         T: what that returned
+    """
+    kept = storage()
+    found = kept.find(file)
+
+    def do() -> T:
+        with kept.opened(found, whole=whole) as (archive, stored):
+            return use(kept, archive, stored)
+
+    return _telling(found.origin, do)
+
+
+def _telling[T](  # noqa: DOC503 - raised outside its handler, so as not to chain
+    origin: Origin, do: Callable[[], T]
+) -> T:
+    """Do something, its errors redacted, as they quote names that came from a container.
+
+    Args:
+        origin: where the file it is done with came from
+        do: what to do
+
+    Returns:
+        T: what that returned
 
     Raises:
         DockerMcpError: of the type that was raised, its text redacted
     """
-    kept = storage()
-    stored = kept.find(file)
     try:
-        with kept.opened(stored, whole=whole) as (archive, stored):
-            return use(kept, archive, stored)
+        return do()
     except DockerMcpError as exc:
-        failure = type(exc)(redacted(str(exc), stored.origin))
+        failure = type(exc)(redacted(str(exc), origin))
     # Raised here so that the first one, with the same text unredacted, is not its context.
     raise failure
 
@@ -294,27 +310,20 @@ def file_expand(file: str, dest_dir: str, path: str | None = None) -> tuple[Stor
     return _with_archive(file, use, whole=True)
 
 
-def file_copy(file: str, dest_dir: str, *, overwrite: bool = False) -> Stored:
-    """Write a stored archive, as the tar it is, outside the storage.  The one it is copied from stays.
+def file_keep(file: str, dest_dir: str, *, overwrite: bool = False) -> Stored:
+    """Move a temporary archive outside the storage, as an ordinary tar, where it is kept.
 
     Args:
-        file: its reference or path
-        dest_dir: the folder to put it in
+        file: its reference
+        dest_dir: the folder to keep it in
         overwrite: whether to replace a file that is there
 
     Returns:
-        Stored: the copy, which is kept
+        Stored: the archive where it is now, by the same reference
     """
-
-    def use(kept: Storage, archive: IO[bytes], stored: Stored) -> Stored:
-        return kept.save_archive(_chunks(archive), stored.origin, _archives.count, dest_dir, overwrite=overwrite)
-
-    return _with_archive(file, use, whole=True)
-
-
-def _chunks(archive: IO[bytes]) -> Iterator[bytes]:
-    while chunk := archive.read(_CHUNK):
-        yield chunk
+    kept = storage()
+    stored = kept.find(file)
+    return _telling(stored.origin, lambda: kept.keep(stored, dest_dir, _archives.count, overwrite=overwrite))
 
 
 def file_delete(file: str) -> Stored:

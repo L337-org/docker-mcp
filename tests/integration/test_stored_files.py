@@ -206,9 +206,9 @@ def test_a_whole_container_is_expanded_and_copied(call, source, tmp_path):
     assert os.readlink(everything / "bin" / "ls") == "busybox" and "left_out" not in found
     outside = [path for path in everything.rglob("*") if not path.resolve().is_relative_to(tmp_path.resolve())]
     assert outside == []
-    copy = call("file_write", "copy", file=ref, dest_dir=str(tmp_path))
-    assert (copy["path"], copy["status"]) == (str(tmp_path / f"{source}.tar"), "Kept.")
-    with tarfile.open(copy["path"], "r:") as archive:
+    kept = call("file_write", "keep", file=ref, dest_dir=str(tmp_path))
+    assert (kept["path"], kept["status"], kept["file"]) == (str(tmp_path / f"{source}.tar"), "Kept.", ref)
+    with tarfile.open(kept["path"], "r:") as archive:
         settings = archive.extractfile("srv/app/conf/app.conf")
         assert settings is not None and settings.read() == b"level = debug\nport = 80\n"
 

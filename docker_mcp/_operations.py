@@ -72,7 +72,7 @@ OPERATIONS: dict[str, Effect] = {
     "file_contents": Effect.READ_ONLY,
     "file_read": Effect.READ_ONLY,
     "file_expand": Effect.MUTATING,
-    "file_copy": Effect.MUTATING,
+    "file_keep": Effect.MUTATING,
     "file_delete": Effect.DESTRUCTIVE,
     # images
     "image_build": Effect.MUTATING,

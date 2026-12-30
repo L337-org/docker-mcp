@@ -81,8 +81,8 @@ MAX_DEFAULT_RESULT_BYTES = {
     "file contents": 4_794,
     "file read": 3_200,
     "file_write expand": 830,
-    "file_write copy": 260,
-    "file_write delete": 42,
+    "file_write keep": 260,
+    "file_write delete": 62,
 }
 
 # Measured in a child, because this process also has the tools `tests/stand_in.py` registers.
@@ -251,6 +251,8 @@ def test_default_results_stay_within_budget(ask, monkeypatch, tmp_path) -> None:
         sizes = {}
         for tool, action, arguments in CALLS:
             named = {key: "shop-service1-1" if value == "web" else value for key, value in arguments.items()}
+            if tool == "file_write":
+                keep_as_stored(monkeypatch, settings)  # again, as the last action may have moved it
             result = ask(tool, action=action, **with_new_places(named, tmp_path))
             assert not result.is_error, result.content[0].text
             call = f"{tool} {action}"

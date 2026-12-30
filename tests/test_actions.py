@@ -72,7 +72,7 @@ def test_a_missing_action_is_named(ask):
 
 def test_a_default_given_for_another_action_is_not_a_mistake(daemon, ask):  # noqa: F811
     # Some clients fill in every default they are shown.
-    assert not ask("container", action="inspect", container="web", all=False, tail=None, context=0).is_error
+    assert not ask("container", action="inspect", container="web", count=False, tail=None, context=0).is_error
 
 
 def test_a_null_for_a_parameter_the_tool_does_not_have_is_still_refused(ask):

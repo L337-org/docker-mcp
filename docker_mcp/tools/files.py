@@ -52,6 +52,7 @@ class Deleted(Result):  # noqa: DOC601,DOC603
 
     deleted: str
     freed: str
+    temporary_left: Annotated[int, Field(description="How many other temporary files there are")]
 
 
 def _lifetime(stored: Stored) -> dict[str, Any]:
@@ -118,15 +119,15 @@ def _expand(  # noqa: DOC101,DOC103,DOC201
 
 
 @action()
-def _copy(  # noqa: DOC101,DOC103,DOC201
+def _keep(  # noqa: DOC101,DOC103,DOC201
     file: FileName,
     dest_dir: Elsewhere,
     overwrite: Annotated[
         bool, Field(description="Replace a file of the same name, instead of adding a number")
     ] = False,
 ) -> Saved:
-    """writes an archive itself in `dest_dir`, as a tar that is kept, such as before a temporary one expires."""
-    kept = backend.file_copy(file, dest_dir, overwrite=overwrite)
+    """moves a temporary archive itself to `dest_dir`, as a tar that never expires, with the same `file`."""
+    kept = backend.file_keep(file, dest_dir, overwrite=overwrite)
     return backend.redacted(model.saved(kept, None), kept.origin)
 
 
@@ -134,16 +135,17 @@ def _copy(  # noqa: DOC101,DOC103,DOC201
 def _delete(file: FileName) -> Deleted:  # noqa: DOC101,DOC103,DOC201
     """deletes a temporary file.  A kept one is the user's own."""
     stored = backend.file_delete(file)
-    return Deleted(deleted=stored.ref, freed=readable_size(stored.takes))
+    left = sum(not other.kept for other in backend.file_list())
+    return Deleted(deleted=stored.ref, freed=readable_size(stored.takes), temporary_left=left)
 
 
 register(
     Tool(
         name="file_write",
-        title="Expand, copy or delete saved files",
+        title="Expand, keep or delete saved files",
         about="Put an archive saved from a container, or the files in it, where Docker or the user can have them, or "
         "delete a temporary one.  To look inside one, use `file`, which needs no expanding.",
-        actions={"expand": _expand, "copy": _copy, "delete": _delete},
+        actions={"expand": _expand, "keep": _keep, "delete": _delete},
         target="file",
     )
 )

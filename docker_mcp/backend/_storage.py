@@ -17,6 +17,7 @@ Nothing here is redacted, as it is not on its way to a client.
 """
 
 import contextlib
+import functools
 import hashlib
 import io
 import itertools
@@ -63,6 +64,7 @@ DEFAULT_HOURS = 24.0
 LEAVE_FREE = _GB
 # How much is written before that is looked at again.
 _LOOK_EVERY = 64 * 1024 * 1024
+_CHUNK = 1024 * 1024
 # The least effort that still makes a container a third of its size: it keeps up with what Docker sends.
 _ZSTD_LEVEL = 3
 
@@ -380,8 +382,8 @@ class Storage:
         return [_from_row(row) for row in index.execute(f"SELECT * FROM stored {where}", values)]  # noqa: S608
 
     def _add(self, index: sqlite3.Connection, stored: Stored, sha256: str, identity: str) -> None:
-        # One saved over another takes its place in the index too.
-        index.execute("DELETE FROM stored WHERE path = ?", (str(stored.path),))
+        # One saved over another takes its place in the index too, and one that is moved its own.
+        index.execute("DELETE FROM stored WHERE path = ? OR ref = ?", (str(stored.path), stored.ref))
         origin = stored.origin
         values = (
             *(stored.ref, str(stored.path), stored.kept),
@@ -552,6 +554,7 @@ class Storage:
         dest_dir: str | None = None,
         *,
         overwrite: bool = False,
+        instead_of: Stored | None = None,
     ) -> Stored:
         """Save an archive as it arrives.
 
@@ -561,6 +564,7 @@ class Storage:
             count: counts the files in it, or raises if it is not whole
             dest_dir: the folder to keep it in, or None for a temporary one
             overwrite: whether to replace a file of the same name, which otherwise gives this one a number
+            instead_of: the stored archive this is, whose reference it takes over; that one's file is still there
 
         Returns:
             Stored: the archive
@@ -569,7 +573,7 @@ class Storage:
             CapabilityError: it could not be written
         """
         try:
-            ref, kept = self._new(), dest_dir is not None
+            ref, kept = instead_of.ref if instead_of else self._new(), dest_dir is not None
             folder = self.folder(dest_dir) if dest_dir is not None else self._files
             path = folder / f"{'.' * kept}{ref}.tar{'' if kept else '.zst'}"
             crowded = self._ready()
@@ -598,6 +602,32 @@ class Storage:
         stored = Stored(ref, path, kept, origin, sum(sizes), takes, counted[0], now, now)
         stored = self._committed(stored, found.hexdigest(), identity)
         return replace(stored, made_room=(*crowded, *stored.made_room))
+
+    def keep(
+        self, stored: Stored, dest_dir: str, count: Callable[[IO[bytes]], int], *, overwrite: bool = False
+    ) -> Stored:
+        """Move a temporary archive outside the storage, as an ordinary tar, where it is kept.
+
+        Args:
+            stored: the archive
+            dest_dir: the folder to keep it in
+            count: counts the files in it, or raises if it is not whole
+            overwrite: whether to replace a file of the same name, which otherwise gives this one a number
+
+        Returns:
+            Stored: the archive where it is now, by the same reference
+
+        Raises:
+            ToolInputError: it is kept already
+        """
+        if stored.kept:
+            raise ToolInputError(f"{_called(stored)} is kept already, and is the user's own to copy or move.")
+        with self.opened(stored, whole=True) as (archive, found):
+            chunks = iter(functools.partial(archive.read, _CHUNK), b"")
+            kept = self.save_archive(chunks, found.origin, count, dest_dir, overwrite=overwrite, instead_of=found)
+        # Only now, as Windows does not delete a file that is open.
+        _delete(stored.path)
+        return kept
 
     def place[T](  # noqa: DOC503 - made by `_unwritable`
         self, dest_dir: str, make: Callable[[Callable[[str | None], Path]], T]

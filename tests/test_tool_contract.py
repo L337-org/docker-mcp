@@ -80,7 +80,7 @@ EXAMPLES: dict[str, dict[str, dict]] = {
     },
     "file_write": {
         "expand": {"file": STORED, "dest_dir": "{new}"},
-        "copy": {"file": STORED, "dest_dir": "{new}"},
+        "keep": {"file": STORED, "dest_dir": "{new}"},
         "delete": {"file": STORED},
     },
 }
@@ -336,7 +336,7 @@ _FURTHER = [
     ("container_write", "stop", {"container": "old"}),
     ("container_write", "start", {"container": "old"}),
     ("container_write", "kill", {"container": "web", "signal": "HUP"}),
-    ("container", "list", {"all": True, "fields": ["status"]}),
+    ("container", "list", {"fields": ["status"]}),
     ("container", "inspect", {"container": "old"}),
     ("container", "diagnose", {"container": "old"}),
 ]

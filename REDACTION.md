@@ -86,7 +86,7 @@ host it reaches: the one in its `host` argument, or the default host when it nam
 - **Tools that reach no daemon are not redacted:** `registry_*`, `hub_*`, `context_*`, `docs_lookup`,
   `host_list` and `tool_list`; and `file_*`, which are redacted another way, below.
 - **Files on disk are not redacted**, since changing the text in an archive would corrupt it.  What
-  `container_download`, `container_export`, `file_expand`, `file_copy` and `image_save` write is as it was
+  `container_download`, `container_export`, `file_expand`, `file_keep` and `image_save` write is as it was
   in the container or image, and is on the machine running the server, even when the daemon is remote.  So a
   file taken from a redacted host and uploaded to one that is not redacted is there as it was, credentials
   included, and what is read of it there is shown in full.

@@ -58,7 +58,7 @@ def engine_filters(
     accepted: Collection[str],
     of: str,
     named: Mapping[str, Any],
-    one_only: Mapping[str, str] | None = None,
+    one_only: Collection[str] = (),
 ) -> dict[str, list[Any]]:
     """The Engine's filters for a list, from `filters` and from the parameters that name the common ones.
 
@@ -67,7 +67,7 @@ def engine_filters(
         accepted: every filter the Engine has for this list; it ignores some it does not know, and lists everything
         of: what is listed, in the plural, for the error
         named: what the parameters were given, by the Engine's name for each
-        one_only: the filters the Engine reads only one value of, each with the parameter that names it
+        one_only: the filters the Engine reads only one value of
 
     Returns:
         dict: every value asked for, by the Engine's name
@@ -87,10 +87,10 @@ def engine_filters(
     for key, value in named.items():
         if value:
             chosen.setdefault(key, []).extend(several(value))
-    for key, parameter in (one_only or {}).items():
+    for key in one_only:
         # Docker acts on only one of several, without saying which.
         if len(set(map(str, chosen.get(key, [])))) > 1:
-            raise ToolInputError(f"give one value: `{parameter}` and `{key}` in `filters` are the same filter.")
+            raise ToolInputError(f"`{key}` in `filters` takes one value, and was given several.")
     return chosen
 
 

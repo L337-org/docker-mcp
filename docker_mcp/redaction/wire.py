@@ -44,9 +44,9 @@ NO_DAEMON_TOOLS = frozenset(
         "context_remove",
         "context_use",
         "file_contents",
-        "file_copy",
         "file_delete",
         "file_expand",
+        "file_keep",
         "file_list",
         "file_read",
         "hub_rate_limit",
@@ -60,7 +60,7 @@ NO_DAEMON_TOOLS = frozenset(
 
 # Operations that write daemon output to a file on the server host, which is not redacted.  A test holds this to
 # those that take a `dest_dir` or a `dest_path`.
-FILE_TOOLS = ("container_download", "container_export", "file_copy", "file_expand", "image_save")
+FILE_TOOLS = ("container_download", "container_export", "file_expand", "file_keep", "image_save")
 
 # A Compose project's `.env` file larger than this is not read for the harvest.
 _MAX_ENV_FILE_BYTES = 1024 * 1024

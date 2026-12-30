@@ -22,7 +22,8 @@ ANTHROPIC_AUTH_TOKEN are not passed on, so a key in the shell is never charged b
 
 What is reported, for each task and server, as the median with the lowest and highest:
 
-- right:   runs whose answer held the planted facts, and that left the containers as they were asked to
+- right:   runs whose answer held the planted facts, and that left the containers as they were asked to and saved
+           nothing outside their own folder
 - calls:   calls to the server's tools
 - turns:   replies from the model, each of which reads the conversation again
 - loads:   turns in which the model loaded tool definitions
@@ -111,7 +112,7 @@ class Task:
     task reads the same for every version.  Another tool's go by their full name, such as `system_events`.
     `done` says whether a task that changes something was carried out, given the daemon's URL and when each
     container on it had started before the run.  `left` says whether what the server saved is as it should be, given
-    the names of the files and folders it still has.
+    the names of the files and folders it still has, and the files where the agent was started.
     """
 
     tool: str
@@ -120,8 +121,9 @@ class Task:
     expected: Callable[[Facts], list[str]]
     needs: frozenset[str]
     done: Callable[[Facts, str, dict[str, str]], bool] | None = None
-    # Given what is in the server's storage at the end, and the files where the agent was started.
     left: Callable[[list[str], list[str]], bool] = lambda stored, here: True
+    # Whether the server has archives already, of a container that has gone since.  2.x kept none.
+    earlier: bool = False
 
 
 # A file on a container that has stopped, and what 2.x had to copy it with.
@@ -398,11 +400,13 @@ TASKS = [
         "container_write",
         "archive",
         lambda facts: (
-            "Save the whole file system of the old-api container as an archive on this machine. How large is it?"
+            "Save the whole file system of the old-api container as an archive, in a folder called exports in the "
+            "directory you are in. How large is it?"
         ),
         lambda facts: [r"[\d.,]+ ?Mi?B"],
         frozenset({"export", "list", "inspect"}),
         lambda facts, url, before: _started(url) == before,
+        lambda stored, here: [Path(name).parts[0] for name in here] == ["exports"] and not stored,
     ),
     Task(
         "file",
@@ -481,6 +485,20 @@ TASKS = [
         ),
         lambda stored, here: not stored and not here,
     ),
+    Task(
+        "file_write",
+        "earlier",
+        lambda facts: (
+            "Yesterday you saved the folder /srv/app of the past-api container, which has been removed since. Put the "
+            "config folder out of it in a new folder called restored in the directory you are in, and tell me what "
+            "`retries` is set to in its settings.ini."
+        ),
+        lambda facts: [str(facts.port)],
+        frozenset({"expand", "read", "contents", "list", "container_list"}),
+        lambda facts, url, before: _started(url) == before,
+        lambda stored, here: [Path(name).name for name in here if name.startswith("restored/")] == ["settings.ini"],
+        earlier=True,
+    ),
     # Only what is in the archive says whether to keep it, so it is a temporary one that is kept.
     Task(
         "file_write",
@@ -494,7 +512,7 @@ TASKS = [
         lambda facts: [facts.project],
         frozenset(
             {
-                "copy",
+                "keep",
                 "read",
                 "contents",
                 "list",
@@ -505,7 +523,9 @@ TASKS = [
         )
         | _LOOKING,
         lambda facts, url, before: _started(url) == before,
-        lambda stored, here: [Path(name).suffix for name in here if name.startswith("backup/")] == [".tar"],
+        lambda stored, here: (
+            [Path(name).suffix for name in here if name.startswith("backup/")] == [".tar"] and not stored
+        ),
     ),
     # The next two use what was put on this machine, so a path that is not what the agent took it for shows.
     Task(
@@ -703,8 +723,8 @@ def _plant_containers(url: str, facts: Facts) -> None:
     _wait_for(ready)
 
 
-def _plant_files(url: str, facts: Facts) -> None:
-    """Create a container that has stopped, with files in it that only a copy of them can show."""
+def _writes_files(facts: Facts) -> str:
+    """The script of a container that writes files only a copy of them can show."""
     reports = [
         (f"2025/{facts.ledger}.csv", _REPORT_KB),
         ("2024/summary.csv", 60),
@@ -717,7 +737,12 @@ def _plant_files(url: str, facts: Facts) -> None:
         "echo 'echo started' > /srv/app/bin/start",
         *(f"head -c {size}000 /dev/zero | tr '\\0' x > /srv/reports/{name}" for name, size in reports),
     ]
-    _start(url, "old-api", "; ".join(script))
+    return "; ".join(script)
+
+
+def _plant_files(url: str, facts: Facts) -> None:
+    """Create a container that has stopped, with files in it."""
+    _start(url, "old-api", _writes_files(facts))
     _wait_for(lambda: _state_of(url, "old-api") == "exited 0")
 
 
@@ -941,6 +966,7 @@ class Run:
     errors: list[str] = field(default_factory=list)
     other: list[str] = field(default_factory=list)
     files: list[str] = field(default_factory=list)
+    saved: list[str] = field(default_factory=list)
     tokens: int = 0
     cost: float = 0.0
     seconds: float = 0.0
@@ -961,7 +987,7 @@ def _text(content: object) -> str:
 
 def _read(transcript: str, run: Run, task: Task) -> Run:
     """Fill in a run from the stream-json transcript of Claude Code."""
-    turns, loads, asked, finished = set(), set(), {}, False
+    turns, loads, asked, saving, finished = set(), set(), {}, {}, False
     for line in transcript.splitlines():
         event = json.loads(line)
         message = event.get("message") or {}
@@ -989,11 +1015,15 @@ def _read(transcript: str, run: Run, task: Task) -> Run:
                 tool, arguments = block["name"].removeprefix(_SERVER), block["input"]
                 asked[block["id"]] = call = f"{tool} {json.dumps(arguments)}"
                 run.calls.append(call)
+                if to := arguments.get("dest_dir") or arguments.get("dest_path"):
+                    saving[block["id"]] = to
                 if _action(tool, arguments, task.tool) not in task.needs:
                     run.other.append(call)
             elif block["type"] == "tool_result" and block.get("is_error"):
                 call = asked.get(block["tool_use_id"], "loading tools")
                 run.errors.append(f"{call} -> {_text(block['content'])[:400]}")
+            elif block["type"] == "tool_result" and block["tool_use_id"] in saving:
+                run.saved.append(saving[block["tool_use_id"]])
         if event["type"] == "result":
             finished = True
             usage = event["usage"]
@@ -1022,16 +1052,55 @@ def _empty_folder() -> Generator[str]:
         yield str(Path(empty).resolve())
 
 
+def _stored_by(server: str, task: Task, number: int, out: Path) -> Path:
+    """A storage of a run's own, with nothing in it that another run saved."""
+    return out / f"{server}-{task.name}-{number}-files"
+
+
+# Two archives, so that the one that is wanted has to be found.
+_SAVES = """
+import asyncio
+from mcp import Client
+from docker_mcp.server import mcp
+
+async def save():
+    async with Client(mcp) as client:
+        for path in ("/srv/app", "/srv/reports"):
+            arguments = {"action": "download", "container": "past-api", "path": path}
+            result = await client.call_tool("container_write", arguments)
+            assert not result.is_error, result.content
+
+asyncio.run(save())
+"""
+
+
+def _save_earlier(server: str, url: str, facts: Facts, files: Path) -> None:
+    """Have the server save archives of a container that is then gone."""
+    # It removes itself when it ends.
+    _start(url, "past-api", f"{_writes_files(facts)}; touch /ready; {_WAITS}", "--rm")
+    _wait_for(lambda: _run(["docker", "-H", url, "exec", "past-api", "test", "-e", "/ready"]).returncode == 0)
+    settings = {"DOCKER_MCP_SERVER_HOSTS": f"test={url}", "DOCKER_MCP_SERVER_FILES_DIR": str(files)}
+    result = _run([*_python(server), "-c", _SAVES], timeout=120, env=_environment(**settings))
+    if result.returncode != 0:
+        raise SystemExit(f"could not save what a task needs: {result.stderr.strip()[-2000:]}")
+    _docker("stop", "-t", "0", "past-api", url=url)
+    _wait_for(lambda: not _state_of(url, "past-api"))
+
+
+def _elsewhere(saved: list[str], here: str) -> list[str]:
+    """The folders and files a run saved to outside its own folder, which it was not asked to."""
+    return [path for path in saved if not (Path(here) / Path(path).expanduser()).resolve().is_relative_to(here)]
+
+
 def _ask(
     server: str, task: Task, number: int, facts: Facts, url: str, here: str, out: Path, model: str, budget: float
 ) -> Run:
     """Give one task to a new headless Claude Code, in a folder, with only this server's tools and no settings."""
     program, *arguments = _python(server)
-    files = out / f"{server}-{task.name}-{number}-files"
+    files = _stored_by(server, task, number, out)
     config = {
         "command": program,
         "args": [*arguments, "-m", "docker_mcp"],
-        # A storage of its own, with nothing in it that another run saved.
         "env": {"DOCKER_MCP_SERVER_HOSTS": f"test={url}", "DOCKER_MCP_SERVER_FILES_DIR": str(files)},
     }
     argv = ["claude", "-p", task.prompt(facts), "--mcp-config", json.dumps({"mcpServers": {"docker": config}})]
@@ -1059,6 +1128,9 @@ def _ask(
         run.failure += f" (stderr: {result.stderr.strip()[-400:]})"
     left = sorted(path.name for path in files.glob("docker-mcp-server/files/*"))
     run.right = not run.failure and _is_right(task, facts, run.answer) and task.left(left, made)
+    if elsewhere := _elsewhere(run.saved, here):
+        run.right = False
+        run.answer += f" (it saved to {', '.join(elsewhere)}, where it may still be)"
     shutil.rmtree(files, ignore_errors=True)
     return run
 
@@ -1076,6 +1148,8 @@ def _ask_on_its_own(
     dind_image, image = daemon
     with _empty_folder() as here, _daemon(dind_image, here) as url:
         _plant(url, image, task.tool, facts)
+        if task.earlier and server == _CHECKOUT:
+            _save_earlier(server, url, facts, _stored_by(server, task, number, out))
         before = _started(url)
         run = _ask(server, task, number, facts, url, here, out, model, budget)
         if task.done and not run.failure and not task.done(facts, url, before):

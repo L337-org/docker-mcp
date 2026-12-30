@@ -38,10 +38,12 @@ Docker.  What a user can do with them is in the README, under "Files the server 
   folder.
 - **`extract` leaves no archive**, unless expanding it failed.  Agents never used the one it left, and did not always say
   that a copy of a file with a password in it was still there.
+- **`keep` moves an archive, and does not copy it.**  It was `copy`, and left the temporary one: four of six agents then
+  deleted that, and the other two left it without a word.  So the reference now leads to the kept one.
 - **An upload is checked by reading it back** (`_uploads.py`), by SHA-256.  Agents looked for themselves until it was.
   What cannot be told, for want of time or for a link on the way, is said not to be checked, never to be wrong.
 - **What leaves the storage is what arrived in it.**  The index has the SHA-256 of an archive as Docker sent it, taken
-  before it is compressed or written, and all of it is read and compared before it is uploaded, expanded or copied.  A
+  before it is compressed or written, and all of it is read and compared before it is uploaded, expanded or kept.  A
   checksum taken only then would agree with a copy that was already damaged.  Docker gives none of its own, so nothing
   covers what it reads from the container before it is sent.
 - **What is shown of a file is redacted by the host it came from**, known by its address, since another server may call

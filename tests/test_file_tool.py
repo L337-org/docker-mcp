@@ -301,7 +301,7 @@ def test_an_upload_the_container_would_not_see_is_refused(web, refused):
     web.put_archive.assert_not_called()
 
 
-@pytest.mark.parametrize("action", ["upload", "expand", "copy"])
+@pytest.mark.parametrize("action", ["upload", "expand", "keep"])
 def test_a_stored_archive_that_is_not_what_docker_sent_goes_nowhere(web, refused, monkeypatch, tmp_path, action):
     compressed = _storage._compressed
     monkeypatch.setattr(_storage, "_compressed", lambda chunks: compressed(c.replace(b"80", b"81") for c in chunks))
@@ -384,14 +384,14 @@ def test_only_so_much_of_a_file_or_a_line_is_read_and_it_says_so(call, monkeypat
         ("file", "contents", {}),
         ("file", "read", {"path": "a"}),
         ("file_write", "expand", {}),
-        ("file_write", "copy", {}),
+        ("file_write", "keep", {}),
         ("file_write", "delete", {}),
     ],
 )
 def test_what_the_server_did_not_save_is_refused(refused, tmp_path, name, action, more):
     theirs = tmp_path / "theirs.tar"
     theirs.write_bytes(ETC.getvalue())
-    if action in ("expand", "copy"):
+    if action in ("expand", "keep"):
         more = {"dest_dir": str(tmp_path / "out")}
     for file in (str(theirs), "f00000000", "/etc/passwd"):
         assert "only what this server saved" in refused(name, action, file=file, **more)
@@ -403,8 +403,7 @@ def test_a_kept_archive_that_has_changed_is_refused_and_its_listing_says_so(call
     (tmp_path / "web-etc.tar").write_bytes(ETC.getvalue() + b"\0" * 512)
     for action in ("contents", "read"):
         assert "has changed since" in refused("file", action, file=ref)
-    for action in ("expand", "copy"):
-        assert "has changed since" in refused("file_write", action, file=ref, dest_dir=str(tmp_path / "new"))
+    assert "has changed since" in refused("file_write", "expand", file=ref, dest_dir=str(tmp_path / "new"))
     assert call("file", "list")["files"][0]["status"].startswith("Kept, but ")
 
 
@@ -446,14 +445,35 @@ def test_what_was_left_out_is_said_and_only_so_much_of_it(call, tmp_path):
     assert found["note"] == "`left_out` has 20 of 30." and found["files"] == 0
 
 
-def test_a_temporary_archive_is_copied_to_where_it_is_kept(call, tmp_path):
+def test_a_temporary_archive_is_moved_to_where_it_is_kept_and_its_reference_with_it(call, refused, tmp_path):
     ref, dest = keep(ETC).ref, tmp_path / "web-etc.tar"
-    found = call("file_write", "copy", file=ref, dest_dir=str(tmp_path))
+    found = call("file_write", "keep", file=ref, dest_dir=str(tmp_path))
     assert dest.read_bytes() == ETC.getvalue()
     assert (found["path"], found["status"], found["source"]) == (str(dest), "Kept.", "web:/etc")
-    assert {row["file"] for row in call("file", "list")["files"]} == {ref, found["file"]} and found["file"] != ref
-    assert call("file_write", "copy", file=ref, dest_dir=str(tmp_path))["path"] == str(tmp_path / "web-etc-2.tar")
-    assert call("file_write", "copy", file=ref, dest_dir=str(tmp_path), overwrite=True)["path"] == str(dest)
+    [row] = call("file", "list")["files"]
+    assert row["file"] == found["file"] == ref and list((files.storage().root / "files").iterdir()) == []
+    assert "80" in call("file", "read", file=ref, path="etc/app.conf")["lines"][-1]
+    assert "is kept already" in refused("file_write", "keep", file=ref, dest_dir=str(tmp_path / "b"))
+    again = call("file_write", "keep", file=keep(ETC).ref, dest_dir=str(tmp_path))
+    assert again["path"] == str(tmp_path / "web-etc-2.tar")
+    over = call("file_write", "keep", file=keep(ETC).ref, dest_dir=str(tmp_path), overwrite=True)
+    assert over["path"] == str(dest)
+
+
+def test_an_archive_that_could_not_be_moved_is_still_there(call, refused, monkeypatch, tmp_path):
+    ref = keep(ETC).ref
+    with monkeypatch.context() as patch:
+        patch.setattr(_storage.shutil, "disk_usage", lambda path: MagicMock(free=1024**3 - 1))
+        assert "always left" in refused("file_write", "keep", file=ref, dest_dir=str(tmp_path / "e"))
+    assert not (tmp_path / "e").exists()
+    assert call("file", "contents", file=ref)["entries"]
+
+
+def test_deleting_says_how_many_temporary_files_are_left(call, tmp_path):
+    keep(dest_dir=str(tmp_path))
+    first, second = keep().ref, keep().ref
+    assert call("file_write", "delete", file=first)["temporary_left"] == 1
+    assert call("file_write", "delete", file=second)["temporary_left"] == 0
 
 
 def test_nothing_says_where_the_storage_is_or_writes_in_it(call, refused, web, tmp_path):
@@ -463,7 +483,7 @@ def test_nothing_says_where_the_storage_is_or_writes_in_it(call, refused, web, t
     found.append(call("file_write", "expand", file=saved["file"], dest_dir=str(tmp_path / "e")))
     found.append(call("file_write", "delete", file=saved["file"]))
     assert root not in json.dumps(found)
-    for action in ("expand", "copy"):
+    for action in ("expand", "keep"):
         text = refused("file_write", action, file=keep().ref, dest_dir=f"{root}/files/x")
         assert "own folder, which only it uses" in text
 
@@ -508,10 +528,10 @@ def test_containers_of_one_name_can_be_saved_and_expanded_in_one_folder(call, co
     for host in ("test", "prod"):
         archive = tar(("grafana.ini", f"env = {host}"))
         ref = keep(archive, container="grafana", inside="/etc/grafana.ini", host=host, url=f"ssh://{host}").ref
-        paths += [call("file_write", action, file=ref, dest_dir=str(tmp_path))["path"] for action in ("copy", "expand")]
-    names = ["grafana-grafana.ini.tar", "grafana.ini", "grafana-grafana.ini-2.tar", "grafana-2.ini"]
+        paths += [call("file_write", action, file=ref, dest_dir=str(tmp_path))["path"] for action in ("expand", "keep")]
+    names = ["grafana.ini", "grafana-grafana.ini.tar", "grafana-2.ini", "grafana-grafana.ini-2.tar"]
     assert paths == [str(tmp_path / name) for name in names]
-    assert [(tmp_path / name).read_text() for name in names[1::2]] == ["env = test", "env = prod"]
+    assert [(tmp_path / name).read_text() for name in names[::2]] == ["env = test", "env = prod"]
 
 
 def test_several_hosts_say_which_a_file_is_from(call, configure_hosts):

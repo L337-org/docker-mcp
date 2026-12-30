@@ -46,7 +46,6 @@ _InIt = Annotated[str, Field(description="In the container")]
 
 _LOG_LINES = 200
 _LIKE_ERRORS = 5
-_FAILED_SHOWN = 20
 # What `diagnose` carries of each part: enough to see the cause, with the other actions there for more.
 _DIAGNOSE_LINES = 30
 # Docker times the two streams apart, so an error written last can come more than a hundred lines before the end.
@@ -68,8 +67,6 @@ class Containers(Rows):  # noqa: DOC601,DOC603
 
     containers: NotRequired[list[Container]]
     counts: NotRequired[Annotated[dict[str, int], Field(description="How many in each state, for `count`")]]
-    stopped_not_shown: NotRequired[Annotated[int, Field(description="Give `all` to list them")]]
-    of_which_failed: NotRequired[Annotated[list[str], Field(description="With an error, newest first")]]
 
 
 class OneContainer(Result):  # noqa: DOC601,DOC603
@@ -144,25 +141,26 @@ _Name = Annotated[str, Field(description="Name or ID")]
 # --- list -------------------------------------------------------------------------------------------
 
 
-@action(rows="containers")
+def _runs(row: dict[str, Any]) -> bool:
+    return row.get("state") in model.RUNNING
+
+
+# Again once those of every host are together, though not where `fields` left the state out.
+@action(rows="containers", largest_first=_runs)
 def _list(  # noqa: DOC101,DOC103,DOC201
     host: str | None,
     name: Annotated[str | list[str] | None, Field(description="Part of the name, or a list of them")] = None,
     label: Label = None,
     state: ContainerState | list[ContainerState] | None = None,
     project: Project = None,
-    all: Annotated[bool, Field(description="Include stopped containers")] = False,  # noqa: A002 - docker's own word
     filters: Filters = None,
-    created_after: Annotated[str | None, Field(description="Those created after this container")] = None,
-    created_before: Annotated[str | None, Field(description="Those created before this container")] = None,
     count: Annotated[bool, Field(description="How many in each state, instead of rows")] = False,
     fields: Fields = None,
     full: Full = False,
 ) -> Containers:
     """
-    running containers (`all` for every one), each with name, image, state, health, ports, Compose project, and
-    networks while it runs; says how many stopped ones it left out and which had failed.  `fields` or `full` for
-    more costs a request per container, whatever the `limit`.
+    every container, running ones first, each with name, image, state, health, ports, Compose project, and networks
+    while it runs.  `fields` or `full` for more costs a request per container, whatever the `limit`.
     """
     fields = as_spelt(fields, _SUMMARY_FIELDS, model.IN_BOTH)
     chosen = engine_filters(
@@ -174,26 +172,20 @@ def _list(  # noqa: DOC101,DOC103,DOC201
             "name": [re.escape(part) for part in several(name)] if name else None,
             "label": labels_wanted(label, project),
             "status": state,
-            "since": created_after,
-            "before": created_before,
         },
-        one_only={"since": "created_after", "before": "created_before"},
+        one_only=("since", "before"),
     )
     rows = [model.row(entry) for entry in backend.container_list(chosen or None, host=host)]
     if count:
         return Containers(counts=count_by(rows, "state"))
-    by_state = "status" in chosen or "exited" in chosen
-    listed = rows if all or by_state else [row for row in rows if model.is_running(row)]
-    hidden = [] if all or by_state else [row for row in rows if not model.is_running(row)]
-    failed = [row["name"] for row in hidden if row.get("exit_code")]
-    if len(failed) > _FAILED_SHOWN:
-        failed[_FAILED_SHOWN:] = [f"and {len(failed) - _FAILED_SHOWN} more"]
+    # So that a page is not all of what stopped lately.
+    rows.sort(key=model.is_running, reverse=True)
     past, unread = _Past(None, None), None
-    if listed and "status" in (fields or ()):
+    if rows and "status" in (fields or ()):
         # Of them all in one request, which is cheaper than one for each.
         past, unread = _past_of_all(host)
     containers, gone = with_fields(
-        listed,
+        rows,
         fields,
         full,
         in_row=model.ROW_FIELDS,
@@ -208,11 +200,7 @@ def _list(  # noqa: DOC101,DOC103,DOC201
                 each.pop("networks", None)
     return Containers(
         containers=containers,
-        **drop_none(
-            stopped_not_shown=len(hidden) or None,
-            of_which_failed=failed or None,
-            unavailable=gone | (unread or {}) or None,
-        ),
+        **drop_none(unavailable=gone | (unread or {}) or None),
     )
 
 
@@ -527,7 +515,7 @@ register(
             "diagnose": _diagnose,
         },
         target="container",
-        not_found='Use action "list" with `all` for the containers there are.',
+        not_found='Use action "list" for the containers there are.',
         to_change="To change one, use `container_write`.",
     )
 )
@@ -1604,6 +1592,6 @@ register(
             "prune": _prune,
         },
         target="container",
-        not_found='Use action "list" of `container` with `all` for the containers there are.',
+        not_found='Use action "list" of `container` for the containers there are.',
     )
 )
