@@ -84,12 +84,14 @@ host it reaches: the one in its `host` argument, or the default host when it nam
   from a redacted host.  Redacting it would tell an agent that a credential it can read in full on one
   host is also used on the redacted one.
 - **Tools that reach no daemon are not redacted:** `registry_*`, `hub_*`, `context_*`, `docs_lookup`,
-  `host_list` and `tool_list`.
-- **Raw bytes cannot be redacted** without corrupting the archive they belong to.  With
-  `DOCKER_MCP_SERVER_REDACT` on, `container_archive_get` is not offered at all.  On a host marked
-  `redact`, the same call is refused.  The
-  files that `container_archive_get_to_file`, `container_export` and `image_save` write are not
-  redacted, and they are written on the machine running the server, even when the daemon is remote.
+  `host_list` and `tool_list`; and `file_*`, which are redacted another way, below.
+- **Files on disk are not redacted**, since changing the text in an archive would corrupt it.  What
+  `container_download`, `container_export`, `file_expand` and `image_save` write is as it was in the
+  container or image, and is on the machine running the server, even when the daemon is remote.
+- **What `file` shows of a stored archive is redacted by the host the archive came from**, though that
+  host is not asked for the archive again: its names, its links and the text of its files.  If that host is no longer
+  configured, the rules of any redacted host apply.  The values of a container that has been removed
+  since are known only if this server read them while it was there.
 - **Search filters match the redacted text.**  The filters on `scout_sbom`, `scout_cves` and
   `scout_compare` compare their text with each item as the client would receive it, redacted, so a filter
   cannot be used to find out a redacted value by guessing at it.  Those tools keep a result between pages
@@ -112,10 +114,9 @@ characters is redacted only where no letter, digit or underscore adjoins it, so 
 While redaction is on anywhere, the server's instructions say so in one line and point the agent to
 `host_list`, whose `redaction` notes give each redacted host's rules.  On a host that accepts writes:
 that a marker can be passed wherever a write needs the credential, and which markers are refused; that
-a marker must never be written to a file, since a call reading one is refused; the tools whose bytes in
-band are refused; and the tools whose files written to disk are not redacted.  On a read-only host: that
-a marker must not be passed to a tool or written to a file, since it is never swapped back there; and the
-tools whose bytes in band are refused.  The notes name only the tools that are registered and allowed on
+a marker must never be written to a file, since a call reading one is refused; and the tools whose files
+written to disk are not redacted.  On a read-only host: that a marker must not be passed to a tool or
+written to a file, since it is never swapped back there.  The notes name only the tools that are registered and allowed on
 that host.
 
 ## What is redacted, and how
@@ -277,7 +278,7 @@ Not searched: a build context the server cannot read, such as a Git URL; anythin
 refers to outside those directories, such as a build context at `../other`; and the tarballs
 `image_load` and `image_import` read.
 
-An archive passed to `container_archive_put`, in band or from a file, is searched too, and refused naming
+An archive passed to `container_upload`, a stored one or from a path, is searched too, and refused naming
 the member that holds the marker.  A gzip, bzip2 or xz archive is refused, because a search cannot see
 into it: pass an uncompressed tar.  A marker inside a compressed file within the tar, such as a `.gz`
 member, is not found and reaches the container as literal text.

@@ -23,7 +23,6 @@ from docker_mcp._output import as_error, published
 from docker_mcp.backend._utils import package_version
 from docker_mcp.exceptions import ToolInputError
 from docker_mcp.redaction import settings as redaction_settings
-from docker_mcp.redaction import wire as redaction_wire
 
 
 class StrictArguments(Extension):
@@ -160,12 +159,9 @@ def _offers(operation: str) -> bool:
         operation: the operation
 
     Returns:
-        bool: False for one that destroys when nothing may, or that returns raw bytes, which cannot be redacted, when
-            every host is redacted
+        bool: False for one that destroys when nothing may
     """
-    if NO_DESTRUCTIVE and OPERATIONS[operation] is Effect.DESTRUCTIVE:
-        return False
-    return not (redaction_settings.enabled_globally() and operation in redaction_wire.BYTE_TOOLS)
+    return not (NO_DESTRUCTIVE and OPERATIONS[operation] is Effect.DESTRUCTIVE)
 
 
 def _domain_enabled(domain: str, disabled: frozenset[str]) -> bool:
@@ -193,6 +189,7 @@ def _domain_enabled(domain: str, disabled: frozenset[str]) -> bool:
 # and the read-only switches never leave the router advertising a domain the client can't actually call.
 _DOMAIN_BLURBS: dict[str, str] = {
     "containers": "what is running, logs, resource use, why one is failing; run, change and remove them",
+    "files": "saved archives: list, read, expand",
     "images": "pull/push/build/tag/save/load/import, prune",
     "networks": "connect/disconnect",
     "volumes": "create/remove",

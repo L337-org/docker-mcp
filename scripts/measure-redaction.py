@@ -465,7 +465,6 @@ async def _surface(session, initialised, configuration: str) -> list[tuple[str, 
     host = hosts[0] if hosts else {}
     notes = " ".join((host.get("redaction") or {}).get("notes") or [])
     read_only = configuration.endswith("-ro")
-    is_global = configuration.startswith("global")
     instructions = initialised.instructions or ""
     if read_only:
         notes_check = (
@@ -481,10 +480,6 @@ async def _surface(session, initialised, configuration: str) -> list[tuple[str, 
         ),
         ("host_list reports the host as redacted, with notes", bool(host.get("redact")) and "[REDACTED:...]" in notes),
         notes_check,
-        (
-            "container_archive_get is withdrawn under global redaction, kept otherwise",
-            ("container_archive_get" not in tools) == is_global,
-        ),
         (
             "container_exec is withdrawn under READONLY, kept otherwise",
             ("container_exec" not in tools) == (configuration == "global-ro"),

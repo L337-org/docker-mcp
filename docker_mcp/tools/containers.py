@@ -22,19 +22,24 @@ from docker_mcp._output import Result, Rows
 from docker_mcp._together import NEVER_TOLERATED, on_host
 from docker_mcp._words import age, moment, readable_size, short_id
 from docker_mcp.backend import containers as backend
+from docker_mcp.backend import files as stored_files
 from docker_mcp.backend._log_lines import LogReading, Stream
 from docker_mcp.backend._record import Done
+from docker_mcp.backend._storage import Stored
 from docker_mcp.backend._utils import drop_none
 from docker_mcp.exceptions import (
     CapabilityError,
     CommandFailedError,
+    DockerMcpError,
     RemoteFailureError,
     StateUnreadError,
     ToolInputError,
 )
 from docker_mcp.objects import container_diagnosis as told
 from docker_mcp.objects import containers as model
+from docker_mcp.objects import files as file_model
 from docker_mcp.objects.containers import Container, ContainerEvent, ContainerState, HealthCheck, Usage
+from docker_mcp.objects.files import DestPath, Saved
 from docker_mcp.server import register
 
 _LOG_LINES = 200
@@ -1254,6 +1259,85 @@ def _commit(  # noqa: DOC101,DOC103,DOC201,DOC501,DOC503
     return _shown(None, document, host=host, image=made, image_id=image_id)
 
 
+# --- files ---------------------------------------------------------------------------------------------
+
+_InIt = Annotated[str, Field(description="In the container")]
+_Overwrite = Annotated[bool, Field(description="Replace a file at `dest_path`")]
+
+
+class Uploaded(Result):  # noqa: DOC601,DOC603
+    """What was copied into a container."""
+
+    name: str
+    path: str
+    files: NotRequired[Annotated[int, Field(description="How many; not known of a compressed archive")]]
+    size: str
+
+
+def _saved(stored: Stored, **more: Any) -> Saved:
+    shown = stored_files.redacted(file_model.saved(stored, stored_files.storage().expires_at(stored)), stored.origin)
+    return cast(Saved, {**shown, **more})
+
+
+@action()
+def _download(  # noqa: DOC101,DOC103,DOC201,DOC501,DOC503
+    host: str | None,
+    container: _Name,
+    path: _InIt,
+    dest_path: DestPath = None,
+    overwrite: _Overwrite = False,
+    extract: Annotated[bool, Field(description="Save it as a folder, and not as a tar archive")] = False,
+) -> Saved:
+    """saves a file or folder of it, running or not, and gives a `file` for `file` to list and read."""
+    if not extract:
+        saved = backend.container_download(container, path, dest_path, overwrite, host=host)
+        return _saved(saved["stored"], **_about_a_link(path, saved))
+    if overwrite:
+        raise ToolInputError("`overwrite` replaces only a file, and `extract` makes a folder. Nothing was saved.")
+    if dest_path is not None:
+        stored_files.storage().check_new_folder(dest_path)
+    saved = backend.container_download(container, path, host=host)
+    archive = saved["stored"]
+    try:
+        folder = stored_files.file_expand(archive.ref, dest_path)
+    except DockerMcpError as exc:
+        raise type(exc)(f"it was saved as the archive {archive.ref!r}, but not as a folder: {exc}") from exc
+    kept = {} if archive.ref in folder.made_room else {"archive": archive.ref}
+    return _saved(folder, **kept, **_about_a_link(path, saved))
+
+
+def _about_a_link(path: str, saved: backend.Downloaded) -> dict[str, str]:
+    if "link" not in saved:
+        return {}
+    return {"note": f"{path!r} is a link, so what it leads to was saved: {saved['link']!r}."}
+
+
+@action()
+def _export(  # noqa: DOC101,DOC103,DOC201
+    host: str | None, container: _Name, dest_path: DestPath = None, overwrite: _Overwrite = False
+) -> Saved:
+    """saves its whole file system, without its volumes, as `download` does one path."""
+    return _saved(backend.container_export(container, dest_path, overwrite, host=host))
+
+
+@action()
+def _upload(  # noqa: DOC101,DOC103,DOC201
+    host: str | None,
+    container: _Name,
+    path: _InIt,
+    file: Annotated[str, Field(description="A stored `file`, or the path of a tar archive on this server's machine")],
+) -> Uploaded:
+    """
+    puts an archive's files in the folder `path`, replacing any of the same name.  A download of `/etc/nginx` holds
+    `nginx/`, so goes back in `/etc`.
+    """
+    done = backend.container_upload(container, path, file, host=host)
+    shown = Uploaded(name=done["name"], path=path, size=readable_size(done["size"]))
+    if "files" in done:
+        shown["files"] = done["files"]
+    return shown
+
+
 # --- removing ----------------------------------------------------------------------------------------
 
 
@@ -1436,7 +1520,8 @@ register(
         about="Make, run, change and remove containers, and run commands in them.  To only read about them, use "
         "`container`.  Each action gives the `status` it left the container in, so "
         "there is no need to look again; one that starts it looks a second later.  `exec`, and `run` with `wait`, "
-        "give the command's output instead, as an error if its exit code is not 0.",
+        "give the command's output instead, as an error if its exit code is not 0.  `download` and `export` give a "
+        "`file` to pass on, never the contents.",
         actions={
             "run": _run,
             "create": _create,
@@ -1450,6 +1535,9 @@ register(
             "update": _update,
             "rename": _rename,
             "commit": _commit,
+            "download": _download,
+            "upload": _upload,
+            "export": _export,
             "remove": _remove,
             "prune": _prune,
         },

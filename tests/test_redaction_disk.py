@@ -12,6 +12,7 @@ from mcp.server.mcpserver.exceptions import ToolError
 
 import docker_mcp._hosts as hosts
 from docker_mcp._hosts import parse_registry
+from docker_mcp.exceptions import MarkerRefusedError
 from docker_mcp.redaction import disk, settings, wire
 from docker_mcp.redaction.redactor import Redactor
 from docker_mcp.redaction.settings import NameRules
@@ -244,36 +245,36 @@ def _tar(**members: str) -> bytes:
     return buffer.getvalue()
 
 
-def test_an_archive_in_band_holding_a_marker_is_refused_naming_the_member():
-    message = _refused("container_archive_put", data=_tar(**{"readme.txt": "hi", "etc__app.conf": f"pw={_MARKER}"}))
-    assert "member 'etc/app.conf' of the archive in `data`" in message
+def _search(data: bytes) -> str:
+    with pytest.raises(MarkerRefusedError) as caught:
+        disk.search_archive("container_upload", io.BytesIO(data), "'upload.tar'", "prod")
+    return str(caught.value)
 
 
-def test_an_archive_from_a_file_holding_a_marker_is_refused(tmp_path):
-    archive = tmp_path / "upload.tar"
-    archive.write_bytes(_tar(**{"app.conf": _MARKER}))
-    message = _refused("container_archive_put", from_file=str(archive))
-    assert "member 'app.conf'" in message and str(archive) in message
+def test_an_archive_holding_a_marker_is_refused_naming_the_member():
+    message = _search(_tar(**{"readme.txt": "hi", "etc__app.conf": f"pw={_MARKER}"}))
+    assert "'etc/app.conf'" in message and "'upload.tar'" in message
 
 
 def test_a_compressed_archive_is_refused():
-    assert "gzip-compressed" in _refused("container_archive_put", data=gzip.compress(_tar(**{"a": "b"})))
+    assert "gzip-compressed" in _search(gzip.compress(_tar(**{"a": "b"})))
 
 
-def test_a_clean_archive_is_uploaded():
-    _runs("container_archive_put", data=_tar(**{"a": "b"}))
+def test_a_clean_archive_is_sent_from_its_start():
+    archive = io.BytesIO(_tar(**{"a": "b"}))
+    wire.refuse_markers("container_upload", archive, "'upload.tar'", "prod")
+    assert archive.tell() == 0
 
 
 def test_an_archive_is_not_searched_on_an_unfiltered_host():
-    _runs("container_archive_put", host="dev", data=_tar(**{"a": _MARKER}))
+    wire.refuse_markers("container_upload", io.BytesIO(_tar(**{"a": _MARKER})), "'upload.tar'", "dev")
 
 
-def test_archive_bytes_are_never_swapped_back():
-    # A marker issued for prod inside the archive is refused, not swapped, even though it would resolve.
-    redactor = wire.REDACTOR
-    redactor.remember(_SECRET, "prod")
-    marker = redactor.redact(f"x {_SECRET}", "prod").split(" ", 1)[1]
-    assert "holds a [REDACTED:...] marker" in _refused("container_archive_put", data=_tar(**{"a": marker}))
+def test_a_marker_the_server_issued_is_refused_in_an_archive_too():
+    # Refused and not swapped back, even though it would resolve.
+    wire.REDACTOR.remember(_SECRET, "prod")
+    marker = wire.REDACTOR.redact(f"x {_SECRET}", "prod").split(" ", 1)[1]
+    assert "holds a [REDACTED:...] marker" in _search(_tar(**{"a": marker}))
 
 
 # ---------- the table ----------

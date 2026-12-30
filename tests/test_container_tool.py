@@ -1,6 +1,7 @@
 """The `container` tool as a client calls it, on a Docker that answers from memory."""
 
 import itertools
+import tarfile
 from datetime import datetime
 from unittest.mock import MagicMock, patch
 
@@ -10,6 +11,7 @@ import pytest
 from docker_mcp import _rows
 from docker_mcp.exceptions import RedactionResetError
 from tests.conftest import docker_clients
+from tests.test_archives import DIR, tar
 
 HOSTS = "dev=ssh://dev, prod=ssh://prod"
 
@@ -17,6 +19,10 @@ HOSTS = "dev=ssh://dev, prod=ssh://prod"
 def wrote(stdout=b"", stderr=b""):
     """What `container.logs` does for a container that wrote these."""
     return lambda **asked: iter([stdout if asked["stdout"] else b"", stderr if asked["stderr"] else b""])
+
+
+# What Docker sends of every container's `/etc`.
+ETC = tar(("etc", *DIR), ("etc/app.conf", "level = debug\nport = 80\n"), ("etc/link", tarfile.SYMTYPE, "app.conf"))
 
 
 def made(name, status="running", text="Up 5 minutes", **config):
@@ -33,13 +39,15 @@ def made(name, status="running", text="Up 5 minutes", **config):
     }
     entry = {"Id": full_id, "Names": [f"/{name}"], "Image": "app:1", "State": status, "Status": text}
     container = MagicMock(entry=entry, id=full_id)
-    container.name = name
+    type(container).name = property(lambda self: self.attrs["Name"].removeprefix("/"))
     container.commit.return_value.attrs = {"Id": "sha256:" + "b" * 64, "RepoTags": ["app:latest"]}
     container.attrs = document
     container.logs.side_effect = wrote(b"2026-01-02T03:04:05Z ready\n", b"2026-01-02T03:04:06Z Error: boom\n")
     container.stats.return_value = {"memory_stats": {"usage": 2048, "limit": 4096}}
     container.top.return_value = {"Titles": ["PID"], "Processes": [["1"]]}
     container.diff.return_value = [{"Kind": 1, "Path": "/new"}]
+    container.get_archive.side_effect = lambda path: (iter([ETC.getvalue()]), {"name": "etc", "linkTarget": ""})
+    container.export.side_effect = lambda: iter([ETC.getvalue()])
     return container
 
 

@@ -1,13 +1,11 @@
 # integration tests for the file-path payload variants — require a real Docker daemon.
 # run with: uv run pytest -m integration
 
-import uuid
 from pathlib import Path
 
 import pytest
 from docker.errors import DockerException
 
-from docker_mcp.backend.containers import container_create, container_export, container_remove
 from docker_mcp.backend.images import image_inspect, image_load, image_pull, image_save
 from tests.integration.conftest import fail_unless_environmental_error
 
@@ -40,16 +38,3 @@ def test_save_to_file_then_load_round_trip(tmp_path: Path):
     assert isinstance(loaded, list)
     # The image is still addressable after the save/load round-trip.
     assert image_inspect(_IMAGE)["Id"]
-
-
-def test_container_export_to_dest_path(tmp_path: Path):
-    name = f"docker-mcp-it-{uuid.uuid4().hex[:8]}"
-    container_create(_IMAGE, command="true", extra_kwargs={"name": name})
-    try:
-        dest = tmp_path / "ct.tar"
-        result = container_export(name, dest_path=str(dest))
-        assert isinstance(result, dict)  # dest_path selects the file form -- see above
-        assert result["bytes_written"] > 0
-        assert dest.stat().st_size == result["bytes_written"]
-    finally:
-        container_remove(name, force=True)

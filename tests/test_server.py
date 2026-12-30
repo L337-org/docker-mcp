@@ -78,13 +78,14 @@ def test_vars_is_offered_by_exactly_the_cli_tools_that_take_a_credential_and_nev
     assert _tools_taking_vars_in_child(["DOCKER_MCP_SERVER_READONLY=1"]) == set()
 
 
-def test_the_file_tools_are_exactly_the_registered_tools_that_write_to_dest_path():
+def test_the_file_tools_are_exactly_the_operations_that_write_to_dest_path():
     from docker_mcp.redaction import wire
 
     taking_dest_path = {
-        name
-        for name, registered in _registered_tools().items()
-        if "dest_path" in (registered.parameters.get("properties") or {})
+        record.tool.operation(name)
+        for record in _tool_registry.values()
+        for name, action in record.tool.actions.items()
+        if "dest_path" in action.takes
     }
     assert set(wire.FILE_TOOLS) == taking_dest_path
 
@@ -111,7 +112,7 @@ def test_the_server_offers_these_tools_and_no_prompts_or_resources():
     result = subprocess.run(  # noqa: S603 - fixed argv, sys.executable, no shell; trusted test input
         [sys.executable, "-c", code], capture_output=True, text=True, env=_env_with([]), check=True
     )
-    assert result.stdout.splitlines() == ["['container', 'container_write']", "0", "0", "0"]
+    assert result.stdout.splitlines() == ["['container', 'container_write', 'file', 'file_write']", "0", "0", "0"]
 
 
 def test_every_tool_is_registered_by_default():
@@ -1008,6 +1009,8 @@ DELIBERATE_CRASHES = {
     # `SystemExit` on an unreadable DOCKER_MCP_SERVER_REDACT or DOCKER_MCP_SERVER_REDACT_NAMES, for the same
     # reason as the DOCKER_MCP_SERVER_HOSTS one above: raised at import, before there is a client to tell.
     ("redaction/settings.py", "load"): 2,
+    # `SystemExit` on a storage setting that cannot be read, for the same reason.
+    ("backend/_storage.py", "load"): 1,
     # Pickling a stored credential would copy it out of this process's memory; only a programming error
     # tries, and no caller can act on the refusal, so its text belongs in the log.
     ("redaction/store.py", "__reduce__"): 1,
@@ -1204,22 +1207,6 @@ def test_a_bare_builtin_raise_is_a_deliberate_crash_or_a_mistake():
         "DockerMcpError subclass (see docker_mcp/exceptions.py) so the caller is told why, or add "
         "the site above with the reason its text belongs only in the log"
     )
-
-
-def test_under_global_redaction_the_byte_tools_are_not_offered():
-    code = (
-        "import asyncio, docker_mcp, tests.stand_in; from docker_mcp.server import mcp; "
-        "print('container_archive_get' in {t.name for t in asyncio.run(mcp.list_tools())})"
-    )
-
-    def run(env_vars):
-        result = subprocess.run(  # noqa: S603 - fixed argv, sys.executable, no shell; trusted test input
-            [sys.executable, "-c", code], capture_output=True, text=True, env=_env_with(env_vars), check=True
-        )
-        return result.stdout.strip()
-
-    assert run(["DOCKER_MCP_SERVER_REDACT=1"]) == "False"
-    assert run([]) == "True"
 
 
 def test_the_docstring_exemption_names_the_decorators_in_use() -> None:

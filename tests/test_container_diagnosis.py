@@ -435,9 +435,9 @@ _ASKED = {
     "container_update": ("web", {"mem_limit": "1g"}),
 }
 # A container removed is not there to diagnose, and Docker's events for an exec are not read.
-_UNRECORDED = {"container_remove", "container_prune", "container_exec", "container_archive_put"}
+_UNRECORDED = {"container_remove", "container_prune", "container_exec", "container_upload"}
 # Made of others here, or writing on the server's side.
-_NOT_ONE_CHANGE = {"container_run", "container_export", "container_archive_get_to_file"}
+_NOT_ONE_CHANGE = {"container_run", "container_export", "container_download"}
 
 
 @pytest.mark.parametrize(

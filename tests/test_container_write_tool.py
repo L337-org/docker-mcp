@@ -15,6 +15,7 @@ from docker_mcp._words import age, moment
 from docker_mcp.exceptions import RedactionResetError
 from docker_mcp.tools import containers as tool
 from tests.test_container_tool import Docker, daemon, daemons, made, wrote  # noqa: F401 - fixtures
+from tests.test_files import stored_archive  # noqa: F401 - a fixture
 
 BEFORE, AFTER = "2026-01-02T03:00:00Z", "2026-01-02T05:00:00Z"  # either side of the time the stand-in's clock says
 
@@ -1058,6 +1059,7 @@ def test_one_that_cannot_start_is_removed_from_the_host_it_was_made_on(daemons, 
 
 
 @pytest.mark.parametrize("marker", ["ro", "nd"])
+@pytest.mark.usefixtures("stored_archive")
 def test_a_hosts_marker_is_held_to_for_each_action(daemons, ask, configure_hosts, marker):  # noqa: F811
     from tests.test_tool_contract import EXAMPLES
 

@@ -58,13 +58,21 @@ The image defaults `DOCKER_HOST` to `unix:///var/run/docker.sock`, so mounting y
 
 ## Host filesystem access
 
-Inside a container, the file-path tools (`image_save`, `container_export`, `image_load` / `container_archive_put` with `from_file`, `container_archive_get_to_file`, and compose `project_dir` / `files`) resolve paths *inside the container*. Bind-mount any directory you want to exchange files through - using the **same path inside and out** keeps host and container paths identical:
+Inside a container, the file-path tools (those with a `dest_path` or a `from_file`, the `upload` action of `container_write` and the compose `project_dir` / `files`) resolve paths *inside the container*. Bind-mount any directory you want to exchange files through - using the **same path inside and out** keeps host and container paths identical:
 
 ```
 -v $HOME/docker-work:$HOME/docker-work
 ```
 
-If you call one of these tools with a path that isn't on a bind mount, the server refuses up front with a message telling you which `-v` to add. (The in-band forms - `data` arguments and `container_archive_get`, capped at 32 MiB - need no mount.)
+If you call one of these tools with a path that isn't on a bind mount, the server refuses up front with a message telling you which `-v` to add.
+
+## Files the server keeps
+
+`container_write` can save files from a container without a path. They go in `/root/.local/state/docker-mcp-server` in this container, and are lost with it unless a volume is mounted there:
+
+```
+-v docker-mcp-files:/root/.local/state/docker-mcp-server
+```
 
 ## Configuration
 

@@ -16,12 +16,12 @@ import os
 import re
 import threading
 from pathlib import Path
-from typing import Any
+from typing import IO, Any
 
 from docker_mcp import _hosts
 from docker_mcp._failures import ANTICIPATED, explain
 from docker_mcp._operations import CONNECTION_CONTROL, OPERATIONS, Effect
-from docker_mcp.exceptions import DockerMcpError, RedactionBudgetError, RemoteFailureError, ToolRefusalError
+from docker_mcp.exceptions import DockerMcpError, RedactionBudgetError, RemoteFailureError
 from docker_mcp.redaction import disk, settings, swap
 from docker_mcp.redaction.harvest import HostHarvest, credential_values
 from docker_mcp.redaction.redactor import Redactor
@@ -32,7 +32,8 @@ logger = logging.getLogger("docker_mcp.redaction")
 REDACTOR = Redactor()
 
 # Operations with no `host` argument, each because it reaches no daemon: the CLI context registry on this
-# machine, and registries and Docker Hub over HTTPS.
+# machine, registries and Docker Hub over HTTPS, and the files this server saved, whose back end redacts them itself
+# for the host each came from.
 # tests/test_operations.py holds this to the operations that take no `host`, so adding one means deciding here
 # whether its output is daemon data.
 NO_DAEMON_TOOLS = frozenset(
@@ -42,6 +43,11 @@ NO_DAEMON_TOOLS = frozenset(
         "context_list",
         "context_remove",
         "context_use",
+        "file_contents",
+        "file_delete",
+        "file_expand",
+        "file_list",
+        "file_read",
         "hub_rate_limit",
         "hub_repo_info",
         "hub_tags",
@@ -51,13 +57,9 @@ NO_DAEMON_TOOLS = frozenset(
     }
 )
 
-# Tools whose output is raw bytes, which cannot be redacted without corrupting the archive.  Under the
-# global switch they are not registered at all; on a redacted host they are refused.
-BYTE_TOOLS = frozenset({"container_archive_get"})
-
-# Tools that write daemon output to a file on the server host, which is not redacted.  A test holds this to
-# the registered tools that take a `dest_path`.
-FILE_TOOLS = ("container_archive_get_to_file", "container_export", "image_save")
+# Operations that write daemon output to a file on the server host, which is not redacted.  A test holds this to
+# those that take a `dest_path`.
+FILE_TOOLS = ("container_download", "container_export", "file_expand", "image_save")
 
 # A Compose project's `.env` file larger than this is not read for the harvest.
 _MAX_ENV_FILE_BYTES = 1024 * 1024
@@ -101,16 +103,6 @@ def _redacted_host(operation: str, host: str | None) -> str | None:
     label = _hosts.default().label if host is None else host
     # An unknown label is left for the call itself to refuse, with its own message.
     return label if label in _hosts.labels() and settings.host_redacted(label) else None
-
-
-def _refuse_bytes_in_band(name: str, arguments: dict[str, Any], label: str) -> str | None:
-    if name not in BYTE_TOOLS:
-        return None
-    return (
-        f"{name} cannot return bytes in band on host {label!r}: its output there is redacted, and replacing "
-        "text inside an archive would corrupt it. Use `container_archive_get_to_file`, which writes it to a file "
-        "on the server host; the file is not redacted. See REDACTION.md."
-    )
 
 
 def _compose_env_file(arguments: dict[str, Any]) -> Path:
@@ -183,6 +175,24 @@ def _harvest_failure(exc: BaseException, label: str, outcome: str) -> RemoteFail
     )
 
 
+def read_credentials(label: str) -> None:  # noqa: DOC503 - raised outside the handler, so as not to chain
+    """Read a redacted host's credentials again, unless that was done a moment ago, so there is something to look for.
+
+    Args:
+        label: the host's label
+
+    Raises:
+        RemoteFailureError: they could not be read
+    """
+    try:
+        _harvest_for(label).ensure_fresh()
+    except ANTICIPATED as exc:
+        failure = _harvest_failure(exc, label, "so the call was not made")
+    else:
+        return
+    raise failure
+
+
 def prepare(  # noqa: DOC503 - some raised by what it calls, one outside its handler so as not to chain
     operation: str, arguments: dict[str, Any], *, command_line: bool = False
 ) -> dict[str, Any]:
@@ -198,8 +208,7 @@ def prepare(  # noqa: DOC503 - some raised by what it calls, one outside its han
         dict: the arguments to call with, the same object when no marker was swapped back
 
     Raises:
-        ToolRefusalError: bytes would be returned in band, or a marker cannot be swapped back or is in a file the
-            call reads
+        MarkerRefusedError: a marker cannot be swapped back or is in a file the call reads
         RedactionBudgetError: no more can be redacted until the server restarts
         RemoteFailureError: the host's credentials could not be read
     """
@@ -212,23 +221,11 @@ def prepare(  # noqa: DOC503 - some raised by what it calls, one outside its han
         return arguments
     if REDACTOR.budget_reached():
         raise RedactionBudgetError(BUDGET_MESSAGE)
-    if (refusal := _refuse_bytes_in_band(operation, arguments, label)) is not None:
-        raise ToolRefusalError(refusal)
     if writes and not _hosts.is_read_only(label):
-        if operation == "container_archive_put":
-            disk.search_archive(operation, arguments, label)
-        else:
-            disk.search_files(operation, arguments, label)
+        disk.search_files(operation, arguments, label)
     # Connection control must work on a host whose client is wedged, which a harvest would fail on.
     if operation not in CONNECTION_CONTROL:
-        try:
-            _harvest_for(label).ensure_fresh()
-        except ANTICIPATED as exc:
-            failure = _harvest_failure(exc, label, "so the call was not made")
-        else:
-            failure = None
-        if failure is not None:
-            raise failure
+        read_credentials(label)
     if operation.startswith("compose_"):
         _harvest_compose_env(arguments, label)
     return arguments
@@ -295,6 +292,21 @@ def redact_arriving_lines(lines: list[str], host: str | None) -> list[tuple[int,
     if not settings.host_redacted(label):
         return list(enumerate(lines))
     return REDACTOR.redact_lines(lines, label)
+
+
+def refuse_markers(operation: str, archive: IO[bytes], source: str, host: str | None) -> None:
+    """Refuse an archive about to go into a container if it holds a marker, which is never swapped back in one.
+
+    Args:
+        operation: the operation about to send it
+        archive: the archive, seekable, which is left at its start
+        source: what to call it in an error
+        host: the host label it is for, or None for the default
+    """
+    label = _hosts.resolve(host).label
+    if settings.host_redacted(label):
+        disk.search_archive(operation, archive, source, label)
+        archive.seek(0)
 
 
 def redact_answer[T](operation: str, answer: T, host: str | None) -> T:

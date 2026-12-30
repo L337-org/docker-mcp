@@ -26,11 +26,16 @@ import docker_mcp
 from docker_mcp import _fields, _hosts, _list, server
 from docker_mcp._actions import ROW_PARAMETERS, Tool
 from docker_mcp._operations import Effect
+from docker_mcp.backend import _storage
 from docker_mcp.exceptions import RemoteFailureError
 from docker_mcp.redaction import settings, wire
 from tests.conftest import _REPO_ROOT, docker_clients, repository_files
 from tests.stand_in import TOOLS as STAND_INS
+from tests.test_archives import DIR, SYM, tar
 from tests.test_container_tool import Docker, daemon, daemons, made, wrote  # noqa: F401 - fixtures
+from tests.test_files import STORED, keep, stored_archive  # noqa: F401 - a fixture
+
+pytestmark = pytest.mark.usefixtures("stored_archive")
 
 OFFERED: dict[str, Tool] = {
     name: record.tool for name, record in server._tool_registry.items() if record.registered and name not in STAND_INS
@@ -59,8 +64,20 @@ EXAMPLES: dict[str, dict[str, dict]] = {
         "update": {"container": "web", "mem_limit": "1g"},
         "rename": {"container": "web", "name": "api"},
         "commit": {"container": "web", "repository": "app"},
+        "download": {"container": "web", "path": "/etc"},
+        "upload": {"container": "web", "path": "/etc", "file": STORED},
+        "export": {"container": "web"},
         "remove": {"container": "web"},
         "prune": {},
+    },
+    "file": {
+        "list": {},
+        "contents": {"file": STORED},
+        "read": {"file": STORED, "path": "etc/app.conf"},
+    },
+    "file_write": {
+        "expand": {"file": STORED},
+        "delete": {"file": STORED},
     },
 }
 CALLS = [(tool, action, arguments) for tool, actions in EXAMPLES.items() for action, arguments in actions.items()]
@@ -70,7 +87,10 @@ CALLS += [("container", "stats", {})]
 CALLS += [
     ("container_write", "run", {"image": "app:1", "wait": True}),
     ("container_write", "prune", {"dry_run": True}),
+    ("container_write", "download", {"container": "web", "path": "/etc", "extract": True}),
 ]
+# Those that ask a host for something.
+ASKING = [call for call in CALLS if "host" in OFFERED[call[0]].actions[call[1]].takes]
 
 
 @pytest.fixture
@@ -239,9 +259,31 @@ def test_a_very_long_name_is_cut_in_the_error(daemon, ask):  # noqa: F811
     assert f"of '{'x' * 64}...' failed" in text
 
 
-def test_a_tool_that_acts_on_something_says_how_to_find_it():
+def test_a_tool_that_acts_on_something_says_how_to_find_it(ask):
     for name, tool in OFFERED.items():
-        assert not tool.target or tool.not_found, name
+        if any("host" in action.takes for action in tool.actions.values()):
+            assert not tool.target or tool.not_found, name
+    # Docker never says that one of these is not found: the storage does.
+    assert 'action "list" of `file`' in ask("file", action="contents", file="f00000000").content[0].text
+
+
+def test_whatever_can_save_a_temporary_file_says_when_it_expires(advertised):
+    from docker_mcp.objects.files import DestPath, Saved
+
+    saving = set()
+    for name, tool in OFFERED.items():
+        for action_name, action in tool.actions.items():
+            saves = action.result is Saved
+            assert saves is ("dest_path" in action.takes), f"{name} {action_name}"
+            if saves:
+                assert action.takes["dest_path"].annotation is DestPath
+                saving.add(name)
+    assert saving
+    for name in saving:
+        assert (
+            "deleted 24 hours after its last use"
+            in advertised[name].input_schema["properties"]["dest_path"]["description"]
+        )
 
 
 def _shapes(action):
@@ -275,7 +317,7 @@ _FURTHER = [
 ]
 
 
-@pytest.mark.parametrize(("tool", "action", "arguments"), CALLS + _FURTHER)
+@pytest.mark.parametrize(("tool", "action", "arguments"), ASKING + _FURTHER)
 def test_a_call_reaches_no_host_but_the_one_it_names(configure_hosts, ask, monkeypatch, tool, action, arguments):
     """One part of it left to the default would read, or change, what has the same name on another machine."""
     configure_hosts("dev=ssh://dev, prod=ssh://prod")
@@ -310,7 +352,7 @@ def test_a_failed_command_is_an_error_not_a_result():
 
 
 @pytest.mark.parametrize("failure", [DockerException("socket closed"), KeyError("Id")])
-@pytest.mark.parametrize(("tool", "action", "arguments"), CALLS)
+@pytest.mark.parametrize(("tool", "action", "arguments"), ASKING)
 def test_a_failure_names_what_was_done_to_what_and_why(ask, caplog, failure, tool, action, arguments):
     with docker_clients(side_effect=failure), caplog.at_level(logging.ERROR):
         result = ask(tool, action=action, **arguments)
@@ -439,9 +481,24 @@ def _what_docker_sends_container_write(docker_client, monkeypatch):
     return [*sent, image, wrote]
 
 
+def _what_is_in_a_stored_archive(docker_client, monkeypatch):
+    """Everything an archive says that the actions on stored files read, saved again each time one is looked for."""
+    sent = {"container": "web", "inside": "/etc", "file": "app.conf", "text": "level = debug", "link": "app.conf"}
+
+    def saved(kept, _=None):
+        archive = tar(("etc", *DIR), (f"etc/{sent['file']}", sent["text"]), ("etc/link", SYM, sent["link"]))
+        return keep(archive, kept, container=sent["container"], inside=sent["inside"])
+
+    monkeypatch.setattr(_storage.Storage, "find", saved)
+    monkeypatch.setattr(_storage.Storage, "all", lambda kept: [saved(kept)])
+    return [sent]
+
+
 SENT = {
     "container": _what_docker_sends_the_container_tool,
     "container_write": _what_docker_sends_container_write,
+    "file": _what_is_in_a_stored_archive,
+    "file_write": _what_is_in_a_stored_archive,
 }
 # The forms of a result that show more than its default does.
 MORE = [{}, {"full": True}, {"timestamps": True}, {"fields": ["Config", "State", "Args"]}]
@@ -477,7 +534,10 @@ def test_a_secret_is_replaced_as_it_arrives_wherever_docker_sends_it(
                 assert "pl4nted" not in text and "k9Vw3" not in text, (key, call)
                 shown += "[REDACTED:" in text
         holder[key] = kept
-    assert shown, "nothing planted reached a result, so this showed nothing"
+    # A deletion says only the reference, which is the server's own.
+    assert shown or (tool, action) == ("file_write", "delete"), (
+        "nothing planted reached a result, so this showed nothing"
+    )
 
 
 @pytest.mark.parametrize(("tool", "action", "arguments"), CALLS)
@@ -490,8 +550,8 @@ def test_whatever_docker_leaves_empty_the_result_has_its_shape(
 ):
     # An empty value is dropped from a result, so a key that can be empty must not be one its shape requires.
     for holder, key in [place for sent in SENT[tool](daemon, monkeypatch) for place in _texts_in(sent)]:
-        if str(key).casefold() == "id":
-            continue  # the one thing Docker always gives
+        if str(key).casefold() == "id" or key == "Name":
+            continue  # which Docker always gives
         kept, holder[key] = holder[key], ""
         assert "does not have the shape" not in _answer(tool, action=action, **arguments), key
         holder[key] = kept
@@ -533,7 +593,7 @@ def test_an_empty_log_on_a_redacted_host_is_an_answer(daemon, ask, redacted):  #
     assert ask("container", action="logs", container="web").structured_content == {"lines": [], "whole_log": True}
 
 
-@pytest.mark.parametrize(("tool", "action", "arguments"), CALLS)
+@pytest.mark.parametrize(("tool", "action", "arguments"), ASKING)
 def test_a_failures_text_is_redacted(ask, redacted, tool, action, arguments):
     with docker_clients(side_effect=DockerException(f"bad {redacted}")):
         text = ask(tool, action=action, **arguments).content[0].text
@@ -607,6 +667,9 @@ def test_with_several_hosts_the_schema_names_them_and_only_a_reading_tool_takes_
         "print(json.dumps({tool.name: tool.input_schema['properties'].get('host') for tool in tools}))"
     )
     for name, host in json.loads(_child(code, DOCKER_MCP_SERVER_HOSTS="a=ssh://a, b=ssh://b")).items():
+        if host is None:
+            assert OFFERED[name].target == "file"
+            continue
         if not OFFERED[name].several_hosts:
             assert "anyOf" not in host
             continue

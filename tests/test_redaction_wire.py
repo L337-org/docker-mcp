@@ -105,15 +105,6 @@ def test_at_the_budget_every_call_to_a_redacted_host_is_refused_before_it_runs(_
     assert wrapped(host="dev") == "x"
 
 
-@pytest.mark.parametrize("name", ["container_archive_get"])
-def test_bytes_in_band_are_refused_on_a_redacted_host_only(_setup, name):
-    wrapped, calls = _tool(b"tar bytes", name=name)
-    with pytest.raises(ToolError, match=f"{name} cannot return bytes in band on host 'prod'"):
-        wrapped(host="prod")
-    assert calls == []
-    assert wrapped(host="dev") == b"tar bytes"
-
-
 @pytest.mark.parametrize("name", ["container_export", "image_save"])
 def test_writing_bytes_to_a_file_stays_allowed_on_a_redacted_host(_setup, monkeypatch, name):
     monkeypatch.setattr(hosts, "_registry", parse_registry("dev=ssh://dev, prod=ssh://prod(redact)"))
@@ -258,12 +249,12 @@ def test_redaction_md_names_exactly_the_tools_that_reach_no_daemon():
     assert all(any(fnmatch.fnmatch(tool, p) for tool in tools) for p in patterns)
 
 
-def test_redaction_md_names_exactly_the_byte_and_file_tools():
+def test_redaction_md_names_exactly_the_file_tools():
     import re
 
-    bullet = _redaction_md_section("## Where redaction applies", "**Raw bytes cannot be redacted**")
+    bullet = _redaction_md_section("## Where redaction applies", "**Files on disk are not redacted**")
     named = set(re.findall(r"`([a-z]+_[a-z_]+)`", bullet))  # tool and argument names, not the `redact` option
-    assert named == set(wire.BYTE_TOOLS) | set(wire.FILE_TOOLS)
+    assert named == set(wire.FILE_TOOLS)
 
 
 def test_an_unterminated_quoted_env_value_is_not_harvested():

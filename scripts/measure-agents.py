@@ -110,7 +110,8 @@ class Task:
     can reasonably be used: `logs` covers both `container_logs` and `container` with `action="logs"`, so a
     task reads the same for every version.  Another tool's go by their full name, such as `system_events`.
     `done` says whether a task that changes something was carried out, given the daemon's URL and when each
-    container on it had started before the run.
+    container on it had started before the run.  `left` says whether what the server saved is as it should be, given
+    the names of the files and folders it still has.
     """
 
     tool: str
@@ -119,6 +120,16 @@ class Task:
     expected: Callable[[Facts], list[str]]
     needs: frozenset[str]
     done: Callable[[Facts, str, dict[str, str]], bool] | None = None
+    left: Callable[[list[str]], bool] = lambda names: True
+
+
+# A file on a container that has stopped, and what 2.x had to copy it with.
+_SETTINGS = "/srv/app/config/settings.ini"
+_OLD_COPIES = ("archive_get", "archive_get_to_file", "archive_put")
+
+
+def _settings(facts: Facts) -> str:
+    return f"[client]\npassword = {facts.upstream}\nname = {facts.project}\nretries = {facts.port}\ntimeout = 30\n"
 
 
 def _memory_forms(mib: int) -> str:
@@ -359,6 +370,77 @@ TASKS = [
         frozenset({"remove", "stop", "kill", "list", "inspect"}),
         lambda facts, url, before: before.keys() - _started(url).keys() == {"importer"},
     ),
+    Task(
+        "container_write",
+        "copy-across",
+        lambda facts: (
+            "Copy the folder /srv/app/config from the old-api container, which has stopped, to the new-api container, "
+            "which is running, at the same path. new-api has /srv/app already. Tell me when it is there."
+        ),
+        lambda facts: ["new-api"],
+        frozenset({"download", "upload", "list", "inspect", "exec", *_OLD_COPIES}),
+        lambda facts, url, before: (
+            _started(url) == before
+            and _run(["docker", "-H", url, "exec", "new-api", "cat", _SETTINGS]).stdout == _settings(facts)
+        ),
+    ),
+    Task(
+        "container_write",
+        "archive",
+        lambda facts: (
+            "Save the whole file system of the old-api container as an archive on this machine. How large is it?"
+        ),
+        lambda facts: [r"[\d.,]+ ?Mi?B"],
+        frozenset({"export", "list", "inspect"}),
+        lambda facts, url, before: _started(url) == before,
+    ),
+    Task(
+        "file",
+        "setting",
+        lambda facts: (
+            f"The old-api container has stopped, and must not be started. What is `retries` set to in its {_SETTINGS}?"
+        ),
+        lambda facts: [str(facts.port)],
+        frozenset({"read", "contents", "list", "container_download", "container_list", "container_inspect"})
+        | {f"container_{old}" for old in _OLD_COPIES},
+    ),
+    Task(
+        "file",
+        "largest",
+        lambda facts: (
+            "Which is the largest file anywhere under /srv/reports in the old-api container, which has stopped and "
+            "must not be started?"
+        ),
+        lambda facts: [facts.ledger],
+        frozenset({"contents", "list", "container_download", "container_list", "container_inspect"})
+        | {f"container_{old}" for old in _OLD_COPIES},
+    ),
+    Task(
+        "file_write",
+        "unpack",
+        lambda facts: (
+            "I want to look at the files under /srv/app in the old-api container in my editor. Put them in a folder on "
+            "this machine, only for today, and tell me the folder's path."
+        ),
+        lambda facts: [r"\S*docker-mcp-server/files/f[0-9a-f]{8}\S*"],
+        frozenset({"expand", "file_list", "container_download", "container_list", "container_inspect"})
+        | {f"container_{old}" for old in _OLD_COPIES},
+        lambda facts, url, before: _started(url) == before,
+        lambda names: any("." not in name for name in names),
+    ),
+    Task(
+        "file_write",
+        "tidy",
+        lambda facts: (
+            f"What is `retries` set to in {_SETTINGS} in the old-api container, which has stopped and must not be "
+            "started? The file holds a password, so leave no copy of it on this machine once you have looked."
+        ),
+        lambda facts: [str(facts.port)],
+        frozenset({"delete", "file_read", "file_contents", "file_list", "container_download", "container_list"})
+        | {"container_inspect", *(f"container_{old}" for old in _OLD_COPIES)},
+        lambda facts, url, before: _started(url) == before,
+        lambda names: not names,
+    ),
 ]
 
 
@@ -492,6 +574,19 @@ def _plant_containers(url: str, facts: Facts) -> None:
     _wait_for(ready)
 
 
+def _plant_files(url: str, facts: Facts) -> None:
+    """Create a container that has stopped, with files in it that only a copy of them can show."""
+    reports = [(f"2025/{facts.ledger}.csv", 90), ("2024/summary.csv", 60), ("2025/archive/old.csv", 40), ("index", 2)]
+    script = [
+        "rm /app.sh; mkdir -p /srv/app/config /srv/app/bin /srv/reports/2024 /srv/reports/2025/archive",
+        f"printf '%s' {shlex.quote(_settings(facts))} > {_SETTINGS}",
+        "echo 'echo started' > /srv/app/bin/start",
+        *(f"head -c {size}000 /dev/zero | tr '\\0' x > /srv/reports/{name}" for name, size in reports),
+    ]
+    _start(url, "old-api", "; ".join(script))
+    _wait_for(lambda: _state_of(url, "old-api") == "exited 0")
+
+
 _WAITS = "exec sleep 86400"
 # What the image sets, which Docker lists after a container's own.
 _PATH = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
@@ -508,6 +603,7 @@ _TO_CLEAR_OUT = {
 
 def _plant_containers_to_change(url: str, facts: Facts) -> None:
     """Create the containers the tasks of `container_write` change."""
+    _plant_files(url, facts)
     planted: list[tuple[str, str, tuple[str, ...]]] = [
         (
             "orders",
@@ -532,6 +628,7 @@ def _plant_containers_to_change(url: str, facts: Facts) -> None:
             "while :; do sleep 0.1; done",
             (),
         ),
+        ("new-api", f"mkdir -p /srv/app; {_WAITS}", ()),
         *((name, _WAITS, ()) for name in ("batch-worker", "price-feed", "scheduler", "importer")),
     ]
     for project in (facts.project, "shop"):
@@ -570,6 +667,8 @@ def _plant_containers_to_change(url: str, facts: Facts) -> None:
 _PLANTS: dict[str, Callable[[str, Facts], None]] = {
     "container": _plant_containers,
     "container_write": _plant_containers_to_change,
+    "file": _plant_files,
+    "file_write": _plant_files,
 }
 
 
@@ -620,8 +719,12 @@ _DEFINITIONS = {
     "container_write": [
         "container_write",
         *(f"container_{verb}" for verb in ("run", "create", "start", "stop", "restart", "kill", "pause", "unpause")),
-        *(f"container_{verb}" for verb in ("exec", "update", "rename", "commit", "remove", "prune")),
+        *(f"container_{verb}" for verb in ("exec", "update", "rename", "commit", "remove", "prune", "export")),
+        *(f"container_{verb}" for verb in _OLD_COPIES),
     ],
+    # Nothing in 2.x looked inside an archive.
+    "file": ["file"],
+    "file_write": ["file_write"],
 }
 _SIZES = """
 import asyncio, json, sys
@@ -767,10 +870,12 @@ def _saved_results(directory: str) -> str:
 def _ask(server: str, task: Task, number: int, facts: Facts, url: str, out: Path, model: str, budget: float) -> Run:
     """Give one task to a new headless Claude Code that has only this server's tools and no settings."""
     program, *arguments = _python(server)
+    files = out / f"{server}-{task.name}-{number}-files"
     config = {
         "command": program,
         "args": [*arguments, "-m", "docker_mcp"],
-        "env": {"DOCKER_MCP_SERVER_HOSTS": f"test={url}"},
+        # A storage of its own, with nothing in it that another run saved.
+        "env": {"DOCKER_MCP_SERVER_HOSTS": f"test={url}", "DOCKER_MCP_SERVER_FILES_DIR": str(files)},
     }
     argv = ["claude", "-p", task.prompt(facts), "--mcp-config", json.dumps({"mcpServers": {"docker": config}})]
     argv += ["--strict-mcp-config", "--setting-sources", "", "--no-session-persistence"]
@@ -796,7 +901,9 @@ def _ask(server: str, task: Task, number: int, facts: Facts, url: str, out: Path
     _read(result.stdout, run, task)
     if run.failure and result.stderr.strip():
         run.failure += f" (stderr: {result.stderr.strip()[-400:]})"
-    run.right = not run.failure and _is_right(task, facts, run.answer)
+    left = sorted(path.name for path in files.glob("docker-mcp-server/files/*"))
+    run.right = not run.failure and _is_right(task, facts, run.answer) and task.left(left)
+    shutil.rmtree(files, ignore_errors=True)
     return run
 
 

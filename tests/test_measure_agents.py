@@ -191,15 +191,24 @@ def test_a_run_that_did_not_finish_says_why(events, failure) -> None:
         ("stopped", "It crashed, and has stopped", False),
         ("out-of-memory", "It ran out of memory: its limit is 31 MiB", True),
         ("out-of-memory", "It ran out of memory", False),
+        ("archive", "It is 8.3 MiB", True),
+        ("archive", "It is saved", False),
+        ("unpack", "They are in `/tmp/x/docker-mcp-server/files/f0123abcd/app`", True),
+        ("unpack", "They are in /srv/app", False),
     ],
 )
 def test_an_answer_is_right_only_with_every_planted_fact(task, answer, right) -> None:
     assert agents._is_right(TASKS[task], FACTS, answer) is right
 
 
+def test_what_a_run_leaves_in_the_storage_is_judged_too() -> None:
+    assert TASKS["tidy"].left([]) and not TASKS["tidy"].left(["f0123abcd.tar"])
+    assert TASKS["unpack"].left(["f0123abcd", "f4567abcd.tar"]) and not TASKS["unpack"].left(["f4567abcd.tar"])
+
+
 def test_the_question_does_not_give_the_answer_away() -> None:
     # Those that only ask for a change have nothing to tell, and are judged by what `done` finds on the daemon.
-    only_done = {"prepare", "freeze", "restart-one", "snapshot", "replace", "get-rid"}
+    only_done = {"prepare", "freeze", "restart-one", "snapshot", "replace", "get-rid", "copy-across"}
     given_away = {task.name for task in agents.TASKS if agents._is_right(task, FACTS, task.prompt(FACTS))}
     assert given_away == only_done
     assert all(TASKS[name].done for name in only_done)

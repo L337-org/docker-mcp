@@ -38,15 +38,18 @@ The practical mental model for finding your way around:
 │   ├── exceptions.py      # the project's exception types
 │   ├── redaction/         # credential redaction of what the server returns; not access control (see REDACTION.md)
 │   ├── backend/           # everything that reaches Docker, one file per Docker feature area; knows nothing about MCP
+│   │   ├── _archives.py   # looking inside a tar archive and expanding one, trusting nothing in it (private)
 │   │   ├── _cli.py        # cross-platform subprocess helper for docker CLI shell-outs (private)
 │   │   ├── _labels.py     # provenance labels stamped on the objects the server creates (private)
 │   │   ├── _log_lines.py  # a log split into its lines, redacted (private)
 │   │   ├── _record.py     # what this server did to each container, for a diagnosis to go by (private)
 │   │   ├── _results.py    # large results: output through a file, search filters, paging from memory (private)
 │   │   ├── _ssh_proxy.py  # paramiko SSH plumbing shared by the CLI-backed tools (private)
+│   │   ├── _storage.py    # the files the server keeps: where, how long for, and what is deleted to make room (private)
 │   │   ├── _utils.py      # shared helpers (drop_none, join_bounded, MAX_PAYLOAD_BYTES) (private)
 │   │   ├── system.py      # DockerClient connection + lazy `_get_client()` helper
 │   │   ├── containers.py
+│   │   ├── files.py       # the stored files where they meet Docker: what uses a folder, and redaction
 │   │   ├── images.py
 │   │   ├── networks.py
 │   │   ├── volumes.py
@@ -65,7 +68,8 @@ The practical mental model for finding your way around:
 │   │   └── registry.py    # OCI v2 registries + Docker Hub HTTPS APIs (no daemon)
 │   ├── objects/           # what a client is shown of each kind of Docker object, one module for each
 │   └── tools/             # what the server offers to clients, built on `backend/`
-│       └── containers.py  # the `container` tool
+│       ├── containers.py  # the `container` and `container_write` tools
+│       └── files.py       # the `file` and `file_write` tools
 ├── tests/                 # pytest suite, mirrors `docker_mcp/backend/` and `docker_mcp/tools/`
 │   └── integration/       # tests that hit a real Docker daemon or docker.io
 ├── assets/                # bundle assets (e.g. the .mcpb icon) packed into the Desktop Extension

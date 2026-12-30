@@ -11,6 +11,7 @@ from docker_mcp.backend.images import image_remove
 from docker_mcp.backend.volumes import volume_remove
 from docker_mcp.server import _tool_registry
 from tests.integration.conftest import SSH_HOST
+from tests.integration.test_stored_files import FILE_ACTIONS
 
 _IMAGE = "alpine:3"
 _FAILS = ["sh", "-c", "echo 'FATAL no such file' >&2; exit 4"]
@@ -376,4 +377,4 @@ def test_every_action_was_tried():
     """Last, so that an action added later cannot go without a test against a real daemon."""
     if len(_USED) < 2:
         pytest.skip("the tests above were not run with this one")
-    assert _USED == set(_tool_registry["container_write"].tool.actions)
+    assert _USED == set(_tool_registry["container_write"].tool.actions) - FILE_ACTIONS
