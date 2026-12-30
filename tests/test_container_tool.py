@@ -186,7 +186,7 @@ def test_every_way_to_choose_reaches_docker_as_its_filter(daemon, read):
         filters={"label": "x=1", "network": ["n"], "is-task": True, "since": "a", "before": "b"},
     )
     assert daemon.containers.list.call_args.kwargs["filters"] == {
-        "name": [r"w\.b"],
+        "name": [r"(?i)w\.b"],
         "label": ["x=1", "team", "com.docker.compose.project=shop"],
         "status": ["exited", "dead"],
         "since": ["a"],
@@ -513,9 +513,9 @@ def test_a_part_that_cannot_be_read_does_not_lose_the_others(daemon, read):
 
 def test_list_takes_part_of_a_name_or_of_several(daemon, read):
     read("list", name=["web", "a.b"])
-    assert daemon.containers.list.call_args.kwargs["filters"]["name"] == ["web", r"a\.b"]
+    assert daemon.containers.list.call_args.kwargs["filters"]["name"] == ["(?i)web", r"(?i)a\.b"]
     read("list", name="web")
-    assert daemon.containers.list.call_args.kwargs["filters"]["name"] == ["web"]
+    assert daemon.containers.list.call_args.kwargs["filters"]["name"] == ["(?i)web"]
 
 
 def test_inspect_gives_every_setting_that_is_not_the_default(daemon, read):

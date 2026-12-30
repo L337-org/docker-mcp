@@ -59,15 +59,17 @@ def test_list_and_inspect_agree(read, running):
     document = read("inspect", container=running, full=True)["container"]["raw"]
     assert len(document["Id"]) == 64
     known = {name.casefold() for name in model.Container.__annotations__}
-    assert {key for key in document if key.casefold() in known} == set(model.IN_BOTH)
+    in_both = {key for key in document if key.casefold() in known}
+    assert in_both == {"Id", "Name", "Image", "State", "Mounts"}
+    assert "raw" not in read("inspect", container=running, fields=list(in_both))["container"]
     # Each of Docker's own names is found in any case, whatever this Docker has.
-    others = {key.lower(): value for key, value in document.items() if key not in model.IN_BOTH}
+    others = {key.lower(): value for key, value in document.items() if key not in in_both}
     found = read("inspect", container=running, fields=list(others))["container"]["raw"]
     found = {key.lower(): value for key, value in found.items()}
     # Its check runs every second, and is among these only while it does.
     assert "execids" in found
     assert found | {"execids": None} == others | {"execids": None}
-    [row] = read("list", name=["no-such-container", running])["containers"]
+    [row] = read("list", name=["no-such-container", running.upper()], state="Running")["containers"]
     assert row["name"] == running
     [row] = read("list", name=running, fields=["State.Pid", "limits"])["containers"]
     assert row["raw"]["State.Pid"] > 0

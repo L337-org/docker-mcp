@@ -23,6 +23,9 @@ Filters = Annotated[
     dict[str, str | int | bool | list[str]] | None, Field(description="Docker's other filters for a list")
 ]
 
+# The Engine's filters whose values are its own words, each of them in small letters.
+_WORDS = ("status", "health")
+
 
 def several(value: Any) -> list[Any]:
     """The values given to a parameter that takes one or a list.
@@ -50,7 +53,8 @@ def labels_wanted(label: str | list[str] | None, project: str | None) -> list[st
     Returns:
         list: every label an object must have
     """
-    return several(label) + ([f"{COMPOSE_LABEL}project={project}"] if project else [])
+    # Compose accepts a project's name only in small letters.
+    return several(label) + ([f"{COMPOSE_LABEL}project={project.lower()}"] if project else [])
 
 
 def engine_filters(
@@ -76,14 +80,15 @@ def engine_filters(
         ToolInputError: the Engine has no such filter for these, or reads only one of the values
     """
     chosen: dict[str, list[Any]] = {}
-    for key, value in (filters or {}).items():
+    for given, value in (filters or {}).items():
+        key = given.lower()
         if key not in accepted:
             near = closest(key, accepted)
             hint = f"did you mean `{near}`? " if near else ""
             raise ToolInputError(
                 f"`filters` has a key Docker does not accept for {of}: {hint}It accepts {names(sorted(accepted))}."
             )
-        chosen[key] = several(value)
+        chosen[key] = [str(item).lower() for item in several(value)] if key in _WORDS else several(value)
     for key, value in named.items():
         if value:
             chosen.setdefault(key, []).extend(several(value))

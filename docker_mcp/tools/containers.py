@@ -162,7 +162,7 @@ def _list(  # noqa: DOC101,DOC103,DOC201
     every container, running ones first, each with name, image, state, health, ports, Compose project, and networks
     while it runs.  `fields` or `full` for more costs a request per container, whatever the `limit`.
     """
-    fields = as_spelt(fields, _SUMMARY_FIELDS, model.IN_BOTH)
+    fields = as_spelt(fields, _SUMMARY_FIELDS)
     chosen = engine_filters(
         filters,
         model.LIST_FILTERS,
@@ -175,6 +175,9 @@ def _list(  # noqa: DOC101,DOC103,DOC201
         },
         one_only=("since", "before"),
     )
+    if "name" in chosen:
+        # Not for a prune, which would then remove more than was named.
+        chosen["name"] = [f"(?i){name}" for name in chosen["name"]]
     rows = [model.row(entry) for entry in backend.container_list(chosen or None, host=host)]
     if count:
         return Containers(counts=count_by(rows, "state"))
@@ -320,7 +323,7 @@ def _inspect(  # noqa: DOC101,DOC103,DOC201
     """
     one container's state, and every setting that is not the default.
     """
-    fields = as_spelt(fields, _SUMMARY_FIELDS, model.IN_BOTH)
+    fields = as_spelt(fields, _SUMMARY_FIELDS)
     document = backend.container_inspect(container, host=host)
     if full or (fields is not None and "status" not in fields):
         return OneContainer(container=select(model.summary(document), document, fields, full))
@@ -570,7 +573,9 @@ _Timeout = Annotated[
 ]
 _Grace = Annotated[int | None, Field(ge=0, description="Before it is killed; the container's own setting, or 10")]
 _Ports = Annotated[list[str] | None, Field(description="`8080:80`, `127.0.0.1:8080:80/udp`, or `80` for any free port")]
-_Volumes = Annotated[list[str] | None, Field(description="`source:destination`, with `:ro` for read-only")]
+_Volumes = Annotated[
+    list[str] | None, Field(description="`source:destination`, `:ro` for read-only; a host path must exist")
+]
 
 
 _Warnings = Annotated[list[str], Field(description="Docker's own, such as of a setting it ignored")]
@@ -680,7 +685,7 @@ def _bindings(ports: list[str]) -> dict[str, list[tuple[str, int | None]]]:
 
 
 def _limits_as_docker_py(mem_limit: str | int | None, cpus: float | None, restart_policy: str | None) -> dict[str, Any]:
-    policy, _, retries = (restart_policy or "").partition(":")
+    policy, _, retries = (restart_policy or "").lower().partition(":")
     return drop_none(
         mem_limit=mem_limit,
         # Not `nano_cpus`, which docker-py cannot change on a container that has it.

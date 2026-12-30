@@ -64,17 +64,17 @@ def test_an_object_docker_gives_no_id_is_told_by_its_name():
 def test_a_name_that_is_neither_a_field_nor_a_path_is_refused():
     for wrong, message in (("imge", "did you mean `image`"), ("zzz", "summary has `name`, `id`, `image`")):
         with pytest.raises(ToolInputError, match=message):
-            select(SUMMARY, DOCUMENT, as_spelt([wrong], SUMMARY, ()), False)
+            select(SUMMARY, DOCUMENT, as_spelt([wrong], SUMMARY), False)
 
 
 def test_a_field_may_be_given_in_any_case():
     known = ["name", "state", "status"]
     asked = ["NAME", "Status", "state", "config", "MOUNTS", "state.pid", "Other"]
-    spelt = as_spelt(asked, known, ["State"])
+    spelt = as_spelt(asked, known)
     assert spelt == ["name", "status", "state", "Config", "MOUNTS", "state.pid", "Other"]
-    # Both have one: the summary's is `state`, and Docker's `State`.
-    assert as_spelt(["State", "STATE"], known, ["State"]) == ["State", "state"]
-    assert as_spelt(None, known, ()) is None
+    # Docker's document has a `State` too, but agents that ask for that want the word.
+    assert as_spelt(["State", "STATE", "State.Pid"], known) == ["state", "state", "State.Pid"]
+    assert as_spelt(None, known) is None
 
 
 def test_a_path_may_be_given_in_any_case():
@@ -94,5 +94,5 @@ def test_a_path_may_be_given_in_any_case():
 @pytest.mark.parametrize("name", ["NewSetting", "newsetting", "newSetting", "NEWSETTING"])
 def test_what_docker_adds_later_is_found_in_any_case(name):
     document = DOCUMENT | {"NewSetting": {"On": True}}
-    [value] = select(SUMMARY, document, as_spelt([name], SUMMARY, ()), False)["raw"].values()
+    [value] = select(SUMMARY, document, as_spelt([name], SUMMARY), False)["raw"].values()
     assert value == {"On": True}

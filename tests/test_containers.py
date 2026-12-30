@@ -70,6 +70,41 @@ def test_a_container_is_made_with_docker_pys_options_and_its_provenance(containe
     assert options["labels"] == {"team": "infra", "docker-mcp-server.tool": "mine"}
 
 
+@pytest.mark.parametrize(
+    ("volume", "mount"),
+    [
+        ("/srv/a:/a", {"Source": "/srv/a", "ReadOnly": False}),
+        ("/srv/a:/a:ro", {"Source": "/srv/a", "ReadOnly": True}),
+        ("/srv/a:/a:rw,cached", {"Source": "/srv/a", "ReadOnly": False, "Consistency": "cached"}),
+        ("/srv/a:/a:ro,rslave", {"Source": "/srv/a", "ReadOnly": True, "BindOptions": {"Propagation": "rslave"}}),
+        ("C:\\srv:/a:ro", {"Source": "C:\\srv", "ReadOnly": True}),
+        # Volumes, a pipe, what only a volume can have, and what is Docker's to refuse.
+        *((each, None) for each in ("data:/a:ro", "/a", "//./pipe/docker_engine://./pipe/x", "/srv/a:/a:ro,z")),
+        *((each, None) for each in ("/srv/a:/a:ro,rw", "./a:/a", "/srv/a:/a:new")),
+    ],
+)
+def test_a_hosts_folder_is_mounted_so_that_docker_refuses_one_that_is_not_there(container, volume, mount):
+    container_create("app", extra_kwargs={"volumes": [volume], "mounts": [{"Target": "/b"}]})
+    given = container.client.containers.create.call_args.kwargs
+    if mount is None:
+        assert (given["volumes"], given["mounts"]) == ([volume], [{"Target": "/b"}])
+    else:
+        assert "volumes" not in given
+        assert given["mounts"] == [{"Target": "/b"}, {"Target": "/a", "Type": "bind"} | mount]
+
+
+def test_a_folder_that_is_not_there_is_named_as_it_was_given(container):
+    said = 'invalid mount config for type "bind": bind source path does not exist: /host_mnt/srv/a'
+    container.client.containers.create.side_effect = APIError("400", MagicMock(status_code=400), said)
+    with pytest.raises(ToolInputError, match="'/srv/a' is not there on the Docker host.*Nothing was made"):
+        container_create(
+            "app", extra_kwargs={"volumes": {"/a": {"bind": "/x"}, "/srv/a": {"bind": "/a", "mode": "ro"}}}
+        )
+    container.client.containers.create.side_effect = APIError("400", MagicMock(status_code=400), "something else")
+    with pytest.raises(APIError):
+        container_create("app", extra_kwargs={"volumes": ["/srv/a:/a"]})
+
+
 @pytest.mark.parametrize("created_by", ["container_create", "container_run"])
 def test_the_provenance_label_names_what_made_it(container, created_by):
     container_create("nginx", created_by=created_by)

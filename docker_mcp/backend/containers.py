@@ -20,7 +20,8 @@ import docker.errors
 import requests.exceptions
 import urllib3.exceptions
 from docker.models.containers import Container
-from docker.utils import parse_bytes
+from docker.types import Mount
+from docker.utils import convert_volume_binds, parse_bytes
 
 from docker_mcp import _hosts
 from docker_mcp._failures import ANTICIPATED, reason
@@ -356,7 +357,62 @@ class Created(TypedDict):
 _NO_SUCH_OPTION = "`extra_kwargs` has an option docker-py does not: {}"
 
 
-def container_create(
+# A host's folder or file, and where in the container.  Not a Windows pipe, which starts with two slashes.
+_FROM_THE_HOST = re.compile(
+    r"(?P<source>/(?!/)[^:]*|[A-Za-z]:[\\/][^:]*):(?P<target>/[^:]*|[A-Za-z]:[\\/][^:]*)(?::(?P<how>[^:]*))?"
+)
+_PROPAGATIONS = {"private", "rprivate", "shared", "rshared", "slave", "rslave"}
+_CONSISTENCIES = {"consistent", "cached", "delegated"}
+_NOT_THERE = "bind source path does not exist"
+
+
+def _as_mount(volume: str) -> Mount | None:
+    """A host's folder as a mount, which Docker refuses if it is not there; as a volume it makes an empty one.
+
+    Args:
+        volume: it as `docker run --volume` takes it
+
+    Returns:
+        Mount or None: the mount, or None for what is not one or cannot be: only a volume can be relabelled for SELinux
+    """
+    if not (found := _FROM_THE_HOST.fullmatch(volume)):
+        return None
+    how = set(filter(None, (found["how"] or "").split(",")))
+    propagation, consistency = how & _PROPAGATIONS, how & _CONSISTENCIES
+    access = how - propagation - consistency
+    if not access <= {"ro", "rw"} or max(map(len, (propagation, consistency, access))) > 1:
+        return None
+    return Mount(
+        found["target"],
+        found["source"],
+        type="bind",
+        read_only=access == {"ro"},
+        propagation=next(iter(propagation), None),
+        # One of `_CONSISTENCIES`, which the type checker cannot tell.
+        consistency=cast(Any, next(iter(consistency), None)),
+    )
+
+
+def _mounting(options: dict[str, Any]) -> list[Mount]:
+    """Turn the volumes among the options that are a host's folders into mounts.
+
+    Args:
+        options: docker-py's, which this changes
+
+    Returns:
+        list: those mounts
+    """
+    volumes = convert_volume_binds(options.pop("volumes", None) or [])
+    made = {volume: _as_mount(volume) for volume in volumes}
+    mounts = [mount for mount in made.values() if mount]
+    if others := [volume for volume, mount in made.items() if not mount]:
+        options["volumes"] = others
+    if mounts:
+        options["mounts"] = [*(options.get("mounts") or ()), *mounts]
+    return mounts
+
+
+def container_create(  # noqa: DOC503 - Docker's own error is raised again as it is
     image: str,
     command: str | list[str] | None = None,
     extra_kwargs: dict[str, Any] | None = None,
@@ -376,9 +432,10 @@ def container_create(
         Created: it, and what Docker warned of
 
     Raises:
-        ToolInputError: docker-py has no such option
+        ToolInputError: docker-py has no such option, or the host no such folder to mount
     """
     options = dict(extra_kwargs or {})
+    mounts = _mounting(options)
     options |= drop_none(labels=with_provenance(options.get("labels"), created_by))
     client = _get_client(host)
     warnings: list[str] = []
@@ -393,6 +450,17 @@ def container_create(
             container = containers.create(image, command, **options)
     except TypeError as exc:
         raise ToolInputError(_NO_SUCH_OPTION.format(exc)) from exc
+    except docker.errors.APIError as exc:
+        said = str(exc.explanation)
+        if _NOT_THERE not in said:
+            raise
+        # Docker Desktop puts a folder of its own before the path.
+        sources = [mount["Source"] for mount in mounts if said.endswith(mount["Source"])]
+        source = max(sources, key=len, default=said.rpartition(": ")[2])
+        raise ToolInputError(
+            f"{source!r} is not there on the Docker host, so it cannot be mounted. Nothing was made. Correct the "
+            "path, or make the folder first."
+        ) from exc
     note(cast(str, container.id), "create", began)
     return {"document": redact_arrival(container.attrs, host), "warnings": redact_arrival(warnings, host)}
 

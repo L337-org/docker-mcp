@@ -323,6 +323,7 @@ def _refuse_elsewhere(tool: Tool, name: object, others: Iterable[Tool]) -> None:
     # Checked before the arguments, as those it was given fit the action and not this tool.
     if not isinstance(name, str) or name in tool.actions:
         return
+    name = name.lower()
     for other in others:
         if other.name.removesuffix("_write") == tool.name.removesuffix("_write") and name in other.actions:
             raise ToolInputError(f'action "{name}" is one of `{other.name}`, not of `{tool.name}`. Nothing was run.')
@@ -435,6 +436,41 @@ def without_nulls(model: type[BaseModel], arguments: dict[str, Any]) -> dict[str
     """
     optional = {name for name, field in model.model_fields.items() if not field.is_required()}
     return {name: value for name, value in arguments.items() if value is not None or name not in optional}
+
+
+def _choices(annotation: Any) -> set[str]:
+    # The words a parameter offers, wherever in its annotation they are.
+    if get_origin(annotation) is Literal:
+        return {choice for choice in get_args(annotation) if isinstance(choice, str)}
+    return {choice for part in get_args(annotation) for choice in _choices(part)}
+
+
+def as_offered(model: type[BaseModel], arguments: dict[str, Any]) -> dict[str, Any]:
+    """The arguments a call gives, with each word that is one of a choice spelt as the choice has it.
+
+    Args:
+        model: the SDK's model of the tool's arguments
+        arguments: the call's arguments, by name
+
+    Returns:
+        dict: the same, but for the case of those; a word that is no choice stays to be refused
+    """
+    spelt = {}
+    for name, value in arguments.items():
+        field = model.model_fields.get(name)
+        choices = _hosts.labels() if name == HOST else _choices(field.annotation) if field else ()
+        if choices and isinstance(value, str | list):
+            words = [_in_its_case(word, choices) for word in (value if isinstance(value, list) else [value])]
+            value = words if isinstance(value, list) else words[0]
+        spelt[name] = value
+    return spelt
+
+
+def _in_its_case(word: Any, choices: Collection[str]) -> Any:
+    if not isinstance(word, str) or word in choices:
+        return word
+    same = [choice for choice in choices if choice.casefold() == word.casefold()]
+    return same[0] if len(same) == 1 else word
 
 
 def check_arguments(  # noqa: DOC502 - raised by the helpers

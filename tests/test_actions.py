@@ -5,7 +5,7 @@ from typing import Annotated, Literal
 import pytest
 from pydantic import Field, create_model
 
-from docker_mcp import _actions
+from docker_mcp import _actions, server
 from docker_mcp._actions import Match, Tool, action, check_arguments
 from docker_mcp._output import Result, Rows
 from docker_mcp.exceptions import ToolInputError
@@ -64,6 +64,38 @@ def test_an_action_of_a_tool_that_is_not_offered_is_not_pointed_to():
 @pytest.mark.parametrize("action", [None, ["exec"], {"exec": 1}])
 def test_an_action_that_is_not_a_name_is_refused(ask, action):
     assert "`action`" in ask("container", action=action).content[0].text
+
+
+def test_a_choice_may_be_given_in_any_case():
+    # Every one that any tool offers, so that none can be added that is refused for its case.
+    tried = set()
+    for record in server._tool_registry.values():
+        if record.metadata is None:
+            continue
+        model = record.metadata.arg_model
+        for name, field in model.model_fields.items():
+            for choice in _actions._choices(field.annotation):
+                tried.add((name, choice))
+                assert _actions.as_offered(model, {name: choice.upper()}) == {name: choice}
+                assert _actions.as_offered(model, {name: [choice.title()]}) == {name: [choice]}
+        assert _actions.as_offered(model, {"action": "none of these"}) == {"action": "none of these"}
+    assert {("state", "running"), ("stream", "stderr"), ("tail", "all"), ("action", "expand")} <= tried
+
+
+def test_a_call_with_its_choices_in_another_case_is_made(daemon, ask):  # noqa: F811
+    result = ask("container", action="List", name="WEB", state="Running", filters={"Health": "Healthy"}, project="Shop")
+    assert not result.is_error
+    assert daemon.containers.list.call_args.kwargs["filters"] == {
+        "health": ["healthy"],
+        "name": ["(?i)WEB"],
+        "label": ["com.docker.compose.project=shop"],
+        "status": ["running"],
+    }
+    assert "is one of `container_write`" in ask("container", action="STOP", container="web").content[0].text
+
+
+def test_a_host_may_be_named_in_any_case(daemons, ask):  # noqa: F811
+    assert ask("container", action="inspect", container="api", host="PROD").structured_content["host"] == "prod"
 
 
 def test_a_missing_action_is_named(ask):
