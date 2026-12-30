@@ -195,6 +195,8 @@ def test_a_run_that_did_not_finish_says_why(events, failure) -> None:
         ("archive", "It is saved", False),
         ("unpack", "There are 2 files in `old-api`", True),
         ("unpack", "There are 12 files in `old-api`", False),
+        ("open-copy", "`retries` is 23456", True),
+        ("open-copy", "It could not be opened", False),
     ],
 )
 def test_an_answer_is_right_only_with_every_planted_fact(task, answer, right) -> None:
@@ -204,13 +206,15 @@ def test_an_answer_is_right_only_with_every_planted_fact(task, answer, right) ->
 def test_what_a_run_leaves_in_the_storage_is_judged_too() -> None:
     assert TASKS["tidy"].left([], [])
     assert not TASKS["tidy"].left(["f0123abcd.tar.zst"], []) and not TASKS["tidy"].left([], ["settings.ini"])
+    assert TASKS["open-copy"].left([], ["check/settings.ini"])
+    assert not TASKS["open-copy"].left([], ["check/old-api-settings.ini.tar"])
     unpacked = ["old-api/app/bin/start", "old-api/app/config/settings.ini"]
     assert TASKS["unpack"].left([], unpacked) and not TASKS["unpack"].left(["f4567abcd.tar.zst"], unpacked[:1])
 
 
 def test_the_question_does_not_give_the_answer_away() -> None:
     # Those that only ask for a change have nothing to tell, and are judged by what `done` finds on the daemon.
-    only_done = {"prepare", "freeze", "restart-one", "snapshot", "replace", "get-rid", "copy-across"}
+    only_done = {"prepare", "freeze", "restart-one", "snapshot", "replace", "get-rid", "copy-across", "mount-copy"}
     given_away = {task.name for task in agents.TASKS if agents._is_right(task, FACTS, task.prompt(FACTS))}
     assert given_away == only_done
     assert all(TASKS[name].done for name in only_done)

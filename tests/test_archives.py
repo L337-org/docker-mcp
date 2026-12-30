@@ -226,13 +226,19 @@ def test_no_more_than_the_limit_is_read_with_a_little_to_spare(monkeypatch):
 
 
 @pytest.fixture
-def expand(tmp_path):
+def names():
+    """What each archive that was expanded was called."""
+    return []
+
+
+@pytest.fixture
+def expand(tmp_path, names):
     """Expand an archive into a folder that is not there yet, and give what was written, by path, and what was said."""
 
     def made(archive, downloaded=None, path=None, most=1000, room=lambda size: None):
         into = tmp_path / "out" / "into"
         into.parent.mkdir(exist_ok=True)
-        found = _archives.expand(archive, downloaded, into, most, room, path)
+        found = _archives.expand(archive, downloaded, lambda name: names.append(name) or into, most, room, path)
         return into, found
 
     return made
@@ -260,16 +266,15 @@ def written(into):
 def test_an_archive_is_expanded_with_links_that_lead_nowhere_else(expand):
     into, found = expand(tar(*NGINX), "/etc/nginx")
     assert written(into) == {
-        "nginx": None,
-        "nginx/conf.d": None,
-        "nginx/conf.d/default.conf": "listen 80;",
-        "nginx/nginx.conf": "worker_processes 1;",
-        "nginx/hard": "worker_processes 1;",
-        "nginx/link": "nginx.conf",
-        "nginx/conf": "conf.d",
-        "nginx/loop": "loop",
+        "conf.d": None,
+        "conf.d/default.conf": "listen 80;",
+        "nginx.conf": "worker_processes 1;",
+        "hard": "worker_processes 1;",
+        "link": "nginx.conf",
+        "conf": "conf.d",
+        "loop": "loop",
     }
-    assert found.left_out == ["nginx/modules -> /usr/lib/nginx/modules", "nginx/up -> ../../usr/share"]
+    assert found.left_out == ["modules -> /usr/lib/nginx/modules", "up -> ../../usr/share"]
     assert (found.size, found.files, found.renamed) == (29, 6, [])
 
 
@@ -311,6 +316,30 @@ def test_one_file_of_it_can_be_expanded(expand, path):
     assert into.read_text() == "worker_processes 1;" and (found.files, found.size) == (1, 19)
 
 
+@pytest.mark.parametrize(
+    ("entries", "downloaded", "path", "name"),
+    [
+        (NGINX, "/etc/nginx", None, "nginx"),
+        (NGINX, "/etc/nginx/", None, "nginx"),
+        (NGINX, "/etc/nginx", "conf.d", "conf.d"),
+        # What a link leads to is what is written, and `download` names it so too.
+        (NGINX, "/etc/nginx", "nginx/link", "nginx.conf"),
+        ((("app.conf", "x"),), "/etc/app.conf", None, "app.conf"),
+        # Its contents were asked for, so nothing in it says what they were in.
+        (((".", *DIR), ("a", "x")), "/srv/app/.", None, "app"),
+        (WHOLE, None, None, ""),
+        (WHOLE, "/", None, ""),
+        (WHOLE, None, "/etc", "etc"),
+        # Not as Docker sends it, so none of it is taken for the folder that was asked for.
+        ((*NGINX, ("other", "x")), "/etc/nginx", None, "nginx"),
+    ],
+)
+def test_what_is_written_has_the_name_it_has_in_the_container(expand, names, entries, downloaded, path, name):
+    into, _ = expand(tar(*entries), downloaded, path)
+    assert names == [name] and into.exists()
+    assert (into / "nginx").exists() == (("other", "x") in entries)
+
+
 def test_a_part_that_is_not_there_or_is_no_file_is_refused(expand):
     archive = (*NGINX, ("nginx/p", tarfile.FIFOTYPE, ""))
     for path, why in {"nginx/none": "not in the archive", "nginx/modules": "is a link to", "nginx/p": "a pipe"}.items():
@@ -329,8 +358,8 @@ def test_a_name_that_leads_outside_is_refused(expand, tmp_path, name):
 def test_a_link_that_leads_outside_is_left_out(expand, tmp_path):
     entries = [("ok", "x"), ("a", SYM, "/etc/passwd"), ("b", SYM, "../../outside"), ("c", SYM, "..")]
     into, found = expand(tar(*[(f"d/{name}", *rest) for name, *rest in entries]), "/srv/d")
-    assert written(into) == {"d": None, "d/ok": "x"}
-    assert found.left_out == ["d/a -> /etc/passwd", "d/b -> ../../outside", "d/c -> .."]
+    assert written(into) == {"ok": "x"}
+    assert found.left_out == ["a -> /etc/passwd", "b -> ../../outside", "c -> .."]
 
 
 @links
@@ -424,14 +453,13 @@ def test_names_that_differ_only_by_case_are_kept_apart_on_a_disk_that_ignores_it
     entries = (("d", *DIR), ("d/README", "one"), ("d/readme", "two"), ("d/Readme", "three"))
     into, found = expand(tar(*entries), "/d")
     assert written(into) == {
-        "d": None,
-        "d/README": "one",
-        "d/readme.docker-mcp-server-2": "two",
-        "d/Readme.docker-mcp-server-3": "three",
+        "README": "one",
+        "readme.docker-mcp-server-2": "two",
+        "Readme.docker-mcp-server-3": "three",
     }
     assert found.renamed == [
-        "d/readme is d/readme.docker-mcp-server-2",
-        "d/Readme is d/Readme.docker-mcp-server-3",
+        "readme is readme.docker-mcp-server-2",
+        "Readme is Readme.docker-mcp-server-3",
     ]
 
 

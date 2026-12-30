@@ -193,9 +193,9 @@ FILE_INPUTS: dict[str, Callable[[dict[str, Any]], list[_Input]]] = {
 NOT_SEARCHED = {
     "buildx_create": "`config` is the builder's own configuration, read by BuildKit, not copied anywhere",
     "buildx_imagetools_create": "`descriptor_files` hold image descriptors, not content",
-    "container_download": "`dest_path` is written, not read",
+    "container_download": "`dest_dir` is written, not read",
     "container_upload": "its archive is searched by `search_archive` once it is open",
-    "container_export": "`dest_path` is written, not read",
+    "container_export": "`dest_dir` is written, not read",
     "image_import": "a filesystem tarball, usually compressed; not searched (REDACTION.md)",
     "image_load": "an image tarball of compressed layers; not searched (REDACTION.md)",
     "image_save": "`dest_path` is written, not read",

@@ -11,18 +11,20 @@ import sys
 import threading
 import time
 from compression import zstd
-from pathlib import Path
+from dataclasses import replace
 from types import SimpleNamespace
 
 import pytest
 import requests.exceptions
 
-from docker_mcp.backend import _storage
+from docker_mcp.backend import _archives, _storage
 from docker_mcp.backend._storage import Origin, Storage
 from docker_mcp.exceptions import CapabilityError, RemoteFailureError, ToolInputError, ToolRefusalError
 
 HOUR = 3600.0
 ORIGIN = Origin("web", "/etc", "default", "unix:///var/run/docker.sock")
+# What a kept archive of that is called.
+OUT = "web-etc.tar"
 posix = pytest.mark.skipif(sys.platform == "win32", reason="POSIX permissions")
 
 
@@ -44,8 +46,8 @@ def storage(tmp_path, clock):
     return Storage(tmp_path / "state", limit=1000, keep_seconds=24 * HOUR, clock=clock)
 
 
-def save(storage, data=b"x" * 100, dest_path=None, **more):
-    return storage.save_archive(iter([data]), ORIGIN, lambda handle: len(handle.read()), dest_path, **more)
+def save(storage, data=b"x" * 100, dest_dir=None, **more):
+    return storage.save_archive(iter([data]), ORIGIN, lambda handle: len(handle.read()), dest_dir, **more)
 
 
 def noise(size):
@@ -88,7 +90,7 @@ def test_everything_is_private_to_the_servers_user(storage, tmp_path):
     before = os.umask(0)
     try:
         archive = save(storage)
-        save(storage, dest_path=str(tmp_path / "kept.tar"))
+        save(storage, dest_dir=str(tmp_path))
     finally:
         os.umask(before)
 
@@ -96,7 +98,7 @@ def test_everything_is_private_to_the_servers_user(storage, tmp_path):
         return stat.S_IMODE(path.stat().st_mode)
 
     assert mode(storage.root) == mode(storage.root / "files") == 0o700
-    assert mode(storage.root / "index.sqlite3") == mode(archive.path) == mode(tmp_path / "kept.tar") == 0o600
+    assert mode(storage.root / "index.sqlite3") == mode(archive.path) == mode(tmp_path / OUT) == 0o600
 
 
 @posix
@@ -117,8 +119,8 @@ def test_a_link_where_the_storage_should_be_is_refused(storage, tmp_path):
 
 
 def test_a_kept_file_is_where_it_was_asked_for_and_never_expires(storage, tmp_path, clock):
-    dest = tmp_path / "out.tar"
-    saved = save(storage, dest_path=str(dest))
+    dest = tmp_path / OUT
+    saved = save(storage, dest_dir=str(tmp_path))
     assert (saved.kept, saved.path, storage.expires_at(saved)) == (True, dest, None)
     clock.now += 400 * 24 * HOUR
     storage.sweep()
@@ -129,35 +131,42 @@ def test_a_kept_file_is_where_it_was_asked_for_and_never_expires(storage, tmp_pa
 def test_the_home_directory_is_understood_in_a_path(storage, tmp_path, monkeypatch):
     monkeypatch.setenv("HOME", str(tmp_path))
     monkeypatch.setenv("USERPROFILE", str(tmp_path))
-    assert save(storage, dest_path="~/out.tar").path == tmp_path / "out.tar"
+    assert save(storage, dest_dir="~").path == tmp_path / OUT
 
 
 def test_a_file_that_is_there_is_replaced_only_when_asked(storage, tmp_path):
-    dest = tmp_path / "out.tar"
+    dest = tmp_path / OUT
     dest.write_bytes(b"theirs")
     with pytest.raises(ToolInputError, match="there already"):
-        save(storage, dest_path=str(dest))
+        save(storage, dest_dir=str(tmp_path))
     assert dest.read_bytes() == b"theirs"
-    first = save(storage, b"one", str(dest), overwrite=True)
-    second = save(storage, b"two", str(dest), overwrite=True)
+    first = save(storage, b"one", str(tmp_path), overwrite=True)
+    second = save(storage, b"two", str(tmp_path), overwrite=True)
     assert dest.read_bytes() == b"two"
     assert refs(storage) == {second.ref} != {first.ref}
 
 
 @pytest.mark.parametrize(
-    ("path", "why"), [("there", "is a folder"), ("missing/out.tar", "is not a directory"), ("state", "own folder")]
+    ("path", "why"),
+    [
+        ("theirs", "'.*web-etc.tar' is there already: give another `dest_dir`."),
+        ("file", "file' is not a folder"),
+        ("file/in", "file' is not a folder"),
+        ("state", "own folder"),
+    ],
 )
 def test_a_place_that_will_not_do_is_refused_before_anything_is_read(storage, tmp_path, path, why):
     save(storage)
-    (tmp_path / "there").mkdir()
-    dest = storage.root / "files" / "x.tar" if path == "state" else tmp_path / path
+    (tmp_path / "theirs" / OUT).mkdir(parents=True)
+    (tmp_path / "file").touch()
+    dest = storage.root / "files" if path == "state" else tmp_path / path
     chunks = iter([b"x"])
     with pytest.raises(ToolInputError, match=why):
         storage.save_archive(chunks, ORIGIN, lambda handle: 1, str(dest), overwrite=True)
     assert next(chunks) == b"x"
 
 
-@pytest.mark.parametrize("dest", [None, "out.tar"])
+@pytest.mark.parametrize("kept", [False, True])
 @pytest.mark.parametrize(
     ("failure", "raised"),
     [
@@ -166,28 +175,28 @@ def test_a_place_that_will_not_do_is_refused_before_anything_is_read(storage, tm
         (KeyboardInterrupt(), KeyboardInterrupt),
     ],
 )
-def test_one_that_stops_arriving_leaves_nothing_and_loses_nothing(storage, tmp_path, dest, failure, raised):
+def test_one_that_stops_arriving_leaves_nothing_and_loses_nothing(storage, tmp_path, kept, failure, raised):
     def stops():
         yield b"part"
         raise failure
 
-    place = str(tmp_path / dest) if dest else None
+    place = str(tmp_path) if kept else None
     if place:
-        Path(place).write_bytes(b"theirs")
+        (tmp_path / OUT).write_bytes(b"theirs")
     with pytest.raises(raised):
         storage.save_archive(stops(), ORIGIN, lambda handle: 1, place, overwrite=True)
     assert files_in(storage) == [] and storage.all() == []
-    assert not place or Path(place).read_bytes() == b"theirs"
+    assert not place or (tmp_path / OUT).read_bytes() == b"theirs"
 
 
 def test_one_that_is_not_whole_is_not_saved(storage, tmp_path):
     def cut_short(handle):
         raise RemoteFailureError("it ends too soon")
 
-    (tmp_path / "out.tar").write_bytes(b"theirs")
+    (tmp_path / OUT).write_bytes(b"theirs")
     with pytest.raises(RemoteFailureError):
-        storage.save_archive(iter([b"x"]), ORIGIN, cut_short, str(tmp_path / "out.tar"), overwrite=True)
-    assert (tmp_path / "out.tar").read_bytes() == b"theirs"
+        storage.save_archive(iter([b"x"]), ORIGIN, cut_short, str(tmp_path), overwrite=True)
+    assert (tmp_path / OUT).read_bytes() == b"theirs"
 
 
 def test_one_that_never_ends_is_stopped(storage, monkeypatch):
@@ -201,7 +210,7 @@ def test_one_that_never_ends_is_stopped(storage, monkeypatch):
 def test_a_disk_that_cannot_be_written_to_says_so(storage, tmp_path):
     (tmp_path / "shut").mkdir(mode=0o500)
     with pytest.raises(CapabilityError, match="could not write to .*Permission denied"):
-        save(storage, dest_path=str(tmp_path / "shut" / "out.tar"))
+        save(storage, dest_dir=str(tmp_path / "shut"))
 
 
 @pytest.mark.parametrize("spoil", ["another version", "not an index"])
@@ -214,10 +223,10 @@ def test_an_index_that_cannot_be_used_stops_a_save_before_anything_is_written(st
         with sqlite3.connect(index) as connection:
             connection.execute("PRAGMA user_version = 99")
         connection.close()
-    (tmp_path / "out.tar").write_bytes(b"theirs")
+    (tmp_path / OUT).write_bytes(b"theirs")
     with pytest.raises(CapabilityError):
-        save(storage, dest_path=str(tmp_path / "out.tar"), overwrite=True)
-    assert (tmp_path / "out.tar").read_bytes() == b"theirs"
+        save(storage, dest_dir=str(tmp_path), overwrite=True)
+    assert (tmp_path / OUT).read_bytes() == b"theirs"
 
 
 def test_a_temporary_one_is_compressed_and_reads_as_it_was(storage, tmp_path):
@@ -231,7 +240,7 @@ def test_a_temporary_one_is_compressed_and_reads_as_it_was(storage, tmp_path):
         assert handle.read() == data
         handle.seek(10)
         assert handle.read(4) == data[10:14]
-    kept = save(storage, data, str(tmp_path / "out.tar"))
+    kept = save(storage, data, str(tmp_path))
     assert (kept.path.read_bytes(), kept.size, kept.takes) == (data, len(data), len(data))
 
 
@@ -239,15 +248,17 @@ def test_a_temporary_one_is_compressed_and_reads_as_it_was(storage, tmp_path):
 
 
 def test_what_is_put_elsewhere_is_there_whole_and_is_not_the_servers(storage, tmp_path):
-    def make(into):
+    def make(called):
+        into = called("app")
         assert into.parent.stat().st_mode & 0o077 == 0 or sys.platform == "win32"
         into.mkdir()
         (into / "a").write_text("x")
         return "told"
 
-    assert storage.place(str(tmp_path / "out"), make) == (tmp_path / "out", "told")
-    assert (tmp_path / "out" / "a").read_text() == "x"
-    assert storage.all() == [] and [path.name for path in tmp_path.iterdir()] == ["out"]
+    # The folder is made, and so is what it is in.
+    assert storage.place(str(tmp_path / "new" / "out"), make) == (tmp_path / "new" / "out" / "app", "told")
+    assert (tmp_path / "new" / "out" / "app" / "a").read_text() == "x"
+    assert storage.all() == [] and [path.name for path in (tmp_path / "new" / "out").iterdir()] == ["app"]
 
 
 def test_what_is_put_elsewhere_never_replaces_anything(storage, tmp_path):
@@ -255,28 +266,62 @@ def test_what_is_put_elsewhere_never_replaces_anything(storage, tmp_path):
     (tmp_path / "b").write_text("theirs")
     for name in "ab":
         with pytest.raises(ToolInputError, match="there already"):
-            storage.place(str(tmp_path / name), Path.mkdir)
+            storage.place(str(tmp_path), lambda called, name=name: called(name).mkdir())
     # Nor what comes to be there meanwhile.
     with pytest.raises(ToolInputError, match="there already"):
-        storage.place(str(tmp_path / "c"), lambda into: (into.touch(), (tmp_path / "c").write_text("theirs")))
+        storage.place(str(tmp_path), lambda called: (called("c").touch(), (tmp_path / "c").write_text("theirs")))
     assert (tmp_path / "c").read_text() == "theirs"
 
 
-def test_what_fails_part_way_leaves_nothing(storage, tmp_path):
-    def fails(into):
+@pytest.mark.parametrize("there", [True, False])
+def test_what_fails_part_way_leaves_nothing(storage, tmp_path, there):
+    if there:
+        (tmp_path / "out").mkdir()
+
+    def fails(called):
+        into = called("app")
         into.mkdir()
         (into / "a").write_text("x")
         raise ToolInputError("unsafe")
 
     with pytest.raises(ToolInputError, match="unsafe"):
-        storage.place(str(tmp_path / "out"), fails)
-    assert list(tmp_path.iterdir()) == []
+        storage.place(str(tmp_path / "out" / "new"), fails)
+    with pytest.raises(RemoteFailureError):
+        storage.save_archive(iter(()), ORIGIN, _archives.count, str(tmp_path / "out" / "new"))
+    assert [path.name for path in tmp_path.iterdir() if path.name != "state"] == ["out"] * there
+    assert not (tmp_path / "out" / "new").exists()
 
 
-def test_nothing_is_put_in_the_servers_own_folder(storage):
+def test_nothing_is_put_in_the_servers_own_folder(storage, tmp_path):
     save(storage)
-    with pytest.raises(ToolInputError, match="own folder"):
-        storage.place(str(storage.root / "files" / "out"), Path.mkdir)
+    (tmp_path / "link").symlink_to(storage.root)
+    for folder in (storage.root, storage.root / "files" / "out", tmp_path / "link"):
+        with pytest.raises(ToolInputError, match="own folder"):
+            storage.place(str(folder), lambda called: called("a").mkdir())
+
+
+def test_a_name_no_file_can_have_is_replaced():
+    # The first is how `tarfile` gives a byte that is no text.
+    assert [_storage.file_name(name) for name in ("\udcff", "..", "", "a:1")] == ["_", "_", "_", "a_1"]
+
+
+@pytest.mark.parametrize(
+    ("inside", "name"),
+    [
+        ("/etc", "web-etc.tar"),
+        ("/etc/nginx/", "web-nginx.tar"),
+        ("/srv/app/.", "web-app.tar"),
+        ("/etc/app.conf", "web-app.conf.tar"),
+        (None, "web.tar"),
+        ("/", "web.tar"),
+        # From a container, and so to be trusted with nothing.
+        ("/a/..\\..\\x:y\n*", "web-.._.._x_y__.tar"),
+        ("/" + "\u00e9" * 300, "web-" + "\u00e9" * 98 + ".tar"),
+    ],
+)
+def test_a_kept_archive_is_named_after_what_it_is_of(storage, tmp_path, inside, name):
+    saved = storage.save_archive(iter([b"x"]), replace(ORIGIN, inside=inside), lambda handle: 1, str(tmp_path))
+    assert saved.path == tmp_path / name and saved.path.exists()
 
 
 # --- finding and opening -----------------------------------------------------------------------------------
@@ -299,14 +344,14 @@ def test_opening_one_is_using_it(storage, clock):
 
 
 def test_a_kept_archive_that_has_changed_is_refused(storage, tmp_path):
-    saved = save(storage, b"a" * 100, str(tmp_path / "out.tar"))
+    saved = save(storage, b"a" * 100, str(tmp_path))
     saved.path.write_bytes(b"b" * 100)
     with pytest.raises(ToolInputError, match="has changed since"), storage.opened(saved):
         pass
 
 
 def test_a_kept_archive_changed_without_changing_its_times_is_refused(storage, tmp_path):
-    saved = save(storage, b"a" * 100, str(tmp_path / "out.tar"))
+    saved = save(storage, b"a" * 100, str(tmp_path))
     was = saved.path.stat()
     saved.path.write_bytes(b"b" * 100)
     os.utime(saved.path, ns=(was.st_atime_ns, was.st_mtime_ns))
@@ -315,7 +360,7 @@ def test_a_kept_archive_changed_without_changing_its_times_is_refused(storage, t
 
 
 def test_a_kept_archive_only_touched_is_read_once_more_and_then_known(storage, tmp_path, monkeypatch):
-    saved = save(storage, b"a" * 100, str(tmp_path / "out.tar"))
+    saved = save(storage, b"a" * 100, str(tmp_path))
     os.utime(saved.path, (1, 1))
     read = []
     digest = _storage._digest
@@ -328,7 +373,7 @@ def test_a_kept_archive_only_touched_is_read_once_more_and_then_known(storage, t
 
 @posix
 def test_a_pipe_put_in_its_place_is_refused_and_not_waited_for(storage, tmp_path):
-    saved = save(storage, dest_path=str(tmp_path / "out.tar"))
+    saved = save(storage, dest_dir=str(tmp_path))
     saved.path.unlink()
     os.mkfifo(saved.path)
     with pytest.raises(ToolInputError, match="has changed since"), storage.opened(saved):
@@ -346,7 +391,7 @@ def test_an_error_about_a_temporary_one_does_not_say_where_it_is(storage):
 
 
 def test_a_kept_archive_that_has_gone_is_said_to_be(storage, tmp_path, clock):
-    saved = save(storage, dest_path=str(tmp_path / "out.tar"))
+    saved = save(storage, dest_dir=str(tmp_path))
     assert storage.problem(saved) is None
     saved.path.write_bytes(b"shorter")
     assert "changed" in storage.problem(saved)
@@ -411,7 +456,7 @@ def test_one_larger_than_the_limit_is_refused_as_soon_as_it_is(storage):
 
 def test_a_kept_file_is_not_held_to_the_limit(storage, tmp_path):
     other = save(storage, noise(900))
-    save(storage, noise(5000), str(tmp_path / "out.tar"))
+    save(storage, noise(5000), str(tmp_path))
     assert other.ref in refs(storage)
 
 
@@ -452,19 +497,19 @@ def test_what_to_do_about_the_limit_depends_on_what_sets_it(storage, monkeypatch
         save(storage, noise(5000))
 
 
-@pytest.mark.parametrize("dest", [None, "out.tar"])
-def test_nothing_is_saved_that_would_fill_the_disk(storage, tmp_path, monkeypatch, dest):
+@pytest.mark.parametrize("kept", [False, True])
+def test_nothing_is_saved_that_would_fill_the_disk(storage, tmp_path, monkeypatch, kept):
     monkeypatch.setattr(_storage, "_LOOK_EVERY", 100)
     storage._limit = GB
-    place = str(tmp_path / dest) if dest else None
+    place = str(tmp_path) if kept else None
     free(monkeypatch, GB - 1)
     with pytest.raises(ToolInputError, match="less than the 1 GiB that is always left"):
-        save(storage, dest_path=place)
+        save(storage, dest_dir=place)
     # Or is found to as it is written.
     free(monkeypatch, 2 * GB, GB - 1)
     with pytest.raises(ToolInputError, match="always left"):
         storage.save_archive(iter([noise(400_000)] * 3), ORIGIN, lambda handle: 1, place)
-    assert files_in(storage) == [] and not (tmp_path / "out.tar").exists()
+    assert files_in(storage) == [] and not (tmp_path / OUT).exists()
     with pytest.raises(ToolInputError, match="always left"):
         _storage.refuse_to_fill(tmp_path, GB)
 
@@ -479,7 +524,7 @@ def test_a_temporary_one_can_be_deleted(storage):
 
 
 def test_a_kept_one_is_not_deleted(storage, tmp_path):
-    saved = save(storage, dest_path=str(tmp_path / "out.tar"))
+    saved = save(storage, dest_dir=str(tmp_path))
     with pytest.raises(ToolRefusalError, match="the user's to delete"):
         storage.delete(saved)
     assert saved.path.exists()

@@ -9,12 +9,15 @@ Docker.  What a user can do with them is in the README, under "Files the server 
   hex digits.  Only text read on purpose reaches the agent.
 - **The index is the only authority on what the server saved.**  A caller names a file by its reference or its exact
   path, and anything not in the index is refused, whatever is on disk.  A name never reaches the file system as a path.
-- **Kept or temporary is decided once**, by whether `dest_path` was given.  A kept file is the user's: it never expires,
+- **Kept or temporary is decided once**, by whether `dest_dir` was given.  A kept file is the user's: it never expires,
   does not count, and nothing here deletes it.
 - **The storage is the server's own, and holds only whole archives.**  Nothing gives a path into it, so no container
   mounts from it and a file can be deleted without asking any host.  A tar is what keeps a container's files as they
   were: links are records, owners are kept, and two names may differ only by case, whatever the disk under it does.
   So nothing is expanded there.  What Docker or the user is to have goes through `Storage.place` or a kept archive.
+- **A caller gives a folder, and is told the path.**  A path to a file asks the caller to know what will be written: one
+  given `app.conf` for a download would be a tar of that name.  So `dest_dir` is a folder, what goes in it is named here
+  by `file_name` and `_archive_name`, and the result has the whole path.
 - **A temporary archive is compressed**, with zstd, and `Storage.opened` gives it back as the tar it was.  A kept one is
   an ordinary tar, for whatever the user means to open it with.
 - **A kept archive is checked before it is used**: its size, times and inode, and if those differ its SHA-256.
@@ -67,8 +70,8 @@ Every server run by one user shares the folder, so each has to be right with ano
 
 1. Save through `files.save` for an archive.  It takes the chunks as Docker sends them.
 2. Return `Saved`, made with `saved` in `docker_mcp/objects/files.py`, and redact it by where it came from.
-3. Take `dest_path: DestPath = None`.  Its description is what tells a client how long a temporary file lasts.  One that
-   writes only outside the storage takes `dest_path: Elsewhere`, and has to be given it.
+3. Take `dest_dir: DestDir = None`.  Its description is what tells a client how long a temporary file lasts.  One that
+   writes only outside the storage takes `dest_dir: Elsewhere`, and has to be given it.
    `tests/test_tool_contract.py` fails for an action that has one of these and not the other.
 4. Add the operation to `FILE_TOOLS` in `docker_mcp/redaction/wire.py` and to the list in `REDACTION.md`; a test holds
    them to each other.

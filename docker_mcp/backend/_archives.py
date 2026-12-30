@@ -162,6 +162,26 @@ class _Inside:
         self._top = path if whole else posixpath.dirname(path)
         # What everything in it is under, which is the last part of the path.
         self._root = "." if whole else posixpath.basename(path)
+        self._path = path
+
+    def everything(self) -> str:
+        """What everything is in, to expand all of it.
+
+        Returns:
+            str: the path in the archive, or `.` where not all of it is in one thing of the name it should have
+        """
+        return self._root if all(_is_in(path, self._root) for path in self.entries) else "."
+
+    def called(self, path: str) -> str:
+        """The name of something in it.
+
+        Args:
+            path: its path in the archive
+
+        Returns:
+            str: the name, which is empty for a whole file system
+        """
+        return posixpath.basename(self._path if path == "." else path)
 
     def _relative(self, path: str) -> str | None:
         """A path in the container as one in the archive.
@@ -530,17 +550,23 @@ class _Part:
 
 
 def expand(
-    archive: IO[bytes], downloaded: str | None, into: Path, most: int, room: Callable[[int], None], path: str | None
+    archive: IO[bytes],
+    downloaded: str | None,
+    place: Callable[[str], Path],
+    most: int,
+    room: Callable[[int], None],
+    path: str | None,
 ) -> Expanded:
     """Write an archive's files.  Whoever calls it removes what is there if it fails.
 
     Args:
         archive: the archive
         downloaded: the path in the container it is of, or None for the whole file system
-        into: where to write them, which is not there yet
-        most: the most bytes they may take
+        place: given the name of what is written, which is empty for a whole file system, says where to write it, which
+            is not there yet
+        most: the most bytes the files may take
         room: given how many they do take, and raises if there is no room for that
-        path: the only file or folder of it to write, `into` being that; or None to make a folder of all of it
+        path: the only file or folder of it to write, or None for all of it
 
     Returns:
         Expanded: what was written, and what was not
@@ -550,11 +576,13 @@ def expand(
     """
     with _reading(archive) as tar:
         inside = _Inside(tar, downloaded)
-        top = inside.followed(inside.path(path)) if path else "."
-        entry = inside.entries.get(top)
+        top = inside.followed(inside.path(path)) if path else inside.everything()
+        into, entry = place(inside.called(top)), inside.entries.get(top)
         if entry is not None and not entry.isdir():
             if not entry.isreg():
-                raise ToolInputError(f"{path!r} is a {_KINDS.get(entry.type, 'special file')}, which is not expanded.")
+                raise ToolInputError(
+                    f"{path or top!r} is a {_KINDS.get(entry.type, 'special file')}, which is not expanded."
+                )
             _judge(entry.size, most, room)
             tar.extract(entry.replace(name=into.name, deep=False), into.parent, filter="data")
             return Expanded(entry.size, 1)

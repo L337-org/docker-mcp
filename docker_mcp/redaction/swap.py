@@ -115,6 +115,7 @@ ARGUMENTS: dict[str, Kind] = {
             "description",
             "descriptor_files",
             "dest",
+            "dest_dir",
             "dest_path",
             "dockercfg_path",
             "dockerfile",

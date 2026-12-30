@@ -22,6 +22,7 @@ import io
 import json
 import logging
 import os
+import posixpath
 import re
 import secrets
 import shutil
@@ -42,7 +43,6 @@ from docker_mcp._words import readable_size
 from docker_mcp.backend._utils import (
     assert_host_writable,
     close_stream_quietly,
-    refuse_missing_parent,
     write_atomically,
 )
 from docker_mcp.exceptions import CapabilityError, RemoteFailureError, ToolInputError, ToolRefusalError
@@ -76,6 +76,10 @@ _LOCK_SECONDS = 30
 _READ = 1024 * 1024
 _VERSION = 1
 _REFERENCE = re.compile(r"f[0-9a-f]{8}")
+# What Windows allows in no file name, and Docker not in what it is told to mount, for `:`.
+_NOT_IN_A_NAME = re.compile(r'[\x00-\x1f<>:"/\\|?*]')
+# Of the 255 bytes most file systems allow, as what is being written has a longer name until it is done.
+_MOST_OF_A_NAME = 200
 
 HOW_TO_FIND = 'Use action "list" of `file` for the stored files there are.'
 
@@ -183,6 +187,46 @@ def _delete(path: Path) -> None:
         logger.warning("could not delete the temporary file %r, which is tried again later: %s", str(path), exc)
 
 
+def file_name(called: str) -> str:
+    """What to call a file, whatever a container calls it.
+
+    Args:
+        called: the name there
+
+    Returns:
+        str: the same, but for what a file system may refuse
+    """
+    name = called.encode("utf-8", "replace")[:_MOST_OF_A_NAME].decode("utf-8", "ignore")
+    return _NOT_IN_A_NAME.sub("_", name).rstrip(". ") or "_"
+
+
+def _archive_name(origin: Origin) -> str:
+    base = posixpath.basename(posixpath.normpath(origin.inside or "/"))
+    return f"{file_name(f'{origin.container}-{base}' if base else origin.container)}.tar"
+
+
+@contextlib.contextmanager
+def _made(folder: Path) -> Generator[None]:
+    """Have a folder there, and not leave it there if nothing comes of that.
+
+    Args:
+        folder: the folder, which may be there already
+
+    Yields:
+        None: once it is there
+    """
+    missing = [each for each in (folder, *folder.parents) if not each.exists()]
+    try:
+        folder.mkdir(parents=True, exist_ok=True)
+        yield
+        missing.clear()
+    finally:
+        for each in missing:
+            # What somebody else has put something in since stays.
+            with contextlib.suppress(OSError):
+                each.rmdir()
+
+
 def _free(path: Path) -> int | None:
     """How much space is left on a disk.
 
@@ -214,9 +258,16 @@ def refuse_to_fill(path: Path, size: int = 0) -> None:
     if free is not None and free - size < LEAVE_FREE:
         raise ToolInputError(
             f"the disk has {readable_size(free)} free, and this would leave less than the {readable_size(LEAVE_FREE)} "
-            "that is always left, so nothing was saved. Delete temporary files, give a `dest_path` on another disk, or "
+            "that is always left, so nothing was saved. Delete temporary files, give a `dest_dir` on another disk, or "
             "tell the user."
         )
+
+
+def _refuse_taken(path: Path, overwrite: bool | None = None) -> None:
+    # `overwrite` is None for what never replaces anything, as a folder does not.
+    if os.path.lexists(path) and (not overwrite or path.is_dir()):
+        advice = "" if overwrite is None or path.is_dir() else ", or `overwrite` to replace it"
+        raise ToolInputError(f"{str(path)!r} is there already: give another `dest_dir`{advice}.")
 
 
 def _unwritable(path: Path, exc: OSError) -> CapabilityError:
@@ -455,7 +506,7 @@ class Storage:
         chunks: Iterable[bytes],
         origin: Origin,
         count: Callable[[IO[bytes]], int],
-        dest_path: str | None = None,
+        dest_dir: str | None = None,
         *,
         overwrite: bool = False,
     ) -> Stored:
@@ -465,7 +516,7 @@ class Storage:
             chunks: its bytes; closed afterwards if it can be
             origin: where it came from
             count: counts the files in it, or raises if it is not whole
-            dest_path: where to keep it, or None for a temporary one
+            dest_dir: the folder to keep it in, or None for a temporary one
             overwrite: whether to replace a file that is there
 
         Returns:
@@ -475,24 +526,29 @@ class Storage:
             CapabilityError: it could not be written
         """
         try:
-            ref, kept = self._new(), dest_path is not None
-            path = self._chosen(dest_path, overwrite) if dest_path is not None else self._files / f"{ref}.tar.zst"
+            ref, kept = self._new(), dest_dir is not None
+            folder = self.folder(dest_dir) if dest_dir is not None else self._files
+            path = folder / (_archive_name(origin) if kept else f"{ref}.tar.zst")
+            _refuse_taken(path, overwrite)
             self._ready()
             found, sizes, counted = hashlib.sha256(), list[int](), list[int]()
             arriving = _arriving(chunks, sizes)
-            takes = write_atomically(
-                self._checked(arriving if kept else _compressed(arriving), found, path, None if kept else self.limit),
-                path,
-                # Before it is put in its place, so that one cut short does not replace one that is whole.
-                check=lambda handle: counted.append(
-                    count(handle if kept else cast(IO[bytes], Unpacked(handle, sum(sizes))))
-                ),
-            )
+            with _made(folder):
+                takes = write_atomically(
+                    self._checked(
+                        arriving if kept else _compressed(arriving), found, path, None if kept else self.limit
+                    ),
+                    path,
+                    # Before it is put in its place, so that one cut short does not replace one that is whole.
+                    check=lambda handle: counted.append(
+                        count(handle if kept else cast(IO[bytes], Unpacked(handle, sum(sizes))))
+                    ),
+                )
             identity = _identity(path.stat())
         except LIBRARY_FAILURE_TYPES:
             raise  # some of these are `OSError` too, and are Docker's
         except OSError as exc:
-            raise _unwritable(Path(dest_path) if dest_path else self._files, exc) from exc
+            raise _unwritable(Path(dest_dir) if dest_dir else self._files, exc) from exc
         finally:
             close_stream_quietly(chunks)
         now = self._clock()
@@ -500,13 +556,13 @@ class Storage:
         return self._committed(stored, found.hexdigest(), identity)
 
     def place[T](  # noqa: DOC503 - made by `_unwritable`
-        self, dest_path: str, make: Callable[[Path], T]
+        self, dest_dir: str, make: Callable[[Callable[[str], Path]], T]
     ) -> tuple[Path, T]:
         """Put a file or folder outside the storage, for the user or Docker.  Nothing of it is left if that fails.
 
         Args:
-            dest_path: where, which must not be there yet
-            make: makes it at the path it is given
+            dest_dir: the folder to put it in, which is made if it is not there
+            make: makes it, at the path it is given for the name it says it is to have, which it asks for once
 
         Returns:
             tuple: where it is, and what `make` returned
@@ -514,19 +570,27 @@ class Storage:
         Raises:
             CapabilityError: it could not be written
         """
-        path = self.new_place(dest_path)
+        folder, places = self.folder(dest_dir), list[Path]()
         try:
-            # Beside it, so that putting it in place is a rename, and in a folder nobody else can look in till then.
-            with tempfile.TemporaryDirectory(
-                dir=path.parent, prefix=f".{path.name}.", suffix=".partial", ignore_cleanup_errors=True
-            ) as making:
-                made = Path(making) / "made"
-                told = make(made)
-                self.new_place(dest_path)
-                made.rename(path)
+            # In the folder itself, so that putting it in place is a rename, and where nobody else can look till then.
+            with (
+                _made(folder),
+                tempfile.TemporaryDirectory(
+                    dir=folder, prefix=".docker-mcp-server.", suffix=".partial", ignore_cleanup_errors=True
+                ) as making,
+            ):
+
+                def called(name: str) -> Path:
+                    places.append(folder / file_name(name))
+                    _refuse_taken(places[0])
+                    return Path(making) / "made"
+
+                told = make(called)
+                _refuse_taken(places[0])
+                (Path(making) / "made").rename(places[0])
         except OSError as exc:
-            raise _unwritable(path, exc) from exc
-        return path, told
+            raise _unwritable(places[0] if places else folder, exc) from exc
+        return places[0], told
 
     def _ready(self) -> None:
         # Before anything is written, so that what cannot be entered in the index is not saved, least of all over
@@ -535,31 +599,26 @@ class Storage:
             pass
         self.sweep()
 
-    def new_place(self, dest_path: str) -> Path:
-        """Where a file or folder is to go, refused before any time is spent on it if it could not go there.
+    def folder(self, dest_dir: str) -> Path:
+        """A folder to put something in, refused before any time is spent on it if nothing could be put there.
 
         Args:
-            dest_path: the path
+            dest_dir: the folder, which need not be there
 
         Returns:
             Path: the same, whole
-        """
-        return self._chosen(dest_path, None)
 
-    def _chosen(self, dest_path: str, overwrite: bool | None) -> Path:
-        # `overwrite` is None for what never replaces anything, as a folder does not.
-        path = _absolute(dest_path)
-        if path.is_relative_to(self.root) or path.resolve().is_relative_to(self.root.resolve()):
-            raise ToolInputError("`dest_path` is in the server's own folder, which only it uses: give one elsewhere.")
-        assert_host_writable(str(path))
-        if path.is_dir():
-            advice = "give one that does not exist yet" if overwrite is None else "give the path of the file to write"
-            raise ToolInputError(f"{str(path)!r} is a folder that is there already: {advice}.")
-        if os.path.lexists(path) and not overwrite:
-            advice = "give another" if overwrite is None else "give another, or `overwrite` to replace it"
-            raise ToolInputError(f"{str(path)!r} is there already: {advice}.")
-        refuse_missing_parent(path)
-        return path
+        Raises:
+            ToolInputError: it is the server's own, or is not a folder
+        """
+        folder = _absolute(dest_dir)
+        if folder.is_relative_to(self.root) or folder.resolve().is_relative_to(self.root.resolve()):
+            raise ToolInputError("`dest_dir` is in the server's own folder, which only it uses: give one elsewhere.")
+        assert_host_writable(str(folder), folder=True)
+        there = next(each for each in (folder, *folder.parents) if os.path.lexists(each))
+        if not there.is_dir():
+            raise ToolInputError(f"{str(there)!r} is not a folder: give as `dest_dir` the folder to put it in.")
+        return folder
 
     def _checked(self, chunks: Iterable[bytes], found: Any, path: Path, limit: int | None) -> Iterator[bytes]:
         # What is on its way to the disk: its digest is taken, and it is stopped if it would be too much.
@@ -580,7 +639,7 @@ class Storage:
         more = f"raise {LIMIT_VAR}" if limit == self._limit else "free some of the disk, half of which they may take"
         return ToolInputError(
             f"{why} the {readable_size(limit)} there is for temporary files, so nothing was saved. Give a "
-            f"`dest_path` to keep it elsewhere, delete temporary files, or have the user {more}."
+            f"`dest_dir` to keep it elsewhere, delete temporary files, or have the user {more}."
         )
 
     def _committed(  # noqa: DOC503 - anything else is raised again as it is

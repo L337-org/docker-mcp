@@ -1026,13 +1026,13 @@ _NO_SUCH_PATH = "Could not find the file"
 
 
 def container_export(
-    id_or_name: str, dest_path: str | None = None, overwrite: bool = False, host: str | None = None
+    id_or_name: str, dest_dir: str | None = None, overwrite: bool = False, host: str | None = None
 ) -> Stored:
     """Save a container's whole file system as an archive, without its volumes or the image's own metadata.
 
     Args:
         id_or_name: the container
-        dest_path: where to keep it, or None for a temporary one
+        dest_dir: the folder to keep it in, or None for a temporary one
         overwrite: whether to replace a file that is there
         host: the host label to target, or None for the default
 
@@ -1041,7 +1041,7 @@ def container_export(
     """
     container = _get_client(host).containers.get(id_or_name)
     chunks = cast(Iterable[bytes], container.export())
-    return files.save(chunks, cast(str, container.name), None, dest_path, overwrite=overwrite, host=host)
+    return files.save(chunks, cast(str, container.name), None, dest_dir, overwrite=overwrite, host=host)
 
 
 class Downloaded(TypedDict):  # noqa: DOC601,DOC603
@@ -1054,7 +1054,7 @@ class Downloaded(TypedDict):  # noqa: DOC601,DOC603
 def container_download(  # noqa: DOC503 - another `NotFound` is raised again as it is
     id_or_name: str,
     path: str,
-    dest_path: str | None = None,
+    dest_dir: str | None = None,
     overwrite: bool = False,
     host: str | None = None,
 ) -> Downloaded:
@@ -1063,7 +1063,7 @@ def container_download(  # noqa: DOC503 - another `NotFound` is raised again as 
     Args:
         id_or_name: the container, running or not
         path: the path in it
-        dest_path: where to keep the archive, or None for a temporary one
+        dest_dir: the folder to keep the archive in, or None for a temporary one
         overwrite: whether to replace a file that is there
         host: the host label to target, or None for the default
 
@@ -1087,7 +1087,7 @@ def container_download(  # noqa: DOC503 - another `NotFound` is raised again as 
         beyond = path.startswith(("/proc", "/sys", "/dev"))
         hint = ", as nothing in /proc, /sys or /dev can be: `exec` can read it" if beyond else ""
         raise ToolInputError(f"{path!r} could not be found in the container{hint}.") from exc
-    stored = files.save(chunks, cast(str, container.name), link or path, dest_path, overwrite=overwrite, host=host)
+    stored = files.save(chunks, cast(str, container.name), link or path, dest_dir, overwrite=overwrite, host=host)
     return {"stored": stored, "link": redact_arrival(link, host)} if link else {"stored": stored}
 
 

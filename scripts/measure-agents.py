@@ -442,6 +442,40 @@ TASKS = [
         lambda facts, url, before: _started(url) == before,
         lambda stored, here: not stored and not here,
     ),
+    # The next two use what was put on this machine, so a path that is not what the agent took it for shows.
+    Task(
+        "file_write",
+        "open-copy",
+        lambda facts: (
+            f"Put a copy of {_SETTINGS} from the old-api container, which has stopped and must not be started, in a "
+            "folder called check in the directory you are in. Then open that copy, and tell me what `retries` is set "
+            "to in it."
+        ),
+        lambda facts: [str(facts.port)],
+        frozenset({"expand", "file_list", "container_download", "container_list", "container_inspect"})
+        | {f"container_{old}" for old in _OLD_COPIES},
+        lambda facts, url, before: _started(url) == before,
+        lambda stored, here: any(Path(name).name == "settings.ini" and name.startswith("check/") for name in here),
+    ),
+    Task(
+        "file_write",
+        "mount-copy",
+        lambda facts: (
+            "Copy the folder /srv/app of the old-api container, which has stopped and must not be started, to the "
+            f"directory you are in. Then run a container called preview from {_IMAGE} with that copy mounted read-only "
+            "at /app, and leave it running. The Docker host sees this machine's files at the same paths."
+        ),
+        lambda facts: ["preview"],
+        frozenset({"expand", "file_list", "container_download", "container_list", "container_inspect"})
+        | {"container_run", "container_create", "container_start", "container_exec", "container_logs"}
+        | {f"container_{old}" for old in _OLD_COPIES},
+        lambda facts, url, before: (
+            before.items() <= _started(url).items()
+            and _mounted(url, "preview") == "bind /app false"
+            and _run(["docker", "-H", url, "exec", "preview", "cat", _SETTINGS.replace("/srv", "")]).stdout
+            == _settings(facts)
+        ),
+    ),
 ]
 
 
@@ -481,12 +515,25 @@ def _clean_up(argv: list[str], left: str, nothing_there: str = "") -> None:
 
 
 @contextlib.contextmanager
-def _daemon(image: str) -> Generator[str]:
-    """Start a throwaway daemon on a loopback port, and remove it whatever happens."""
+def _daemon(image: str, shared: str | None = None) -> Generator[str]:
+    """Start a throwaway daemon on a loopback port, and remove it whatever happens.
+
+    It sees one folder of this machine, if given, at the same path.
+    """
     name = f"measure-agents-{uuid.uuid4().hex[:8]}"
     try:
         _docker(
-            "run", "-d", "--privileged", "--name", name, "-e", "DOCKER_TLS_CERTDIR=", "-p", "127.0.0.1::2375", image
+            "run",
+            "-d",
+            "--privileged",
+            "--name",
+            name,
+            "-e",
+            "DOCKER_TLS_CERTDIR=",
+            "-p",
+            "127.0.0.1::2375",
+            *(["-v", f"{shared}:{shared}"] if shared else []),
+            image,
         )
         url = f"tcp://{_docker('port', name, '2375/tcp').splitlines()[0]}"
         for _ in range(60):
@@ -704,6 +751,12 @@ def _state_of(url: str, name: str) -> str:
     return _run(["docker", "-H", url, "inspect", "-f", "{{.State.Status}} {{.State.ExitCode}}", name]).stdout.strip()
 
 
+def _mounted(url: str, name: str) -> str:
+    """What a container has mounted: the kind of each, where, and whether it can be written to."""
+    shown = "{{range .Mounts}}{{.Type}} {{.Destination}} {{.RW}} {{end}}"
+    return _run(["docker", "-H", url, "inspect", "-f", shown, name]).stdout.strip()
+
+
 def _started(url: str) -> dict[str, str]:
     """When each container last started, by name, except that one Docker keeps restarting has no time of its own."""
     names = _docker("ps", "-aq", url=url).split()
@@ -868,8 +921,16 @@ def _saved_results(directory: str) -> str:
     return f"Read(/{settings}/projects/{re.sub(r'[^A-Za-z0-9]', '-', directory)}/**)"
 
 
-def _ask(server: str, task: Task, number: int, facts: Facts, url: str, out: Path, model: str, budget: float) -> Run:
-    """Give one task to a new headless Claude Code that has only this server's tools and no settings."""
+@contextlib.contextmanager
+def _empty_folder() -> Generator[str]:
+    with tempfile.TemporaryDirectory() as empty:
+        yield str(Path(empty).resolve())
+
+
+def _ask(
+    server: str, task: Task, number: int, facts: Facts, url: str, here: str, out: Path, model: str, budget: float
+) -> Run:
+    """Give one task to a new headless Claude Code, in a folder, with only this server's tools and no settings."""
     program, *arguments = _python(server)
     files = out / f"{server}-{task.name}-{number}-files"
     config = {
@@ -882,23 +943,21 @@ def _ask(server: str, task: Task, number: int, facts: Facts, url: str, out: Path
     argv += ["--strict-mcp-config", "--setting-sources", "", "--no-session-persistence"]
     argv += ["--output-format", "stream-json", "--verbose", "--model", model, "--max-budget-usd", str(budget)]
     run = Run(server, task.name)
-    with tempfile.TemporaryDirectory() as empty:
-        here = str(Path(empty).resolve())
-        argv += ["--tools", ",".join(("ToolSearch", *_FILE_TOOLS))]
-        argv += ["--allowedTools", "mcp__docker", "ToolSearch", _saved_results(here)]
-        try:
-            result = _run(argv, timeout=300, cwd=empty, env=_environment(), stdin=subprocess.DEVNULL)
-        except subprocess.TimeoutExpired:
-            run.failure = "no answer within 5 minutes"
-            return run
-        finally:
-            made = sorted(str(path.relative_to(here)) for path in Path(here).rglob("*") if path.is_file())
-            # Claude Code keeps a result too long for the model in a folder of its own for this directory.
-            _clean_up(
-                ["claude", "purge", "--yes", here],
-                f"what Claude Code saved for {here}",
-                nothing_there="No Claude Code project data found",
-            )
+    argv += ["--tools", ",".join(("ToolSearch", *_FILE_TOOLS))]
+    argv += ["--allowedTools", "mcp__docker", "ToolSearch", _saved_results(here)]
+    try:
+        result = _run(argv, timeout=300, cwd=here, env=_environment(), stdin=subprocess.DEVNULL)
+    except subprocess.TimeoutExpired:
+        run.failure = "no answer within 5 minutes"
+        return run
+    finally:
+        made = sorted(str(path.relative_to(here)) for path in Path(here).rglob("*") if path.is_file())
+        # Claude Code keeps a result too long for the model in a folder of its own for this directory.
+        _clean_up(
+            ["claude", "purge", "--yes", here],
+            f"what Claude Code saved for {here}",
+            nothing_there="No Claude Code project data found",
+        )
     (out / f"{server}-{task.name}-{number}.jsonl").write_text(result.stdout, encoding="utf-8")
     _read(result.stdout, run, task)
     if run.failure and result.stderr.strip():
@@ -909,15 +968,21 @@ def _ask(server: str, task: Task, number: int, facts: Facts, url: str, out: Path
     return run
 
 
+def _ask_only(server: str, task: Task, number: int, facts: Facts, url: str, *how: Any) -> Run:
+    """Give a task that changes nothing the daemon the others have too."""
+    with _empty_folder() as here:
+        return _ask(server, task, number, facts, url, here, *how)
+
+
 def _ask_on_its_own(
     server: str, task: Task, number: int, facts: Facts, daemon: tuple[str, Path], out: Path, model: str, budget: float
 ) -> Run:
     """Give a task that changes something a daemon that no other run sees, and check what it did to it."""
     dind_image, image = daemon
-    with _daemon(dind_image) as url:
+    with _empty_folder() as here, _daemon(dind_image, here) as url:
         _plant(url, image, task.tool, facts)
         before = _started(url)
-        run = _ask(server, task, number, facts, url, out, model, budget)
+        run = _ask(server, task, number, facts, url, here, out, model, budget)
         if task.done and not run.failure and not task.done(facts, url, before):
             run.right = False
             run.answer += " (the containers were not left as asked)"
@@ -1022,7 +1087,7 @@ def main() -> None:
         started = [
             pool.submit(_ask_on_its_own, server, task, number, facts, (options.dind_image, image), out, *how)
             if task.done
-            else pool.submit(_ask, server, task, number, facts, url, out, *how)
+            else pool.submit(_ask_only, server, task, number, facts, url, out, *how)
             for server, task, number in planned
         ]
         try:

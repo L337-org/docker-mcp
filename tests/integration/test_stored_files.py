@@ -100,10 +100,11 @@ def test_an_archive_is_looked_into_after_its_container_has_gone(call, source, tm
     for path in ("app/current", "/srv/app/conf/app.conf"):
         assert call("file", "read", file=ref, path=path, match="port")["lines"] == ["port = 80"]
     assert call("file", "read", file=ref, path="app/tool")["note"] == "It is not text."
-    call("file_write", "expand", file=ref, dest_path=str(tmp_path / "e"))
+    found = call("file_write", "expand", file=ref, dest_dir=str(tmp_path / "e"))
+    assert found["path"] == str(tmp_path / "e" / "app")
     assert (tmp_path / "e" / "app" / "current").read_text().startswith("level")
-    call("file_write", "expand", file=ref, dest_path=str(tmp_path / "one"), path="/srv/app/current")
-    assert (tmp_path / "one").read_text().startswith("level")
+    found = call("file_write", "expand", file=ref, dest_dir=str(tmp_path / "e"), path="/srv/app/current")
+    assert found["path"] == str(tmp_path / "e" / "app.conf") and Path(found["path"]).read_text().startswith("level")
     call("file_write", "delete", file=ref)
 
 
@@ -122,13 +123,13 @@ def test_a_link_is_followed(call, source):
 
 
 def test_a_kept_file_is_where_it_was_asked_for(call, refused, source, tmp_path):
-    dest = tmp_path / "app.tar"
-    saved = call("container_write", "download", container=source, path="/srv/app", dest_path=str(dest))
-    assert dest.is_file() and saved["status"] == "Kept."
-    folder = call(
-        "container_write", "download", container=source, path="/srv/app", extract=True, dest_path=str(tmp_path / "e")
-    )
-    assert (tmp_path / "e" / "app" / "conf" / "app.conf").is_file() and folder["files"] == 3
+    dest = str(tmp_path / "new")
+    saved = call("container_write", "download", container=source, path="/srv/app", dest_dir=dest)
+    assert saved["path"] == str(tmp_path / "new" / f"{source}-app.tar") and saved["status"] == "Kept."
+    assert Path(saved["path"]).is_file()
+    folder = call("container_write", "download", container=source, path="/srv/app", extract=True, dest_dir=dest)
+    assert folder["path"] == str(tmp_path / "new" / "app") and folder["files"] == 3
+    assert (tmp_path / "new" / "app" / "conf" / "app.conf").is_file()
     assert "the user's to delete" in refused("file_write", "delete", file=saved["file"])
 
 
@@ -141,23 +142,26 @@ def test_what_is_not_there_is_said_to_be(refused, source):
 def test_an_expanded_folder_can_be_mounted(host, call, named, source, shared_folder):
     if host:
         pytest.skip("a Docker elsewhere cannot see a folder on this machine")
-    call("container_write", "download", container=source, path="/srv/app", extract=True, dest_path=f"{shared_folder}/e")
+    where = {"extract": True, "dest_dir": str(shared_folder)}
+    path = call("container_write", "download", container=source, path="/srv/app", **where)["path"]
     # As somebody else, whom a private folder would shut out.
-    given = {"command": ["ls", "/app"], "user": "1000", "volumes": [f"{shared_folder}/e/app:/app:ro"]}
+    given = {"command": ["ls", "/app"], "user": "1000", "volumes": [f"{path}:/app:ro"]}
     ran = call("container_write", "run", image=_IMAGE, name=named("user"), wait=True, **given)
     assert ran["lines"] == ["conf", "current", "tool"]
 
 
 def test_a_whole_container_is_expanded_and_copied(call, source, tmp_path):
     ref = call("container_write", "export", container=source)["file"]
-    found = call("file_write", "expand", file=ref, dest_path=str(tmp_path / "all"))
+    found = call("file_write", "expand", file=ref, dest_dir=str(tmp_path))
+    everything = Path(found["path"])
+    assert everything == tmp_path / source
     # What busybox is called by, each a link to an absolute path, and all of them in the folder.
-    assert os.readlink(tmp_path / "all" / "bin" / "ls") == "busybox" and "left_out" not in found
-    outside = [path for path in (tmp_path / "all").rglob("*") if not path.resolve().is_relative_to(tmp_path.resolve())]
+    assert os.readlink(everything / "bin" / "ls") == "busybox" and "left_out" not in found
+    outside = [path for path in everything.rglob("*") if not path.resolve().is_relative_to(tmp_path.resolve())]
     assert outside == []
-    copy = call("file_write", "copy", file=ref, dest_path=str(tmp_path / "all.tar"))
-    assert copy["status"] == "Kept."
-    with tarfile.open(tmp_path / "all.tar", "r:") as archive:
+    copy = call("file_write", "copy", file=ref, dest_dir=str(tmp_path))
+    assert (copy["path"], copy["status"]) == (str(tmp_path / f"{source}.tar"), "Kept.")
+    with tarfile.open(copy["path"], "r:") as archive:
         settings = archive.extractfile("srv/app/conf/app.conf")
         assert settings is not None and settings.read() == b"level = debug\nport = 80\n"
 
@@ -171,7 +175,7 @@ def test_a_large_file_is_the_same_when_it_comes_back(call, named, tmp_path):
     call("container_write", "create", image=_IMAGE, name=named("back"))
     call("container_write", "upload", container=named("back"), path="/srv", file=saved["file"])
     again = call("container_write", "download", container=named("back"), path="/srv/big")
-    call("file_write", "expand", file=again["file"], dest_path=str(tmp_path / "big"), path="big")
+    call("file_write", "expand", file=again["file"], dest_dir=str(tmp_path))
     with (tmp_path / "big").open("rb") as big:
         assert hashlib.file_digest(big, "sha256").hexdigest() == line.split()[0]
 

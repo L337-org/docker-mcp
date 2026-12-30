@@ -69,7 +69,7 @@ MAX_DEFAULT_RESULT_BYTES = {
     "container_write prune": 1_299,
     "container_write prune with dry_run": 2_870,
     "container_write download": 139,
-    "container_write download with extract, dest_path": 340,
+    "container_write download with extract, dest_dir": 340,
     "container_write upload": 70,
     "container_write export": 134,
     # Those that write one give its path, which is as long as the test's own directory.

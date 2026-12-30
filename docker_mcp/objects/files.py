@@ -12,17 +12,17 @@ from docker_mcp.backend._archives import Expanded as Written
 from docker_mcp.backend._storage import Stored, settings
 
 # Said by every tool that can save one, since this parameter is where a client chooses.
-DestPath = Annotated[
+DestDir = Annotated[
     str | None,
     Field(
-        description="Where to keep it on this server's machine.  Without this it is temporary: deleted "
+        description="The folder to keep it in, on this server's machine.  Without this it is temporary: deleted "
         f"{settings().hours:g} hours after its last use, or sooner to make room"
     ),
 ]
 # For what is not saved here but written for others.
 Elsewhere = Annotated[
     str,
-    Field(description="Where to put it on this server's machine, for Docker or the user.  It is theirs to delete"),
+    Field(description="The folder to put it in, on this server's machine.  What is put there is the user's to delete"),
 ]
 FileName = Annotated[str, Field(description="The `file` that a result gave, or the path of one that is kept")]
 _DeletedForRoom = Annotated[list[str], Field(description="Temporary files deleted to make room")]

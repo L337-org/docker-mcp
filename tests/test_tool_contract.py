@@ -77,8 +77,8 @@ EXAMPLES: dict[str, dict[str, dict]] = {
         "read": {"file": STORED, "path": "etc/app.conf"},
     },
     "file_write": {
-        "expand": {"file": STORED, "dest_path": "{new}"},
-        "copy": {"file": STORED, "dest_path": "{new}"},
+        "expand": {"file": STORED, "dest_dir": "{new}"},
+        "copy": {"file": STORED, "dest_dir": "{new}"},
         "delete": {"file": STORED},
     },
 }
@@ -89,7 +89,7 @@ CALLS += [("container", "stats", {})]
 CALLS += [
     ("container_write", "run", {"image": "app:1", "wait": True}),
     ("container_write", "prune", {"dry_run": True}),
-    ("container_write", "download", {"container": "web", "path": "/etc", "extract": True, "dest_path": "{new}"}),
+    ("container_write", "download", {"container": "web", "path": "/etc", "extract": True, "dest_dir": "{new}"}),
 ]
 # Those that ask a host for something.
 ASKING = [call for call in CALLS if "host" in OFFERED[call[0]].actions[call[1]].takes]
@@ -283,17 +283,17 @@ def test_a_tool_that_acts_on_something_says_how_to_find_it(ask):
 
 
 def test_whatever_can_save_a_temporary_file_says_when_it_expires(advertised):
-    from docker_mcp.objects.files import DestPath, Elsewhere, Saved
+    from docker_mcp.objects.files import DestDir, Elsewhere, Saved
 
     saving = set()
     for name, tool in OFFERED.items():
         for action_name, action in tool.actions.items():
-            if "dest_path" not in action.takes:
+            if "dest_dir" not in action.takes:
                 assert Saved not in _results(action), f"{name} {action_name}"
                 continue
             # Without one it is temporary; where one has to be given, it never is.
-            temporary = action.takes["dest_path"].default is None
-            assert action.takes["dest_path"].annotation is (DestPath if temporary else Elsewhere)
+            temporary = action.takes["dest_dir"].default is None
+            assert action.takes["dest_dir"].annotation is (DestDir if temporary else Elsewhere)
             if temporary:
                 assert Saved in _results(action)
                 saving.add(name)
@@ -301,7 +301,7 @@ def test_whatever_can_save_a_temporary_file_says_when_it_expires(advertised):
     for name in saving:
         assert (
             "deleted 24 hours after its last use"
-            in advertised[name].input_schema["properties"]["dest_path"]["description"]
+            in advertised[name].input_schema["properties"]["dest_dir"]["description"]
         )
 
 

@@ -58,7 +58,7 @@ The image defaults `DOCKER_HOST` to `unix:///var/run/docker.sock`, so mounting y
 
 ## Host filesystem access
 
-Inside a container, the file-path tools (those with a `dest_path` or a `from_file`, the `upload` action of `container_write` and the compose `project_dir` / `files`) resolve paths *inside the container*. Bind-mount any directory you want to exchange files through - using the **same path inside and out** keeps host and container paths identical:
+Inside a container, the file-path tools (those with a `dest_dir`, a `dest_path` or a `from_file`, the `upload` action of `container_write` and the compose `project_dir` / `files`) resolve paths *inside the container*. Bind-mount any directory you want to exchange files through - using the **same path inside and out** keeps host and container paths identical:
 
 ```
 -v $HOME/docker-work:$HOME/docker-work

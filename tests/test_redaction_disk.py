@@ -287,6 +287,7 @@ _PATH_ARGUMENTS = {
     "context",
     "cwd",
     "descriptor_files",
+    "dest_dir",
     "dest_path",
     "dockercfg_path",
     "dockerfile",

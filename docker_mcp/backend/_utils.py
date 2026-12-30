@@ -156,12 +156,13 @@ def _host_backed(path: Path) -> bool:
     return best_len >= 0 and best_fstype not in _PSEUDO_FSTYPES
 
 
-def _unmapped_path_message(path: Path, *, for_write: bool) -> str:
+def _unmapped_path_message(path: Path, *, for_write: bool, folder: bool = False) -> str:
     """Actionable error text telling the user how to bind-mount a host directory into the container.
 
     Args:
         path: the path that is not mounted
         for_write: whether the caller was writing, which changes the verb and the consequence
+        folder: whether the path is that of a folder, which is then the one to mount
 
     Returns:
         str: the error text, naming the bind mount to add
@@ -173,7 +174,7 @@ def _unmapped_path_message(path: Path, *, for_write: bool) -> str:
         )
     else:
         verb, consequence = "read from", "no such path is visible inside the container"
-    parent = path.parent
+    parent = path if folder else path.parent
     return (
         f"Cannot {verb} {path}: {consequence}. This docker-mcp-server is running in a container, so "
         f"host paths must be bind-mounted in. Add a mount for the directory to the `docker run` args "
@@ -183,7 +184,7 @@ def _unmapped_path_message(path: Path, *, for_write: bool) -> str:
     )
 
 
-def assert_host_writable(dest_path: str) -> None:
+def assert_host_writable(dest_path: str, *, folder: bool = False) -> None:
     """Pre-flight guard for the `*_to_file` tools: refuse a destination that isn't on a host bind mount.
 
     A no-op outside a container. Inside one, a write to a non-mounted path silently lands in the
@@ -192,6 +193,7 @@ def assert_host_writable(dest_path: str) -> None:
 
     Args:
         dest_path: the destination the caller asked to write to
+        folder: whether that is a folder to write in
 
     Raises:
         ToolInputError: running in a container and the destination is not on a host
@@ -200,7 +202,7 @@ def assert_host_writable(dest_path: str) -> None:
     if not in_container():
         return
     if not _host_backed(Path(dest_path).expanduser()):
-        raise ToolInputError(_unmapped_path_message(Path(dest_path).expanduser(), for_write=True))
+        raise ToolInputError(_unmapped_path_message(Path(dest_path).expanduser(), for_write=True, folder=folder))
 
 
 def host_read_path(file_path: str) -> Path:

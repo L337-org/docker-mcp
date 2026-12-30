@@ -39,7 +39,7 @@ from docker_mcp.objects import container_diagnosis as told
 from docker_mcp.objects import containers as model
 from docker_mcp.objects import files as file_model
 from docker_mcp.objects.containers import Container, ContainerEvent, ContainerState, HealthCheck, Usage
-from docker_mcp.objects.files import DestPath, Expanded, Saved
+from docker_mcp.objects.files import DestDir, Expanded, Saved
 from docker_mcp.server import register
 
 _LOG_LINES = 200
@@ -1262,7 +1262,7 @@ def _commit(  # noqa: DOC101,DOC103,DOC201,DOC501,DOC503
 # --- files ---------------------------------------------------------------------------------------------
 
 _InIt = Annotated[str, Field(description="In the container")]
-_Overwrite = Annotated[bool, Field(description="Replace a file at `dest_path`")]
+_Overwrite = Annotated[bool, Field(description="Replace a file of the same name")]
 
 
 class Uploaded(Result):  # noqa: DOC601,DOC603
@@ -1284,24 +1284,26 @@ def _download(  # noqa: DOC101,DOC103,DOC201,DOC501,DOC503
     host: str | None,
     container: _Name,
     path: _InIt,
-    dest_path: DestPath = None,
+    dest_dir: DestDir = None,
     overwrite: _Overwrite = False,
-    extract: Annotated[bool, Field(description="Also expand it, into a new folder at `dest_path`")] = False,
+    extract: Annotated[bool, Field(description="Also expand it, in `dest_dir`")] = False,
 ) -> Saved | Expanded:
     """saves a file or folder of it, running or not, and gives a `file` for `file` to list and read."""
     if not extract:
-        saved = backend.container_download(container, path, dest_path, overwrite, host=host)
+        saved = backend.container_download(container, path, dest_dir, overwrite, host=host)
         return _saved(saved["stored"], **_about_a_link(path, saved))
-    if dest_path is None or overwrite:
+    if dest_dir is None or overwrite:
         why = (
-            "`extract` needs a `dest_path`" if dest_path is None else "`extract` makes a new folder, and replaces none"
+            "`extract` needs a `dest_dir`"
+            if dest_dir is None
+            else "`extract` makes something new, and replaces nothing"
         )
         raise ToolInputError(f"{why}. Nothing was saved.")
-    stored_files.storage().new_place(dest_path)
+    stored_files.storage().folder(dest_dir)
     saved = backend.container_download(container, path, host=host)
     archive = saved["stored"]
     try:
-        stored, place, written = stored_files.file_expand(archive.ref, dest_path)
+        stored, place, written = stored_files.file_expand(archive.ref, dest_dir)
     except DockerMcpError as exc:
         raise type(exc)(f"it was saved as the archive {archive.ref!r}, but not expanded: {exc}") from exc
     shown = file_model.expanded(stored, stored_files.storage().expires_at(stored), place, written)
@@ -1321,10 +1323,10 @@ def _about_a_link(path: str, saved: backend.Downloaded) -> dict[str, str]:
 
 @action()
 def _export(  # noqa: DOC101,DOC103,DOC201
-    host: str | None, container: _Name, dest_path: DestPath = None, overwrite: _Overwrite = False
+    host: str | None, container: _Name, dest_dir: DestDir = None, overwrite: _Overwrite = False
 ) -> Saved:
     """saves its whole file system, without its volumes, as `download` does one path."""
-    return _saved(backend.container_export(container, dest_path, overwrite, host=host))
+    return _saved(backend.container_export(container, dest_dir, overwrite, host=host))
 
 
 @action()

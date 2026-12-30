@@ -139,27 +139,25 @@ register(
 @action()
 def _expand(  # noqa: DOC101,DOC103,DOC201
     file: FileName,
-    dest_path: Elsewhere,
-    path: Annotated[
-        str | None, Field(description="Only this file or folder in the archive, which `dest_path` then is")
-    ] = None,
+    dest_dir: Elsewhere,
+    path: Annotated[str | None, Field(description="Only this file or folder in the archive")] = None,
 ) -> Expanded:
     """
-    puts an archive's files in the new folder `dest_path`, such as to mount or build from.  Links lead to the same
-    file there, or are left out if it is not in the archive.
+    puts what is in an archive in the folder `dest_dir`, such as to mount or build from.  A download of `/etc/nginx`
+    becomes `nginx` there.  Links lead to the same file there, or are left out if it is not in the archive.
     """
-    stored, place, written = backend.file_expand(file, dest_path, path)
+    stored, place, written = backend.file_expand(file, dest_dir, path)
     return backend.redacted(model.expanded(stored, backend.storage().expires_at(stored), place, written), stored.origin)
 
 
 @action()
 def _copy(  # noqa: DOC101,DOC103,DOC201
     file: FileName,
-    dest_path: Elsewhere,
-    overwrite: Annotated[bool, Field(description="Replace a file at `dest_path`")] = False,
+    dest_dir: Elsewhere,
+    overwrite: Annotated[bool, Field(description="Replace a file of the same name")] = False,
 ) -> Saved:
-    """writes an archive itself to `dest_path`, as a tar that is kept, such as before a temporary one expires."""
-    kept = backend.file_copy(file, dest_path, overwrite=overwrite)
+    """writes an archive itself in `dest_dir`, as a tar that is kept, such as before a temporary one expires."""
+    kept = backend.file_copy(file, dest_dir, overwrite=overwrite)
     return backend.redacted(model.saved(kept, None), kept.origin)
 
 

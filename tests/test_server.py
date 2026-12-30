@@ -78,16 +78,16 @@ def test_vars_is_offered_by_exactly_the_cli_tools_that_take_a_credential_and_nev
     assert _tools_taking_vars_in_child(["DOCKER_MCP_SERVER_READONLY=1"]) == set()
 
 
-def test_the_file_tools_are_exactly_the_operations_that_write_to_dest_path():
+def test_the_file_tools_are_exactly_the_operations_that_write_to_a_place_they_are_given():
     from docker_mcp.redaction import wire
 
-    taking_dest_path = {
+    given_a_place = {
         record.tool.operation(name)
         for record in _tool_registry.values()
         for name, action in record.tool.actions.items()
-        if "dest_path" in action.takes
+        if {"dest_dir", "dest_path"} & set(action.takes)
     }
-    assert set(wire.FILE_TOOLS) == taking_dest_path
+    assert set(wire.FILE_TOOLS) == given_a_place
 
 
 def _registered_tools() -> dict:

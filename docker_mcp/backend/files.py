@@ -107,7 +107,7 @@ def save(
     chunks: Iterable[bytes],
     container: str,
     inside: str | None,
-    dest_path: str | None,
+    dest_dir: str | None,
     *,
     overwrite: bool = False,
     host: str | None = None,
@@ -118,7 +118,7 @@ def save(
         chunks: the archive
         container: the name of the container it is from
         inside: the path in it, or None for its whole file system
-        dest_path: where to keep it, or None for a temporary one
+        dest_dir: the folder to keep it in, or None for a temporary one
         overwrite: whether to replace a file that is there
         host: the host label it is from, or None for the default
 
@@ -127,7 +127,7 @@ def save(
     """
     source = _hosts.resolve(host)
     origin = Origin(container, inside, source.label, source.url or "")
-    return storage().save_archive(chunks, origin, _archives.count, dest_path, overwrite=overwrite)
+    return storage().save_archive(chunks, origin, _archives.count, dest_dir, overwrite=overwrite)
 
 
 class Sending(NamedTuple):
@@ -248,36 +248,39 @@ def _within(lines: list[str], most: int) -> int:
     return len(lines)
 
 
-def file_expand(file: str, dest_path: str, path: str | None = None) -> tuple[Stored, Path, Expanded]:
-    """Write what is in a stored archive to a new folder outside the storage, for Docker or the user.
+def file_expand(file: str, dest_dir: str, path: str | None = None) -> tuple[Stored, Path, Expanded]:
+    """Write what is in a stored archive to a folder outside the storage, for Docker or the user.
 
     Args:
         file: the archive's reference or path
-        dest_path: where, which must not be there yet
-        path: the only file or folder in it to write, `dest_path` then being that; or None for all of it
+        dest_dir: the folder to put it in, under the name it has in the container, which nothing there may have
+        path: the only file or folder in it to write, or None for all of it
 
     Returns:
         tuple: the archive, where its files are, and what was written; not redacted
     """
 
     def use(kept: Storage, archive: IO[bytes], stored: Stored) -> tuple[Stored, Path, Expanded]:
-        def make(into: Path) -> Expanded:
+        def make(called: Callable[[str], Path]) -> Expanded:
+            def place(name: str) -> Path:
+                return called(name or stored.origin.container)
+
             def room(size: int) -> None:
-                _storage.refuse_to_fill(into, size)
+                _storage.refuse_to_fill(kept.folder(dest_dir), size)
 
-            return _archives.expand(archive, stored.origin.inside, into, kept.limit, room, path)
+            return _archives.expand(archive, stored.origin.inside, place, kept.limit, room, path)
 
-        return stored, *kept.place(dest_path, make)
+        return stored, *kept.place(dest_dir, make)
 
     return _with_archive(file, use)
 
 
-def file_copy(file: str, dest_path: str, *, overwrite: bool = False) -> Stored:
+def file_copy(file: str, dest_dir: str, *, overwrite: bool = False) -> Stored:
     """Write a stored archive, as the tar it is, outside the storage.  The one it is copied from stays.
 
     Args:
         file: its reference or path
-        dest_path: where
+        dest_dir: the folder to put it in
         overwrite: whether to replace a file that is there
 
     Returns:
@@ -285,7 +288,7 @@ def file_copy(file: str, dest_path: str, *, overwrite: bool = False) -> Stored:
     """
 
     def use(kept: Storage, archive: IO[bytes], stored: Stored) -> Stored:
-        return kept.save_archive(_chunks(archive), stored.origin, _archives.count, dest_path, overwrite=overwrite)
+        return kept.save_archive(_chunks(archive), stored.origin, _archives.count, dest_dir, overwrite=overwrite)
 
     return _with_archive(file, use)
 

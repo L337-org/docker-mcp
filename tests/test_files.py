@@ -19,12 +19,12 @@ STORED = "f0000e7c0"
 _CONF = "level = debug\nport = 80\n"
 
 
-def keep(archive=None, storage=None, dest_path=None, *, container="web", inside="/etc", host="default", url=""):
+def keep(archive=None, storage=None, dest_dir=None, *, container="web", inside="/etc", host="default", url=""):
     """Save an archive as a download does."""
     archive = archive or tar(("etc", *DIR), ("etc/app.conf", _CONF))
     origin = Origin(container, inside, host, url)
     return (storage or files.storage()).save_archive(
-        iter([archive.getvalue()]), origin, files._archives.count, dest_path
+        iter([archive.getvalue()]), origin, files._archives.count, dest_dir
     )
 
 
