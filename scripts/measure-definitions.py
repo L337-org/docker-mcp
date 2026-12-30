@@ -38,7 +38,7 @@ difference inside the spread of the runs as a change.  Glama may use another mod
 will not be the same.
 
 With `--against`, a tool whose definition is the same on both sides is scored once.  Score both sides in one
-run, as the method may have changed since an earlier one.
+run, as the method may have changed since an earlier one: the first line says which it was.
 """
 
 import argparse
@@ -53,6 +53,7 @@ import tempfile
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass, field
+from importlib import metadata
 from pathlib import Path
 from typing import Any
 
@@ -435,6 +436,9 @@ def main() -> None:
         parser.error("--runs and --jobs must be at least 1")
     if options.lint and options.against:
         parser.error("--lint looks at the checkout only, so it cannot be used with --against")
+    # Said before anything can fail, as a newer one may be why it did.
+    method = {"tdqs": metadata.version("tdqs"), "method": tdqs.SPEC_VERSION}
+    print(f"tdqs {method['tdqs']}, version {method['method']} of the method", flush=True)
     listed = {_CHECKOUT: _definitions(_REPO, _CHECKOUT)}
     if options.against:
         listed = {options.against: _definitions_at(options.against)} | listed
@@ -453,7 +457,7 @@ def main() -> None:
     with tempfile.TemporaryDirectory() as empty:
         claude = Claude(options.model, options.budget, empty)
         scores, sets, failures = _measure(versions, wanted, options.runs, options.jobs, claude)
-    results = {"model": options.model, "method": tdqs.SPEC_VERSION, "definitions": listed}
+    results = {"model": options.model, **method, "definitions": listed}
     out.write_text(json.dumps(results | {"scores": [asdict(s) for s in [*scores, *sets]]}, indent=2), encoding="utf-8")
     print(f"\n{_report(notes, scores, sets, failures, options.against)}")
     print(f"\n{len(claude.costs)} calls, ${sum(claude.costs):.3f} at list price.  Every answer: {out}")
