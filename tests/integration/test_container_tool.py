@@ -136,7 +136,8 @@ def test_reading_changes_nothing(read, running, host, monkeypatch):
     monkeypatch.setattr(requests.Session, "send", recorded)
     for action in _tool_registry["container"].tool.actions:
         asked.clear()
-        read(action, **({} if action == "list" else {"container": running}))
+        path = {"contents": {"path": "/etc"}, "read": {"path": "/etc/passwd"}}.get(action, {})
+        read(action, **({} if action == "list" else {"container": running}), **path)
         assert set(asked) == {"GET"}, action
     assert state() == before
 

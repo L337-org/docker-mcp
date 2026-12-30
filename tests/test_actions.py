@@ -1,6 +1,6 @@
 """Checking a call's arguments before anything runs, through the `container` tool as a client calls it."""
 
-from typing import Annotated
+from typing import Annotated, Literal
 
 import pytest
 from pydantic import Field, create_model
@@ -36,6 +36,34 @@ def test_a_call_that_does_not_fit_says_what_would(ask, arguments, message):
     assert result.is_error
     assert message in result.content[0].text
     assert "pydantic" not in result.content[0].text
+
+
+@pytest.mark.parametrize(
+    ("tool", "arguments", "owner"),
+    [
+        ("container", {"action": "exec", "container": "web", "command": ["ls"]}, "container_write"),
+        ("container_write", {"action": "logs", "container": "web", "tail": 5}, "container"),
+        ("file", {"action": "expand", "file": "f1", "dest_dir": "/x"}, "file_write"),
+    ],
+)
+def test_an_action_of_the_tools_other_half_is_said_to_be(ask, tool, arguments, owner):
+    result = ask(tool, **arguments)
+    assert result.is_error
+    assert result.content[0].text == (
+        f'action "{arguments["action"]}" is one of `{owner}`, not of `{tool}`. Nothing was run.'
+    )
+
+
+def test_an_action_of_a_tool_that_is_not_offered_is_not_pointed_to():
+    model = create_model("Arguments", action=(Literal["stop"], ...))
+    tool = Tool("container", "", "", {"stop": acts})
+    with pytest.raises(ToolInputError, match="`action` must be one of 'stop'"):
+        check_arguments(tool, model, {"action": "exec"}, [tool])
+
+
+@pytest.mark.parametrize("action", [None, ["exec"], {"exec": 1}])
+def test_an_action_that_is_not_a_name_is_refused(ask, action):
+    assert "`action`" in ask("container", action=action).content[0].text
 
 
 def test_a_missing_action_is_named(ask):

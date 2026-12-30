@@ -24,6 +24,7 @@ _NOT_OPERATIONS = {
     "docs.fetch_section": "fetches a documentation page, and reaches no daemon",
     "docs.section_url": "a lookup `fetch_section` uses",
     "files.keep_sweeping": "run once, by `main()`",
+    "files.lines_of": "redacts the text of a file for the operations that read one",
     "files.redacted": "redacts what a tool says of a stored file",
     "files.save": "how the operations that save a file do it",
     "files.startup_warnings": "run once, by `main()`",

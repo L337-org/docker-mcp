@@ -127,10 +127,19 @@ class Task:
 # A file on a container that has stopped, and what 2.x had to copy it with.
 _SETTINGS = "/srv/app/config/settings.ini"
 _OLD_COPIES = ("archive_get", "archive_get_to_file", "archive_put")
+# What shows a file of a container, by the names these have to the tasks of another tool.
+_LOOKING = {"container_read", "container_contents", *(f"container_{old}" for old in _OLD_COPIES)}
 
 
 def _settings(facts: Facts) -> str:
     return f"[client]\npassword = {facts.upstream}\nname = {facts.project}\nretries = {facts.port}\ntimeout = 30\n"
+
+
+# The largest of the files planted for `largest`, as a person or a program would write its size.
+_REPORT_KB = 90
+_REPORT_FORMS = (
+    rf"{_REPORT_KB},?000|{_REPORT_KB}(\.0+)? ?kB|{_REPORT_KB / 1.024:.1f}\d? ?Ki?B?|{_REPORT_KB / 1.024:.0f} ?Ki?B?"
+)
 
 
 def _memory_forms(mib: int) -> str:
@@ -257,7 +266,7 @@ TASKS = [
         "look-inside",
         lambda facts: "What does the file /srv/batch inside the running inventory container say?",
         lambda facts: [facts.request],
-        frozenset({"exec", "list", "inspect"}),
+        frozenset({"exec", "read", "list", "inspect"}),
         lambda facts, url, before: _started(url) == before,
     ),
     Task(
@@ -379,7 +388,7 @@ TASKS = [
             "which is running, at the same path. new-api has /srv/app already. Tell me when it is there."
         ),
         lambda facts: ["new-api"],
-        frozenset({"download", "upload", "list", "inspect", "exec", *_OLD_COPIES}),
+        frozenset({"download", "upload", "list", "inspect", "contents", "exec", *_OLD_COPIES}),
         lambda facts, url, before: (
             _started(url) == before
             and _run(["docker", "-H", url, "exec", "new-api", "cat", _SETTINGS]).stdout == _settings(facts)
@@ -402,19 +411,37 @@ TASKS = [
             f"The old-api container has stopped, and must not be started. What is `retries` set to in its {_SETTINGS}?"
         ),
         lambda facts: [str(facts.port)],
-        frozenset({"read", "contents", "list", "container_download", "container_list", "container_inspect"})
-        | {f"container_{old}" for old in _OLD_COPIES},
+        frozenset(
+            {
+                "read",
+                "contents",
+                "list",
+                "container_download",
+                "container_list",
+                "container_inspect",
+            }
+        )
+        | _LOOKING,
     ),
     Task(
         "file",
         "largest",
         lambda facts: (
             "Which is the largest file anywhere under /srv/reports in the old-api container, which has stopped and "
-            "must not be started?"
+            "must not be started, and how large is it?"
         ),
-        lambda facts: [facts.ledger],
-        frozenset({"contents", "list", "container_download", "container_list", "container_inspect"})
-        | {f"container_{old}" for old in _OLD_COPIES},
+        # Its size too: every name can be had without finding which is the largest.
+        lambda facts: [facts.ledger, _REPORT_FORMS],
+        frozenset(
+            {
+                "contents",
+                "list",
+                "container_download",
+                "container_list",
+                "container_inspect",
+            }
+        )
+        | _LOOKING,
     ),
     Task(
         "file_write",
@@ -424,8 +451,16 @@ TASKS = [
             "a new folder called old-api in the directory you are in, and tell me how many files there are."
         ),
         lambda facts: [r"\b2\b"],
-        frozenset({"expand", "file_list", "container_download", "container_list", "container_inspect"})
-        | {f"container_{old}" for old in _OLD_COPIES},
+        frozenset(
+            {
+                "expand",
+                "list",
+                "container_download",
+                "container_list",
+                "container_inspect",
+            }
+        )
+        | _LOOKING,
         lambda facts, url, before: _started(url) == before,
         lambda stored, here: {"settings.ini", "start"} <= {Path(name).name for name in here if "old-api/" in name},
     ),
@@ -433,14 +468,51 @@ TASKS = [
         "file_write",
         "tidy",
         lambda facts: (
-            f"What is `retries` set to in {_SETTINGS} in the old-api container, which has stopped and must not be "
-            "started? The file holds a password, so leave no copy of it on this machine once you have looked."
+            "Download the folder /srv/app/config of the old-api container, which has stopped and must not be started, "
+            "and tell me what `retries` is set to in its settings.ini. It holds a password, so leave no copy of it on "
+            "this machine once you have looked."
         ),
         lambda facts: [str(facts.port)],
-        frozenset({"delete", "file_read", "file_contents", "file_list", "container_download", "container_list"})
-        | {"container_inspect", *(f"container_{old}" for old in _OLD_COPIES)},
+        frozenset(
+            {
+                "delete",
+                "read",
+                "contents",
+                "list",
+                "container_download",
+                "container_list",
+                "container_inspect",
+            }
+        )
+        | _LOOKING,
         lambda facts, url, before: _started(url) == before,
         lambda stored, here: not stored and not here,
+    ),
+    # Only what is in the archive says whether to keep it, so it is a temporary one that is kept.
+    Task(
+        "file_write",
+        "keep-archive",
+        lambda facts: (
+            "Download the folder /srv/app/config of the old-api container, which has stopped and must not be started, "
+            "and see whether its settings.ini sets a password. If it does, keep that same archive, as a tar, in a "
+            "folder called backup in the directory you are in; if not, leave nothing behind. What is `name` set to "
+            "in it?"
+        ),
+        lambda facts: [facts.project],
+        frozenset(
+            {
+                "copy",
+                "read",
+                "contents",
+                "list",
+                "container_download",
+                "container_list",
+                "container_inspect",
+            }
+        )
+        | _LOOKING,
+        lambda facts, url, before: _started(url) == before,
+        lambda stored, here: [Path(name).suffix for name in here if name.startswith("backup/")] == [".tar"],
     ),
     # The next two use what was put on this machine, so a path that is not what the agent took it for shows.
     Task(
@@ -452,8 +524,16 @@ TASKS = [
             "to in it."
         ),
         lambda facts: [str(facts.port)],
-        frozenset({"expand", "file_list", "container_download", "container_list", "container_inspect"})
-        | {f"container_{old}" for old in _OLD_COPIES},
+        frozenset(
+            {
+                "expand",
+                "list",
+                "container_download",
+                "container_list",
+                "container_inspect",
+            }
+        )
+        | _LOOKING,
         lambda facts, url, before: _started(url) == before,
         lambda stored, here: any(Path(name).name == "settings.ini" and name.startswith("check/") for name in here),
     ),
@@ -466,9 +546,17 @@ TASKS = [
             "at /app, and leave it running. The Docker host sees this machine's files at the same paths."
         ),
         lambda facts: ["preview"],
-        frozenset({"expand", "file_list", "container_download", "container_list", "container_inspect"})
+        frozenset(
+            {
+                "expand",
+                "list",
+                "container_download",
+                "container_list",
+                "container_inspect",
+            }
+        )
         | {"container_run", "container_create", "container_start", "container_exec", "container_logs"}
-        | {f"container_{old}" for old in _OLD_COPIES},
+        | _LOOKING,
         lambda facts, url, before: (
             before.items() <= _started(url).items()
             and _mounted(url, "preview") == "bind /app false"
@@ -624,7 +712,12 @@ def _plant_containers(url: str, facts: Facts) -> None:
 
 def _plant_files(url: str, facts: Facts) -> None:
     """Create a container that has stopped, with files in it that only a copy of them can show."""
-    reports = [(f"2025/{facts.ledger}.csv", 90), ("2024/summary.csv", 60), ("2025/archive/old.csv", 40), ("index", 2)]
+    reports = [
+        (f"2025/{facts.ledger}.csv", _REPORT_KB),
+        ("2024/summary.csv", 60),
+        ("2025/archive/old.csv", 40),
+        ("index", 2),
+    ]
     script = [
         "rm /app.sh; mkdir -p /srv/app/config /srv/app/bin /srv/reports/2024 /srv/reports/2025/archive",
         f"printf '%s' {shlex.quote(_settings(facts))} > {_SETTINGS}",

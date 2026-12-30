@@ -4,18 +4,20 @@ Where they are is `_storage.py`, and what is in one `_archives.py`.  Here they m
 by the host each came from.  None of these takes a host, so nothing after them redacts it.
 """
 
+import functools
 import logging
 import threading
 import time
 from collections.abc import Callable, Generator, Iterable, Iterator
 from contextlib import contextmanager
+from dataclasses import replace
 from pathlib import Path
 from typing import IO, NamedTuple
 
 from docker_mcp import _hosts
 from docker_mcp.backend import _archives, _storage
-from docker_mcp.backend._archives import MOST_TEXT as MOST_TEXT
 from docker_mcp.backend._archives import Expanded
+from docker_mcp.backend._archives import is_contents as is_contents
 from docker_mcp.backend._storage import Origin, Storage, Stored
 from docker_mcp.backend._utils import _host_backed, host_read_path, in_container, open_host_read_file
 from docker_mcp.exceptions import DockerMcpError, RemoteFailureError, ToolInputError
@@ -75,13 +77,14 @@ def redacted[T](value: T, origin: Origin) -> T:
 
 
 def _with_archive[T](  # noqa: DOC503 - raised outside its handler, so as not to chain
-    file: str, use: Callable[[Storage, IO[bytes], Stored], T]
+    file: str, use: Callable[[Storage, IO[bytes], Stored], T], *, whole: bool = False
 ) -> T:
     """Do something with a stored archive, its errors redacted, as they quote names that came from a container.
 
     Args:
         file: its reference or path
         use: what to do, given the storage, the archive to read, and what is known of it
+        whole: whether to check every byte of it first, as for what is written elsewhere
 
     Returns:
         T: what that returned
@@ -92,7 +95,7 @@ def _with_archive[T](  # noqa: DOC503 - raised outside its handler, so as not to
     kept = storage()
     stored = kept.find(file)
     try:
-        with kept.opened(stored) as (archive, stored):
+        with kept.opened(stored, whole=whole) as (archive, stored):
             return use(kept, archive, stored)
     except DockerMcpError as exc:
         failure = type(exc)(redacted(str(exc), stored.origin))
@@ -127,7 +130,9 @@ def save(
     """
     source = _hosts.resolve(host)
     origin = Origin(container, inside, source.label, source.url or "")
-    return storage().save_archive(chunks, origin, _archives.count, dest_dir, overwrite=overwrite)
+    tops: list[str] = []
+    count = functools.partial(_archives.count, tops=tops)
+    return replace(storage().save_archive(chunks, origin, count, dest_dir, overwrite=overwrite), tops=tuple(tops))
 
 
 class Sending(NamedTuple):
@@ -161,7 +166,7 @@ def to_send(file: str) -> Generator[Sending]:
     """
     if _storage.is_reference(file):
         kept = storage()
-        with kept.opened(kept.find(file)) as (archive, stored):
+        with kept.opened(kept.find(file), whole=True) as (archive, stored):
             yield Sending(archive, repr(file), stored.size, stored.files)
         return
     path = host_read_path(file)
@@ -225,17 +230,31 @@ def file_read(file: str, path: str | None = None) -> tuple[Stored, _archives.Tex
     stored, found = _with_archive(
         file, lambda _, archive, stored: (stored, _archives.text(archive, stored.origin.inside, path))
     )
+    label, known = _redacting(stored.origin)
+    return stored, found, lines_of(found, label, known=known)
+
+
+def lines_of(found: _archives.Text, label: str | None, *, known: bool = True) -> list[str]:
+    """The lines of a file from a container, redacted.
+
+    Args:
+        found: what was read of it
+        label: the host whose redaction applies, or None for none
+        known: whether that is the host the file came from
+
+    Returns:
+        list: the lines, which are none for a file that is not text
+    """
     if found.text is None:
-        return stored, found, []
+        return []
     lines = [line.removesuffix("\r") for line in found.text.removesuffix("\n").split("\n")] if found.text else []
     wanted = _within(lines, len(found.text) - found.spare)
-    label, known = _redacting(stored.origin)
     if label is None:
-        return stored, found, lines[:wanted]
+        return lines[:wanted]
     if known:
         wire.read_credentials(label)
     # Redacted together, so a credential written over several lines is found, and before any is left out.
-    return stored, found, [line for at, line in wire.redact_arriving_lines(lines, label) if at < wanted]
+    return [line for at, line in wire.redact_arriving_lines(lines, label) if at < wanted]
 
 
 def _within(lines: list[str], most: int) -> int:
@@ -254,7 +273,7 @@ def file_expand(file: str, dest_dir: str, path: str | None = None) -> tuple[Stor
     Args:
         file: the archive's reference or path
         dest_dir: the folder to put it in, under the name it has in the container, and a number if
-            something there has that
+            something there has that; or, for what is in a folder without the folder, one that is new or empty
         path: the only file or folder in it to write, or None for all of it
 
     Returns:
@@ -262,18 +281,15 @@ def file_expand(file: str, dest_dir: str, path: str | None = None) -> tuple[Stor
     """
 
     def use(kept: Storage, archive: IO[bytes], stored: Stored) -> tuple[Stored, Path, Expanded]:
-        def make(called: Callable[[str], Path]) -> Expanded:
-            def place(name: str) -> Path:
-                return called(name or stored.origin.container)
-
+        def make(called: Callable[[str | None], Path]) -> Expanded:
             def room(size: int) -> None:
                 _storage.refuse_to_fill(kept.folder(dest_dir), size)
 
-            return _archives.expand(archive, stored.origin.inside, place, kept.limit, room, path)
+            return _archives.expand(archive, stored.origin.inside, called, kept.limit, room, path)
 
         return stored, *kept.place(dest_dir, make)
 
-    return _with_archive(file, use)
+    return _with_archive(file, use, whole=True)
 
 
 def file_copy(file: str, dest_dir: str, *, overwrite: bool = False) -> Stored:
@@ -291,7 +307,7 @@ def file_copy(file: str, dest_dir: str, *, overwrite: bool = False) -> Stored:
     def use(kept: Storage, archive: IO[bytes], stored: Stored) -> Stored:
         return kept.save_archive(_chunks(archive), stored.origin, _archives.count, dest_dir, overwrite=overwrite)
 
-    return _with_archive(file, use)
+    return _with_archive(file, use, whole=True)
 
 
 def _chunks(archive: IO[bytes]) -> Iterator[bytes]:

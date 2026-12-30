@@ -58,8 +58,10 @@ OPERATIONS: dict[str, Effect] = {
     "container_top": Effect.READ_ONLY,
     "container_exec": Effect.MUTATING,
     "container_commit": Effect.MUTATING,
+    "container_contents": Effect.READ_ONLY,
     "container_diff": Effect.READ_ONLY,
     "container_diagnose": Effect.READ_ONLY,
+    "container_read": Effect.READ_ONLY,
     "container_rename": Effect.MUTATING,
     "container_update": Effect.MUTATING,
     "container_download": Effect.MUTATING,  # writes a file on the server host, as does an export

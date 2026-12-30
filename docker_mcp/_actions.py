@@ -319,6 +319,15 @@ def shown(name: str) -> str:
     return repr(name if len(name) <= _NAME_CHARS else name[:_NAME_CHARS] + "...")
 
 
+def _refuse_elsewhere(tool: Tool, name: object, others: Iterable[Tool]) -> None:
+    # Checked before the arguments, as those it was given fit the action and not this tool.
+    if not isinstance(name, str) or name in tool.actions:
+        return
+    for other in others:
+        if other.name.removesuffix("_write") == tool.name.removesuffix("_write") and name in other.actions:
+            raise ToolInputError(f'action "{name}" is one of `{other.name}`, not of `{tool.name}`. Nothing was run.')
+
+
 def _refuse_unknown(tool: str, arguments: Iterable[str], accepted: list[str]) -> None:
     for name in arguments:
         if name in accepted:
@@ -429,7 +438,7 @@ def without_nulls(model: type[BaseModel], arguments: dict[str, Any]) -> dict[str
 
 
 def check_arguments(  # noqa: DOC502 - raised by the helpers
-    tool: Tool, model: type[BaseModel], arguments: dict[str, Any]
+    tool: Tool, model: type[BaseModel], arguments: dict[str, Any], others: Iterable[Tool] = ()
 ) -> None:
     """Refuse a call whose arguments do not fit, naming what does.
 
@@ -437,13 +446,16 @@ def check_arguments(  # noqa: DOC502 - raised by the helpers
         tool: the tool called
         model: the SDK's model of its arguments
         arguments: the call's arguments, by name
+        others: the tools this server offers, one of which may have the action asked for
 
     Raises:
-        ToolInputError: an argument is unknown, invalid, missing or does not apply to the action
+        ToolInputError: the action is another tool's, or an argument is unknown, invalid, missing or does not apply
+            to it
     """
     # With one host there is no choice to offer, so `host` is not suggested.
     accepted = [name for name in model.model_fields if name != HOST or _hosts.is_multi()]
     given = [name for name in arguments if name != HOST or not tool.takes_host]
+    _refuse_elsewhere(tool, arguments.get("action"), others)
     _refuse_unknown(tool.name, given, accepted)
     _refuse_invalid(tool.name, model, arguments)
     _refuse_for_action(tool, model, arguments)

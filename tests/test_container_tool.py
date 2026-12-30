@@ -24,6 +24,8 @@ def wrote(stdout=b"", stderr=b""):
 # What Docker sends of every container's `/etc`.
 ETC = tar(("etc", *DIR), ("etc/app.conf", "level = debug\nport = 80\n"), ("etc/link", tarfile.SYMTYPE, "app.conf"))
 
+APP_CONF = tar(("app.conf", "level = debug\nport = 80\n"))
+
 
 def made(name, status="running", text="Up 5 minutes", **config):
     """A container docker-py would give: its list entry and its inspect document."""
@@ -46,7 +48,10 @@ def made(name, status="running", text="Up 5 minutes", **config):
     container.stats.return_value = {"memory_stats": {"usage": 2048, "limit": 4096}}
     container.top.return_value = {"Titles": ["PID"], "Processes": [["1"]]}
     container.diff.return_value = [{"Kind": 1, "Path": "/new"}]
-    container.get_archive.side_effect = lambda path: (iter([ETC.getvalue()]), {"name": "etc", "linkTarget": ""})
+    container.get_archive.side_effect = lambda path: (
+        iter([(APP_CONF if path.endswith("/app.conf") else ETC).getvalue()]),
+        {"linkTarget": ""},
+    )
     container.export.side_effect = lambda: iter([ETC.getvalue()])
     return container
 
@@ -698,11 +703,12 @@ def test_a_joined_list_is_paged_across_the_hosts(daemons, read):
     assert [(row["host"], row["name"]) for row in second["containers"]] == [("dev", "web")]
 
 
-@pytest.mark.parametrize("action", ["inspect", "logs", "stats", "top", "diff", "diagnose"])
+@pytest.mark.parametrize("action", ["inspect", "logs", "stats", "top", "contents", "diff", "diagnose"])
 def test_every_other_action_gives_each_host_apart_and_names_one_without_the_container(daemons, read, action):
-    found = read(action, container="web", host="*")
+    path = {"path": "/etc"} if action == "contents" else {}
+    found = read(action, container="web", host="*", **path)
     assert [result["host"] for result in found["results"]] == ["dev", "prod"]
-    found = read(action, container="api", host="*")
+    found = read(action, container="api", host="*", **path)
     assert [result["host"] for result in found["results"]] == ["prod"]
     assert "Not Found" in found["unavailable"]["dev"]
 

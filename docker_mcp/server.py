@@ -52,8 +52,9 @@ class StrictArguments(Extension):
             params.arguments = without_nulls(record.metadata.arg_model, params.arguments or {})
             # As the SDK is about to read them: some clients send a list as a string of JSON.
             arguments = record.metadata.pre_parse_json(params.arguments)
+            offered = [other.tool for other in _tool_registry.values() if other.registered]
             try:
-                check_arguments(record.tool, record.metadata.arg_model, arguments)
+                check_arguments(record.tool, record.metadata.arg_model, arguments, offered)
             except ToolInputError as exc:
                 return as_error(str(exc))
         return await call_next(ctx)
@@ -188,7 +189,7 @@ def _domain_enabled(domain: str, disabled: frozenset[str]) -> bool:
 # A domain's line is emitted only when that domain has a *registered* tool, so DOCKER_MCP_SERVER_DISABLE
 # and the read-only switches never leave the router advertising a domain the client can't actually call.
 _DOMAIN_BLURBS: dict[str, str] = {
-    "containers": "what is running, logs, resource use, why one is failing; run, change and remove them",
+    "containers": "what is running, logs, files, resource use, why one fails; run, change and remove them",
     "files": "saved archives: list, read, expand, copy",
     "images": "pull/push/build/tag/save/load/import, prune",
     "networks": "connect/disconnect",

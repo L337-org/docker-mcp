@@ -49,6 +49,8 @@ EXAMPLES: dict[str, dict[str, dict]] = {
         "logs": {"container": "web"},
         "stats": {"container": "web"},
         "top": {"container": "web"},
+        "contents": {"container": "web", "path": "/etc"},
+        "read": {"container": "web", "path": "/etc/app.conf"},
         "diff": {"container": "web"},
         "diagnose": {"container": "web"},
     },
@@ -488,7 +490,16 @@ def _what_docker_sends_the_container_tool(docker_client, monkeypatch):
     web.logs.side_effect = lambda **asked: iter(
         [f"2026-01-02T03:04:05Z {line}\n".encode() for line in (log[:1] if asked["stdout"] else log[1:])]
     )
-    return [web.attrs, web.entry, web.stats.return_value, web.top.return_value, web.diff.return_value, events, log]
+    inside = {"file": "app.conf", "text": "level = debug", "link": "app.conf"}
+
+    def get_archive(path):
+        file = (inside["file"], inside["text"])
+        folder = (("etc", *DIR), (f"etc/{file[0]}", file[1]), ("etc/link", SYM, inside["link"]))
+        return iter([tar(*([file] if path.endswith("/app.conf") else folder)).getvalue()]), {"linkTarget": ""}
+
+    web.get_archive.side_effect = get_archive
+    documents = [web.attrs, web.entry, web.stats.return_value, web.top.return_value, web.diff.return_value]
+    return [*documents, events, log, inside]
 
 
 def _what_docker_sends_container_write(docker_client, monkeypatch):

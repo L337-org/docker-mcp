@@ -1,14 +1,17 @@
 """Moving files between containers and tools, as a client does it, on a Docker that answers from memory."""
 
+import gzip
 import json
+import tarfile
 from unittest.mock import MagicMock
 
 import pytest
 from docker.errors import APIError, NotFound
 
 from docker_mcp.backend import _archives, _storage, files
+from docker_mcp.backend import containers as backend
+from docker_mcp.objects import files as model
 from docker_mcp.redaction import settings, wire
-from docker_mcp.tools import files as tool
 from tests.test_archives import DIR, SYM, tar
 from tests.test_container_tool import ETC, daemon  # noqa: F401 - a fixture
 from tests.test_files import keep
@@ -54,6 +57,7 @@ def test_a_download_gives_a_reference_and_not_the_contents(web, call):
     assert found.pop("file").startswith("f") and found.pop("expires_at")
     assert found == {
         "source": "web:/etc",
+        "holds": ["etc/"],
         "files": 2,
         "size": f"{len(ETC.getvalue()) / 1024:g} KiB",
         "status": "Temporary.",
@@ -153,6 +157,94 @@ def test_what_is_deleted_to_make_room_is_said(web, call, monkeypatch):
     assert second["deleted_for_room"] == [first["file"]]
 
 
+# --- reading in a container, with nothing saved ----------------------------------------------------------------
+
+APP = {
+    "/srv/app": (("app", *DIR), ("app/conf", *DIR), ("app/conf/a.ini", "port = 80"), ("app/now", SYM, "conf/a.ini")),
+    "/srv/app/.": ((".", *DIR), ("./conf", *DIR), ("./conf/a.ini", "port = 80"), ("./now", SYM, "conf/a.ini")),
+    "/srv/app/conf/a.ini": (("a.ini", "port = 80"),),
+    "/srv/app/now": (("now", SYM, "conf/a.ini"), "/srv/app/conf/a.ini"),
+    "/srv/link": (("link", SYM, "app"), "/srv/app"),
+    "/srv/pipe": (("pipe", tarfile.FIFOTYPE, ""),),
+}
+
+
+@pytest.fixture
+def app(web):
+    def get_archive(path):
+        if path not in APP:
+            raise NOWHERE
+        # After a link comes what it leads to.
+        entries = [entry for entry in APP[path] if isinstance(entry, tuple)]
+        [leads] = [entry for entry in APP[path] if isinstance(entry, str)] or [""]
+        return iter([tar(*entries).getvalue()]), {"linkTarget": leads}
+
+    web.get_archive.side_effect = get_archive
+    return web
+
+
+@pytest.mark.parametrize("path", ["/srv/app", "/srv/app/.", "/srv/link"])
+def test_a_folder_of_a_container_is_listed_by_paths_that_can_be_read(app, call, path):
+    found = call("container", "contents", container="web", path=path)
+    assert found["entries"] == [
+        {"path": "/srv/app/conf", "type": "folder", "mode": "rw-r--r--"},
+        {"path": "/srv/app/conf/a.ini", "size": "9 B", "mode": "rw-r--r--"},
+        {"path": "/srv/app/now", "type": "symlink", "mode": "rw-r--r--", "link": "conf/a.ini"},
+    ]
+    for entry in found["entries"][1:]:
+        read = call("container", "read", container="web", path=entry["path"])
+        assert read == {"path": "/srv/app/conf/a.ini", "size": "9 B", "lines": ["port = 80"]}
+    assert call("file", "list")["files"] == [] and app.start.call_count == 0
+
+
+def test_a_file_can_be_listed_and_a_folder_cannot_be_read(app, call, refused):
+    [entry] = call("container", "contents", container="web", path="/srv/app/conf/a.ini")["entries"]
+    assert entry["path"] == "/srv/app/conf/a.ini"
+    assert "is a folder: `contents`" in refused("container", "read", container="web", path="/srv/app")
+    assert "is a pipe" in refused("container", "read", container="web", path="/srv/pipe")
+    for action in ("contents", "read"):
+        assert "could not be found" in refused("container", action, container="web", path="/srv/none")
+
+
+def test_what_docker_cannot_see_is_not_read_from_beneath_it(app, refused, daemon):  # noqa: F811
+    app.attrs["HostConfig"] = {"Tmpfs": {"/srv/app": ""}}
+    for path in ("/srv/app", "/srv/link", "/dev/shm/x"):
+        for name, action in (("container", "contents"), ("container", "read"), ("container_write", "download")):
+            text = refused(name, action, container="web", path=path)
+            assert "has in memory" in text and "`exec` can read it" in text
+
+
+def test_only_so_much_of_a_file_is_read_and_of_one_that_is_not_text_none(web, call, monkeypatch):
+    line = "x" * 99 + "\n"
+    monkeypatch.setattr(_archives, "MOST_TEXT", 1000)
+    monkeypatch.setattr(_archives, "_SPARE", 200)
+    taken = []
+    whole = tar(("big", line * 20_000)).getvalue()
+    web.get_archive.side_effect = lambda path: (
+        (taken.append(at) or whole[at : at + 5000] for at in range(0, len(whole), 5000)),
+        {},
+    )
+    found = call("container", "read", container="web", path="/big")
+    assert len(found["lines"]) == 10 and "was read" in found["note"] and len(taken) < 60
+    sends(web, tar(("tool", b"\x7fELF\0\0")))
+    found = call("container", "read", container="web", path="/tool")
+    assert found == {"path": "/tool", "size": "6 B", "note": "It is not text."}
+
+
+def test_a_folder_with_too_much_in_it_is_refused_with_what_to_do(web, refused, monkeypatch):
+    monkeypatch.setattr(backend, "_READ_SECONDS", -1)
+    assert "Ask for a folder in it" in refused("container", "contents", container="web", path="/etc")
+    assert "did not arrive" in refused("container", "read", container="web", path="/etc/app.conf")
+
+
+def test_a_credential_in_a_container_is_redacted_whether_read_or_named(web, call, monkeypatch):
+    monkeypatch.setattr(settings, "_global", True)
+    monkeypatch.setattr(wire.HostHarvest, "ensure_fresh", lambda self: None)
+    sends(web, tar(("a.ini", "user = me\npassword = hunter2hunter2\n")))
+    text = json.dumps(call("container", "read", container="web", path="/a.ini"))
+    assert "user = me" in text and "hunter2" not in text
+
+
 # --- copying in ---------------------------------------------------------------------------------------------
 
 
@@ -164,7 +256,63 @@ def test_an_archive_is_copied_in_by_its_reference_or_its_path(web, call, tmp_pat
     file = keep(ETC).ref if stored else str(tmp_path / "a.tar")
     found = call("container_write", "upload", container="web", path="/srv", file=file)
     assert copied == [("/srv", ETC.getvalue())]
-    assert found == {"name": "web", "path": "/srv", "size": f"{len(ETC.getvalue()) / 1024:g} KiB", "files": 2}
+    # This container has it all along, so it is replaced and is there afterwards.
+    assert found == {
+        "name": "web",
+        "status": "Copied and checked: every file there matches the archive.",
+        "paths": ["/srv/etc"],
+        "replaced": ["/srv/etc/app.conf", "/srv/etc/link"],
+        "size": f"{len(ETC.getvalue()) / 1024:g} KiB",
+        "files": 2,
+    }
+
+
+@pytest.mark.parametrize(
+    ("there", "status", "differing"),
+    [
+        (NotFound("404", MagicMock(status_code=404)), "3 of what was sent is not there as it was sent.", 3),
+        (APIError("500", MagicMock(status_code=500), "boom"), "Copied, but not checked: reading it back failed", None),
+    ],
+)
+def test_an_upload_that_is_not_there_or_cannot_be_checked_says_so(web, call, there, status, differing):
+    web.get_archive.side_effect = there
+    found = call("container_write", "upload", container="web", path="/srv", file=keep(ETC).ref)
+    assert status in found["status"] and len(found.get("differing", ())) == (differing or 0)
+    assert ("It replaced nothing." in found["status"]) == bool(differing)
+    assert ("What it replaced is not known." in found["status"]) != bool(differing) and ".." not in found["status"]
+
+
+def test_an_upload_of_very_much_names_only_some_of_it(web, call):
+    web.get_archive.side_effect = NotFound("404", MagicMock(status_code=404))
+    ref = keep(tar(*((str(number), "x") for number in range(30)))).ref
+    found = call("container_write", "upload", container="web", path="/srv", file=ref)
+    assert len(found["paths"]) == len(found["differing"]) == 20
+    assert found["note"] == "`paths` has 20 of 30. `differing` has 20 of 30."
+
+
+def test_a_compressed_archive_from_elsewhere_is_copied_and_said_not_to_be_checked(web, call, tmp_path):
+    (tmp_path / "a.tgz").write_bytes(gzip.compress(ETC.getvalue()))
+    found = call("container_write", "upload", container="web", path="/srv", file=str(tmp_path / "a.tgz"))
+    assert "not checked: it is compressed" in found["status"] and "What it replaced is not known." in found["status"]
+
+
+def test_an_upload_the_container_would_not_see_is_refused(web, refused):
+    text = refused("container_write", "upload", container="web", path="/dev/shm", file=keep(ETC).ref)
+    assert "'/dev/shm' is in '/dev', which the container has in memory" in text
+    web.put_archive.assert_not_called()
+
+
+@pytest.mark.parametrize("action", ["upload", "expand", "copy"])
+def test_a_stored_archive_that_is_not_what_docker_sent_goes_nowhere(web, refused, monkeypatch, tmp_path, action):
+    compressed = _storage._compressed
+    monkeypatch.setattr(_storage, "_compressed", lambda chunks: compressed(c.replace(b"80", b"81") for c in chunks))
+    ref, to = keep(ETC).ref, str(tmp_path / "out")
+    if action == "upload":
+        text = refused("container_write", "upload", container="web", path="/srv", file=ref)
+    else:
+        text = refused("file_write", action, file=ref, dest_dir=to)
+    assert "is not what this server saved" in text and not (tmp_path / "out").exists()
+    web.put_archive.assert_not_called()
 
 
 def test_an_upload_docker_refuses_says_why(web, refused):
@@ -221,8 +369,8 @@ def test_an_empty_file_is_an_answer(call):
 
 def test_only_so_much_of_a_file_or_a_line_is_read_and_it_says_so(call, monkeypatch):
     monkeypatch.setattr(_archives, "MOST_TEXT", 1024)
-    monkeypatch.setattr(files, "MOST_TEXT", 1024)
-    monkeypatch.setattr(tool, "_LINE_CHARS", 100)
+    monkeypatch.setattr(model, "MOST_TEXT", 1024)
+    monkeypatch.setattr(model, "_LINE_CHARS", 100)
     found = call("file", "read", file=keep(tar(("a", "x" * 500 + "\n" + "y\n" * 800)), inside="/a").ref)
     assert found["note"] == "Only its first 1 KiB was read."
     assert len(found["lines"][0]) < 200
@@ -270,6 +418,24 @@ def test_an_archive_is_expanded_whether_or_not_its_container_is_there(call, tmp_
     assert (tmp_path / "all" / "etc" / "app.conf").exists() and found["archive"]["file"] == ref
     call("file_write", "expand", file=ref, dest_dir=str(tmp_path / "one"), path="/etc/app.conf")
     assert (tmp_path / "one" / "app.conf").read_text() == "level = debug\nport = 80\n"
+
+
+def test_what_is_in_a_folder_is_expanded_without_it_where_there_is_nothing_else(web, call, refused, tmp_path):
+    archive = tar((".", *DIR), ("./bin", *DIR), ("./bin/start", "x"), ("./a.ini", "y"))
+    sends(web, archive)
+    saved = call("container_write", "download", container="web", path="/srv/app/.")
+    assert saved["holds"] == ["bin/", "a.ini"]
+    listed = {entry["path"] for entry in call("file", "contents", file=saved["file"])["entries"]}
+    found = call("file_write", "expand", file=saved["file"], dest_dir=str(tmp_path / "old-api"))
+    # What `contents` lists is what is there.
+    there = {path.relative_to(tmp_path / "old-api").as_posix() for path in (tmp_path / "old-api").rglob("*")}
+    assert found["path"] == str(tmp_path / "old-api") and there == listed - {"."}
+    assert "new or empty" in refused("file_write", "expand", file=saved["file"], dest_dir=found["path"])
+    web.get_archive.reset_mock()
+    more = {"container": "web", "path": "/srv/app/.", "extract": True}
+    assert "new or empty" in refused("container_write", "download", dest_dir=found["path"], **more)
+    web.get_archive.assert_not_called()
+    assert call("container_write", "download", dest_dir=str(tmp_path / "e"), **more)["path"] == str(tmp_path / "e")
 
 
 def test_what_was_left_out_is_said_and_only_so_much_of_it(call, tmp_path):

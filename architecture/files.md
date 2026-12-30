@@ -7,6 +7,11 @@ Docker.  What a user can do with them is in the README, under "Files the server 
 
 - **A tool never returns a file's contents to pass them on.** It saves the file and returns a reference: `f` and eight
   hex digits.  Only text read on purpose reaches the agent.
+- **Looking saves nothing.**  `read` and `contents` of `container` take what they need from the archive as Docker sends
+  it, and stop.  Agents asked about a stopped container loaded only the tools that read, and gave up when the only way
+  was to save a copy first.  Docker keeps every other call about a container waiting while it sends an archive of
+  it, a stop among them, so they stop after ten seconds.  Docker Desktop, unlike Docker on Linux, reads on to the end
+  even then: after the start of a 1.5 GB file was read, an inspect waited 16 seconds.  Nothing here can end that.
 - **The index is the only authority on what the server saved.**  A caller names a file by its reference or its exact
   path, and anything not in the index is refused, whatever is on disk.  A name never reaches the file system as a path.
 - **Kept or temporary is decided once**, by whether `dest_dir` was given.  A kept file is the user's: it never expires,
@@ -27,6 +32,16 @@ Docker.  What a user can do with them is in the README, under "Files the server 
 - **What cannot be written as it was is said, and the rest is written.**  A link whose target is in the archive is made
   to lead there; one whose target is not is left out.  Such links are usual and not hostile: most of `/etc/alternatives`
   leads to `/usr/bin`.  A name that leads outside the folder is not usual, and refuses the whole.
+- **`expand` writes what `contents` lists**, as `upload` does.  So `/srv/app` gives the folder and `/srv/app/.` what is
+  in it, which goes only in a folder that is new or empty: a number cannot keep loose files apart from what is there.
+  They are moved into that folder one by one, not the folder replaced, since it may be mounted or somebody's working
+  folder.
+- **An upload is checked by reading it back** (`_uploads.py`), by SHA-256.  Agents looked for themselves until it was.
+  What cannot be told, for want of time or for a link on the way, is said not to be checked, never to be wrong.
+- **What leaves the storage is what arrived in it.**  The index has the SHA-256 of an archive as Docker sent it, taken
+  before it is compressed or written, and all of it is read and compared before it is uploaded, expanded or copied.  A
+  checksum taken only then would agree with a copy that was already damaged.  Docker gives none of its own, so nothing
+  covers what it reads from the container before it is sent.
 - **What is shown of a file is redacted by the host it came from**, known by its address, since another server may call
   it something else.  What is on disk is not redacted, and redaction is not access control:
   [REDACTION.md](../REDACTION.md).
@@ -57,6 +72,9 @@ Every server run by one user shares the folder, so each has to be right with ano
 - `tarfile` takes an archive cut off between two members for a whole one, so `count` looks for the zeros at the end.
 - Docker names the members after the last part of the path asked for: `/etc/nginx` gives `nginx/...`, `/etc/nginx/.`
   gives `./...`, and a whole export has no first part at all.
+- Docker copies into a container underneath what is mounted there in memory: a file put in `/dev/shm` or a `tmpfs` reads
+  back as it was sent, and nothing in the container sees it.  So reading back proves nothing there, and an upload to
+  such a folder is refused.
 - Asking Docker for a path that is a link gives the link alone, with what it leads to beside it, so `download` asks
   again for that.
 - `ZstdFile.fileno` is that of the compressed file, and `requests` takes a body's length from it before anything else

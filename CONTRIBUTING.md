@@ -39,6 +39,7 @@ The practical mental model for finding your way around:
 │   ├── redaction/         # credential redaction of what the server returns; not access control (see REDACTION.md)
 │   ├── backend/           # everything that reaches Docker, one file per Docker feature area; knows nothing about MCP
 │   │   ├── _archives.py   # looking inside a tar archive and expanding one, trusting nothing in it (private)
+│   │   ├── _uploads.py    # reading back what was copied into a container, to say whether it is right (private)
 │   │   ├── _cli.py        # cross-platform subprocess helper for docker CLI shell-outs (private)
 │   │   ├── _labels.py     # provenance labels stamped on the objects the server creates (private)
 │   │   ├── _log_lines.py  # a log split into its lines, redacted (private)

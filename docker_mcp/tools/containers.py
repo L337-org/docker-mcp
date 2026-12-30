@@ -39,8 +39,10 @@ from docker_mcp.objects import container_diagnosis as told
 from docker_mcp.objects import containers as model
 from docker_mcp.objects import files as file_model
 from docker_mcp.objects.containers import Container, ContainerEvent, ContainerState, HealthCheck, Usage
-from docker_mcp.objects.files import DestDir, Expanded, Saved
+from docker_mcp.objects.files import DestDir, Entry, Expanded, FileText, Saved
 from docker_mcp.server import register
+
+_InIt = Annotated[str, Field(description="In the container")]
 
 _LOG_LINES = 200
 _LIKE_ERRORS = 5
@@ -421,6 +423,25 @@ def _top(  # noqa: DOC101,DOC103,DOC201
     return Processes(processes=model.processes(backend.container_top(container, ps_args, host=host)))
 
 
+class FolderContents(Rows):  # noqa: DOC601,DOC603
+    """What is in a folder of a container."""
+
+    entries: list[Entry]
+
+
+@action(rows="entries")
+def _contents(host: str | None, container: _Name, path: _InIt) -> FolderContents:  # noqa: DOC101,DOC103,DOC201
+    """what is in a folder of it, running or not, and in the folders in that: paths, sizes, permissions and links."""
+    return FolderContents(entries=file_model.entries(backend.container_contents(container, path, host=host)))
+
+
+@action(rows="lines", text=True)
+def _read(host: str | None, container: _Name, path: _InIt) -> FileText:  # noqa: DOC101,DOC103,DOC201
+    """the text of a file in it, running or not."""
+    found, lines = backend.container_read(container, path, host=host)
+    return file_model.text(found, lines, found.path)
+
+
 @action(rows="changes")
 def _diff(host: str | None, container: _Name) -> Changes:  # noqa: DOC101,DOC103,DOC201
     """files changed since it was created, outside its mounts, which it names."""
@@ -492,14 +513,16 @@ register(
     Tool(
         name="container",
         title="Read containers",
-        about="Read about containers: list and inspect them, and read their logs and their CPU and memory use.  "
-        "Changes nothing.  Start with `diagnose` for one that is failing, restarting or unhealthy.",
+        about="Read about containers: list and inspect them, and read their logs, their files and their CPU and "
+        "memory use.  Changes nothing.  Start with `diagnose` for one that is failing, restarting or unhealthy.",
         actions={
             "list": _list,
             "inspect": _inspect,
             "logs": _logs,
             "stats": _stats,
             "top": _top,
+            "contents": _contents,
+            "read": _read,
             "diff": _diff,
             "diagnose": _diagnose,
         },
@@ -1261,7 +1284,9 @@ def _commit(  # noqa: DOC101,DOC103,DOC201,DOC501,DOC503
 
 # --- files ---------------------------------------------------------------------------------------------
 
-_InIt = Annotated[str, Field(description="In the container")]
+# The most that are given of what an upload put there, replaced or got wrong.
+_MOST_NAMED = 20
+
 _Overwrite = Annotated[bool, Field(description="Replace a file of the same name, instead of adding a number")]
 
 
@@ -1269,14 +1294,18 @@ class Uploaded(Result):  # noqa: DOC601,DOC603
     """What was copied into a container."""
 
     name: str
-    path: str
+    status: Annotated[str, Field(description="Whether it was read back and matches the archive")]
+    paths: NotRequired[list[str]]
+    replaced: NotRequired[list[str]]
+    differing: NotRequired[Annotated[list[str], Field(description="What is not there as it was sent")]]
     files: NotRequired[Annotated[int, Field(description="How many; not known of a compressed archive")]]
     size: str
+    note: NotRequired[str]
 
 
 def _saved(stored: Stored, **more: Any) -> Saved:
-    shown = stored_files.redacted(file_model.saved(stored, stored_files.storage().expires_at(stored)), stored.origin)
-    return cast(Saved, {**shown, **more})
+    shown = {**file_model.saved(stored, stored_files.storage().expires_at(stored)), **more}
+    return cast(Saved, stored_files.redacted(shown, stored.origin))
 
 
 @action()
@@ -1288,10 +1317,13 @@ def _download(  # noqa: DOC101,DOC103,DOC201,DOC501,DOC503
     overwrite: _Overwrite = False,
     extract: Annotated[bool, Field(description="Also expand it, in `dest_dir`")] = False,
 ) -> Saved | Expanded:
-    """saves a file or folder of it, running or not, and gives a `file` for `file` to list and read."""
+    """
+    saves a file or folder of it, running or not, and gives a `file` for `file` to list and read.  `/etc/nginx/.` is
+    what is in `nginx`, without `nginx`.
+    """
     if not extract:
         saved = backend.container_download(container, path, dest_dir, overwrite, host=host)
-        return _saved(saved["stored"], **_about_a_link(path, saved))
+        return _saved(saved["stored"], holds=list(saved["stored"].tops), **_about_a_link(path, saved))
     if dest_dir is None or overwrite:
         why = (
             "`extract` needs a `dest_dir`"
@@ -1299,7 +1331,7 @@ def _download(  # noqa: DOC101,DOC103,DOC201,DOC501,DOC503
             else "`extract` makes something new, and replaces nothing"
         )
         raise ToolInputError(f"{why}. Nothing was saved.")
-    stored_files.storage().folder(dest_dir)
+    stored_files.storage().folder(dest_dir, empty=stored_files.is_contents(path))
     saved = backend.container_download(container, path, host=host)
     archive = saved["stored"]
     try:
@@ -1338,10 +1370,29 @@ def _upload(  # noqa: DOC101,DOC103,DOC201
 ) -> Uploaded:
     """
     puts an archive's files in the folder `path`, replacing any of the same name.  A download of `/etc/nginx` holds
-    `nginx/`, so goes back in `/etc`.
+    `nginx/`, so goes back in `/etc`.  Checks what is then there, so there is no need to look.
     """
     done = backend.container_upload(container, path, file, host=host)
-    shown = Uploaded(name=done["name"], path=path, size=readable_size(done["size"]))
+    differing, unchecked = done.get("differing") or [], done.get("unchecked")
+    if differing:
+        status = f"Copied, but {len(differing):,} of what was sent is not there as it was sent."
+    elif unchecked:
+        status = f"Copied, but not checked: {unchecked.rstrip('.')}."
+    else:
+        status = "Copied and checked: every file there matches the archive."
+    if (replaced := done.get("replaced")) is None:
+        status += " What it replaced is not known."
+    elif not replaced:
+        status += " It replaced nothing."
+    shown = Uploaded(name=done["name"], status=status, size=readable_size(done["size"]))
+    notes = []
+    for key, named in (("paths", done.get("paths")), ("replaced", replaced), ("differing", differing)):
+        if named:
+            shown[key] = named[:_MOST_NAMED]
+        if named and len(named) > _MOST_NAMED:
+            notes.append(f"`{key}` has {_MOST_NAMED} of {len(named):,}.")
+    if notes:
+        shown["note"] = " ".join(notes)
     if "files" in done:
         shown["files"] = done["files"]
     return shown
@@ -1526,8 +1577,8 @@ register(
     Tool(
         name="container_write",
         title="Change containers",
-        about="Make, run, change and remove containers, and run commands in them.  To only read about them, use "
-        "`container`.  Each action gives the `status` it left the container in, so "
+        about="Make, run, change and remove containers, and run commands in them.  To only read about them, or a "
+        "file in one, use `container`.  Each action gives the `status` it left the container in, so "
         "there is no need to look again; one that starts it looks a second later.  `exec`, and `run` with `wait`, "
         "give the command's output instead, as an error if its exit code is not 0.  `download` and `export` give a "
         "`file` to pass on, never the contents.",

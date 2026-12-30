@@ -325,13 +325,19 @@ def test_one_file_of_it_can_be_expanded(expand, path):
         # What a link leads to is what is written, and `download` names it so too.
         (NGINX, "/etc/nginx", "nginx/link", "nginx.conf"),
         ((("app.conf", "x"),), "/etc/app.conf", None, "app.conf"),
-        # Its contents were asked for, so nothing in it says what they were in.
-        (((".", *DIR), ("a", "x")), "/srv/app/.", None, "app"),
-        (WHOLE, None, None, ""),
-        (WHOLE, "/", None, ""),
+        # What is in a folder was asked for and not the folder, whichever of the two paths says so.
+        (((".", *DIR), ("a", "x")), "/srv/app/.", None, None),
+        (((".", *DIR), ("a", "x")), "/srv/app/.", "/srv/app/.", None),
+        (((".", *DIR), ("a", "x")), "/srv/app/.", "/srv/app", "app"),
+        (NGINX, "/etc/nginx", "/etc/nginx/.", None),
+        (NGINX, "/etc/nginx", "nginx/conf.d/.", None),
+        (NGINX, "/etc/nginx", "nginx/nginx.conf/.", "nginx.conf"),
+        (WHOLE, None, None, None),
+        (WHOLE, "/", None, None),
+        (WHOLE, None, "/", None),
         (WHOLE, None, "/etc", "etc"),
         # Not as Docker sends it, so none of it is taken for the folder that was asked for.
-        ((*NGINX, ("other", "x")), "/etc/nginx", None, "nginx"),
+        ((*NGINX, ("other", "x")), "/etc/nginx", None, None),
     ],
 )
 def test_what_is_written_has_the_name_it_has_in_the_container(expand, names, entries, downloaded, path, name):

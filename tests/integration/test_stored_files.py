@@ -40,7 +40,7 @@ def shared_folder():
 def asked(ask, host):
     def made(tool, action, **arguments):
         _USED.add((tool, action))
-        if host and tool == "container_write":
+        if host and tool.startswith("container"):
             arguments["host"] = host
         return ask(tool, action=action, **arguments)
 
@@ -88,6 +88,52 @@ def test_a_folder_goes_from_one_container_to_another_unread(call, named, source)
     assert call("container_write", "upload", container=other, path="/srv", file=saved["file"])["files"] == 3
     again = call("container_write", "download", container=other, path="/srv/app/conf/app.conf")
     assert call("file", "read", file=again["file"])["lines"] == ["level = debug", "port = 80"]
+
+
+def test_a_stopped_container_is_read_with_nothing_saved(call, source):
+    before = call("file", "list")
+    found = call("container", "contents", container=source, path="/srv/app")
+    assert {entry["path"] for entry in found["entries"]} == {
+        f"/srv/app/{name}" for name in ("conf", "conf/app.conf", "current", "tool")
+    }
+    for path in ("/srv/app/conf/app.conf", "/srv/app/current"):
+        found = call("container", "read", container=source, path=path, match="port")
+        assert (found["path"], found["lines"]) == ("/srv/app/conf/app.conf", ["port = 80"])
+    assert call("container", "read", container=source, path="/srv/app/tool")["note"] == "It is not text."
+    assert call("file", "list") == before
+
+
+def test_an_upload_says_what_it_left(call, named, source):
+    ref = call("container_write", "download", container=source, path="/srv/app")["file"]
+    other = named("other")
+    call("container_write", "run", image=_IMAGE, command=["sleep", "120"], name=other)
+    given = {"container": other, "path": "/srv", "file": ref}
+    found = call("container_write", "upload", **given)
+    assert found["status"] == "Copied and checked: every file there matches the archive. It replaced nothing."
+    assert found["paths"] == ["/srv/app"] and "replaced" not in found
+    call(
+        "container_write",
+        "exec",
+        container=other,
+        command=["sh", "-c", "echo theirs > /srv/app/theirs; rm /srv/app/tool"],
+    )
+    found = call("container_write", "upload", **given)
+    assert set(found["replaced"]) == {"/srv/app/conf/app.conf", "/srv/app/current"} and "differing" not in found
+
+
+def test_what_the_container_would_not_see_is_not_uploaded(call, refused, named, source):
+    ref = call("container_write", "download", container=source, path="/srv/app")["file"]
+    other = named("memory")
+    more = {"extra_kwargs": {"tmpfs": {"/scratch": ""}}}
+    call("container_write", "run", image=_IMAGE, command=["sleep", "120"], name=other, **more)
+    for path in ("/scratch", "/dev/shm"):
+        assert "in memory" in refused("container_write", "upload", container=other, path=path, file=ref)
+
+
+def test_what_is_in_a_folder_is_saved_and_expanded_without_it(call, source, tmp_path):
+    dest = tmp_path / "old-api"
+    found = call("container_write", "download", container=source, path="/srv/app/.", extract=True, dest_dir=str(dest))
+    assert found["path"] == str(dest) and {path.name for path in dest.iterdir()} == {"conf", "current", "tool"}
 
 
 def test_an_archive_is_looked_into_after_its_container_has_gone(call, source, tmp_path):
@@ -152,9 +198,9 @@ def test_an_expanded_folder_can_be_mounted(host, call, named, source, shared_fol
 
 def test_a_whole_container_is_expanded_and_copied(call, source, tmp_path):
     ref = call("container_write", "export", container=source)["file"]
-    found = call("file_write", "expand", file=ref, dest_dir=str(tmp_path))
-    everything = Path(found["path"])
-    assert everything == tmp_path / source
+    everything = tmp_path / "all"
+    found = call("file_write", "expand", file=ref, dest_dir=str(everything))
+    assert found["path"] == str(everything)
     # What busybox is called by, each a link to an absolute path, and all of them in the folder.
     assert os.readlink(everything / "bin" / "ls") == "busybox" and "left_out" not in found
     outside = [path for path in everything.rglob("*") if not path.resolve().is_relative_to(tmp_path.resolve())]

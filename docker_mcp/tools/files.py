@@ -1,22 +1,18 @@
 """The `file` tool, which looks inside the files this server saved, and `file_write`, which expands or deletes them."""
 
-from typing import Annotated, Any, NotRequired, TypedDict, cast
+from typing import Annotated, Any, NotRequired, cast
 
 from pydantic import Field
 
 from docker_mcp import _hosts
 from docker_mcp._actions import Tool, action
-from docker_mcp._logs import shortened
 from docker_mcp._output import Result, Rows
 from docker_mcp._words import readable_size
 from docker_mcp.backend import files as backend
 from docker_mcp.backend._storage import Stored
 from docker_mcp.objects import files as model
-from docker_mcp.objects.files import Elsewhere, Expanded, FileName, Saved, StoredFile
+from docker_mcp.objects.files import Elsewhere, Entry, Expanded, FileName, FileText, Saved, StoredFile
 from docker_mcp.server import register
-
-# The most of one line that is shown.  A file made by a program can be all one line, and a page holds little more.
-_LINE_CHARS = 20_000
 
 _Within = Annotated[str | None, Field(description="In the archive, or as the container has it")]
 
@@ -34,17 +30,6 @@ class StoredFiles(Rows):  # noqa: DOC601,DOC603
     temporary: Annotated[str, Field(description="How much space the temporary ones take, compressed, of how much")]
 
 
-class Entry(TypedDict):  # noqa: DOC601,DOC603
-    """One thing in an archive."""
-
-    path: str
-    size: NotRequired[str]
-    type: NotRequired[Annotated[str, Field(description="Unless it is a file")]]
-    mode: str
-    owner: NotRequired[Annotated[str, Field(description="User and group IDs, unless both are 0")]]
-    link: NotRequired[Annotated[str, Field(description="Where a link leads")]]
-
-
 class Contents(Rows):  # noqa: DOC601,DOC603
     """What is in an archive."""
 
@@ -54,16 +39,12 @@ class Contents(Rows):  # noqa: DOC601,DOC603
     entries: list[Entry]
 
 
-class Read(Rows):  # noqa: DOC601,DOC603
+class Read(FileText):  # noqa: DOC601,DOC603
     """The text of a file in an archive."""
 
     file: str
     status: str
     expires_at: NotRequired[str]
-    path: Annotated[str, Field(description="Of the file read, once any link is followed")]
-    size: str
-    lines: NotRequired[Annotated[list[str], Field(description="Absent for a file that is not text")]]
-    note: NotRequired[Annotated[str, Field(description="Why there is no text, or not all of it")]]
 
 
 class Deleted(Result):  # noqa: DOC601,DOC603
@@ -94,41 +75,26 @@ def _list() -> StoredFiles:  # noqa: DOC201
 def _contents(file: FileName, path: _Within = None) -> Contents:  # noqa: DOC101,DOC103,DOC201
     """what is in an archive, or in one folder of it: paths, sizes, permissions and links."""
     stored, found = backend.file_contents(file, path)
-    entries = []
-    for member in found:
-        entry: dict[str, Any] = {"path": member.path, "mode": member.mode}
-        if member.kind == "file":
-            entry["size"] = readable_size(member.size)
-        else:
-            entry["type"] = member.kind
-        if member.owner != "0:0":
-            entry["owner"] = member.owner
-        entries.append(entry | ({"link": member.link} if member.link else {}))
-    return Contents(entries=backend.redacted(entries, stored.origin), **_lifetime(stored))
+    return Contents(entries=backend.redacted(model.entries(found), stored.origin), **_lifetime(stored))
 
 
 @action(rows="lines", text=True)
 def _read(file: FileName, path: _Within = None) -> Read:  # noqa: DOC101,DOC103,DOC201
     """the text of one file in an archive.  `path` can be left out where it holds only one."""
     stored, found, lines = backend.file_read(file, path)
-    result = Read(path=backend.redacted(found.path, stored.origin), size=readable_size(found.size), **_lifetime(stored))
-    if found.text is None:
-        return {**result, "note": "It is not text."}
-    result["lines"] = [shortened(line, _LINE_CHARS) for line in lines]
-    if found.spare:
-        result["note"] = f"Only its first {readable_size(backend.MOST_TEXT)} was read."
-    return result
+    shown = model.text(found, lines, backend.redacted(found.path, stored.origin))
+    return Read(**shown, **_lifetime(stored))
 
 
 register(
     Tool(
         name="file",
         title="Look inside saved files",
-        about="Look inside the archives saved from containers.  It needs no container, as they are on this server's "
-        "machine.",
+        about="Look inside the archives saved from containers, on this server's machine.  For what is still in a "
+        "container, use `container`, which saves nothing.",
         actions={"list": _list, "contents": _contents, "read": _read},
         target="file",
-        to_change="To expand or delete one, use `file_write`.",
+        to_change="To save one, use `download` of `container_write`, and to expand or delete one, `file_write`.",
     )
 )
 
@@ -140,11 +106,12 @@ register(
 def _expand(  # noqa: DOC101,DOC103,DOC201
     file: FileName,
     dest_dir: Elsewhere,
-    path: Annotated[str | None, Field(description="Only this file or folder in the archive")] = None,
+    path: Annotated[str | None, Field(description="Only this in the archive, as `download` takes it")] = None,
 ) -> Expanded:
     """
-    puts what is in an archive in the folder `dest_dir`, such as to mount or build from.  A download of `/etc/nginx`
-    becomes `nginx` there.  Links lead to the same file there, or are left out if it is not in the archive.
+    puts what `contents` lists in the folder `dest_dir`, such as to mount or build from.  A download of `/etc/nginx`
+    becomes `nginx` there; one of `/etc/nginx/.`, or a whole container, has no folder of its own, so needs a new or
+    empty `dest_dir`.  Links lead to the same file there, or are left out if it is not in the archive.
     """
     stored, place, written = backend.file_expand(file, dest_dir, path)
     return backend.redacted(model.expanded(stored, backend.storage().expires_at(stored), place, written), stored.origin)

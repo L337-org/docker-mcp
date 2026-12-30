@@ -77,6 +77,9 @@ _LOCK_SECONDS = 30
 _READ = 1024 * 1024
 _VERSION = 1
 _REFERENCE = re.compile(r"f[0-9a-f]{8}")
+# What is being made in a folder outside the storage, until it is put in place there.
+_PREFIX, _PARTIAL = ".docker-mcp-server.", ".partial"
+_MAKING = re.compile(re.escape(_PREFIX) + r"\w+" + re.escape(_PARTIAL))
 # What a server has in the storage, in the index or on its way there.
 _OURS = re.compile(r"f[0-9a-f]{8}\.tar\.zst|\.f[0-9a-f]{8}\.tar\.zst\.\w+\.partial")
 # What Windows allows in no file name, and Docker not in what it is told to mount, for `:`.
@@ -128,6 +131,7 @@ class Stored:
         saved_at: when, in seconds since 1970.
         used_at: when it was last used, in the same.
         made_room: the temporary files deleted to make room for it, known only as it is saved.
+        tops: what is at the top of it, known only then too.
     """
 
     ref: str
@@ -140,6 +144,7 @@ class Stored:
     saved_at: float
     used_at: float
     made_room: tuple[str, ...] = ()
+    tops: tuple[str, ...] = ()
 
 
 class Unpacked(zstd.ZstdFile):
@@ -266,6 +271,16 @@ def refuse_to_fill(path: Path, size: int = 0) -> None:
             f"the disk has {readable_size(free)} free, and this would leave less than the {readable_size(LEAVE_FREE)} "
             "that is always left, so nothing was saved. Delete temporary files, give a `dest_dir` on another disk, or "
             "tell the user."
+        )
+
+
+def _refuse_unless_empty(folder: Path) -> None:
+    # What another server is making there has no name of its own yet, and is judged when that is put in place.
+    there = [] if not folder.exists() else [each.name for each in folder.iterdir() if not _MAKING.fullmatch(each.name)]
+    if there:
+        raise ToolInputError(
+            f"what is in a folder, without the folder, goes only in one that is new or empty, and {str(folder)!r} has "
+            f"{len(there):,} in it, such as {min(there)!r}. Give another `dest_dir`."
         )
 
 
@@ -447,11 +462,13 @@ class Storage:
         )
 
     @contextlib.contextmanager
-    def opened(self, stored: Stored) -> Generator[tuple[IO[bytes], Stored]]:
+    def opened(self, stored: Stored, *, whole: bool = False) -> Generator[tuple[IO[bytes], Stored]]:
         """An archive to read, once it is known to be what was saved, and noted as used.
 
         Args:
             stored: the archive
+            whole: whether to read all of it first, and refuse one that is not, byte for byte, what Docker sent.
+                Otherwise that is done only where its size, times or inode have changed, which damage to a disk does not
 
         Yields:
             tuple: the archive to read, and what the index now says of it
@@ -472,13 +489,34 @@ class Storage:
             with self._transaction() as index:
                 row = index.execute("SELECT sha256, identity FROM stored WHERE ref = ?", (stored.ref,)).fetchone()
             # Reading a large one takes seconds, so other servers are not kept waiting for it.
-            if row is None or (identity != row["identity"] and _digest(handle) != row["sha256"]):
+            changed = row is None
+            if not changed and (whole or identity != row["identity"]):
+                changed = self._arrived_as(handle, stored) != row["sha256"]
+            if changed:
                 raise ToolInputError(self._changed(stored))
             now = self._clock()
             with self._transaction() as index:
                 index.execute("UPDATE stored SET used_at = ?, identity = ? WHERE ref = ?", (now, identity, stored.ref))
             found = handle if stored.kept else Unpacked(handle, stored.size)
             yield cast(IO[bytes], found), replace(stored, used_at=now)
+
+    @staticmethod
+    def _arrived_as(handle: IO[bytes], stored: Stored) -> str | None:
+        """The SHA-256 of an archive as it was before it was compressed.
+
+        Args:
+            handle: the file, which is left at its start
+            stored: what is known of it
+
+        Returns:
+            str or None: the digest, or None if it cannot be read as an archive
+        """
+        try:
+            return _digest(handle if stored.kept else cast(IO[bytes], Unpacked(handle, stored.size)))
+        except zstd.ZstdError, EOFError:
+            return None
+        finally:
+            handle.seek(0)
 
     def _changed(self, stored: Stored) -> str:
         return (
@@ -536,12 +574,11 @@ class Storage:
             path = folder / f"{'.' * kept}{ref}.tar{'' if kept else '.zst'}"
             crowded = self._ready()
             found, sizes, counted = hashlib.sha256(), list[int](), list[int]()
-            arriving = _arriving(chunks, sizes)
+            # Its digest is of what Docker sent and not of what is written, so a fault in between shows.
+            arriving = _digested(_arriving(chunks, sizes), found)
             with _made(folder):
                 takes = write_atomically(
-                    self._checked(
-                        arriving if kept else _compressed(arriving), found, path, None if kept else self.limit
-                    ),
+                    self._checked(arriving if kept else _compressed(arriving), path, None if kept else self.limit),
                     path,
                     # Before it is put in its place, so that one cut short does not replace one that is whole.
                     check=lambda handle: counted.append(
@@ -563,13 +600,14 @@ class Storage:
         return replace(stored, made_room=(*crowded, *stored.made_room))
 
     def place[T](  # noqa: DOC503 - made by `_unwritable`
-        self, dest_dir: str, make: Callable[[Callable[[str], Path]], T]
+        self, dest_dir: str, make: Callable[[Callable[[str | None], Path]], T]
     ) -> tuple[Path, T]:
         """Put a file or folder outside the storage, for the user or Docker.  Nothing of it is left if that fails.
 
         Args:
             dest_dir: the folder to put it in, which is made if it is not there
-            make: makes it, at the path it is given for the name it says it is to have, which it asks for once
+            make: makes it, at the path it is given for the name it says it is to have, which it asks for once; the
+                name is None for a folder whose contents are to be put there without it
 
         Returns:
             tuple: where it is, and what `make` returned
@@ -583,16 +621,21 @@ class Storage:
             with (
                 _made(folder),
                 tempfile.TemporaryDirectory(
-                    dir=folder, prefix=".docker-mcp-server.", suffix=".partial", ignore_cleanup_errors=True
+                    dir=folder, prefix=_PREFIX, suffix=_PARTIAL, ignore_cleanup_errors=True
                 ) as making,
             ):
 
-                def called(name: str) -> Path:
-                    places.append(folder / file_name(name))
+                def called(name: str | None) -> Path:
+                    if name is None:
+                        _refuse_unless_empty(folder)
+                    places.append(folder if name is None else folder / file_name(name))
                     return Path(making) / "made"
 
                 told = make(called)
-                places[0] = self._put(Path(making) / "made", places[0])
+                if places[0] == folder:
+                    self._put_all(Path(making) / "made", folder)
+                else:
+                    places[0] = self._put(Path(making) / "made", places[0])
         except OSError as exc:
             raise _unwritable(places[0] if places else folder, exc) from exc
         return places[0], told
@@ -624,6 +667,30 @@ class Storage:
             _delete(made)  # which is not there if it was put in place
         return path
 
+    def _put_all(self, made: Path, folder: Path) -> None:
+        """Put what is in a folder that was made in another, which must be empty: all of it, or none.
+
+        Not the folder itself in its place: that may be mounted, or where whoever asked is working.
+
+        Args:
+            made: the folder that was made, in the same file system
+            folder: the one to put its contents in
+
+        Raises:
+            OSError: one could not be put there
+        """
+        put: list[Path] = []
+        with self._transaction():
+            _refuse_unless_empty(folder)
+            try:
+                for each in list(made.iterdir()):
+                    os.replace(each, folder / each.name)
+                    put.append(folder / each.name)
+            except OSError:
+                for each in put:
+                    _delete(each)
+                raise
+
     def _ready(self) -> tuple[str, ...]:
         # Before anything is written, so that what cannot be entered in the index is not saved, least of all over
         # something else.
@@ -631,11 +698,12 @@ class Storage:
             pass
         return self.sweep()
 
-    def folder(self, dest_dir: str) -> Path:
+    def folder(self, dest_dir: str, *, empty: bool = False) -> Path:
         """A folder to put something in, refused before any time is spent on it if nothing could be put there.
 
         Args:
             dest_dir: the folder, which need not be there
+            empty: whether there must be nothing in it
 
         Returns:
             Path: the same, whole
@@ -650,10 +718,12 @@ class Storage:
         there = next(each for each in (folder, *folder.parents) if os.path.lexists(each))
         if not there.is_dir():
             raise ToolInputError(f"{str(there)!r} is not a folder: give as `dest_dir` the folder to put it in.")
+        if empty:
+            _refuse_unless_empty(folder)
         return folder
 
-    def _checked(self, chunks: Iterable[bytes], found: Any, path: Path, limit: int | None) -> Iterator[bytes]:
-        # What is on its way to the disk: its digest is taken, and it is stopped if it would be too much.
+    def _checked(self, chunks: Iterable[bytes], path: Path, limit: int | None) -> Iterator[bytes]:
+        # What is on its way to the disk, stopped if it would be too much.
         written = looked = 0
         refuse_to_fill(path)
         for chunk in chunks:
@@ -663,7 +733,6 @@ class Storage:
             if written - looked >= _LOOK_EVERY:
                 looked = written
                 refuse_to_fill(path)
-            found.update(chunk)
             yield chunk
 
     def _no_room(self, why: str, limit: int) -> ToolInputError:
@@ -833,6 +902,12 @@ def _arriving(  # noqa: DOC503 - anything else is raised again as it is
         if time.monotonic() > give_up:
             raise RemoteFailureError(f"it was stopped after {MOST_SECONDS // 60} minutes, and nothing was saved.")
         sizes.append(len(chunk))
+        yield chunk
+
+
+def _digested(chunks: Iterable[bytes], found: Any) -> Iterator[bytes]:
+    for chunk in chunks:
+        found.update(chunk)
         yield chunk
 
 

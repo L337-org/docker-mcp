@@ -12,8 +12,9 @@ import posixpath
 import stat
 import tarfile
 import tempfile
+import time
 import unicodedata
-from collections.abc import Callable, Generator, Iterator
+from collections.abc import Callable, Generator, Iterable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -25,6 +26,8 @@ from docker_mcp.exceptions import RemoteFailureError, ToolInputError, ToolRefusa
 
 # The most files one archive may be listed or expanded with.  Of thirteen images, the one with the most has 31,000.
 MOST_FILES = 200_000
+# The most that is said of what is at the top of an archive.
+MOST_TOPS = 20
 # The most of one file that is read, which is more than anybody reads and little enough to redact in a second or two.
 MOST_TEXT = 4 * 1024 * 1024
 # What says that a file is not text is near its start, as git judges it.
@@ -101,16 +104,47 @@ def _reading(archive: IO[bytes], *, keep: bool = True) -> Generator[tarfile.TarF
         raise RemoteFailureError(f"it is not a whole tar archive: {exc}") from exc
 
 
-def _each(tar: tarfile.TarFile) -> Iterator[tarfile.TarInfo]:
+def each(tar: tarfile.TarFile) -> Iterator[tarfile.TarInfo]:
+    """The entries of an archive, and no more than any archive may have.
+
+    Args:
+        tar: the archive
+
+    Yields:
+        TarInfo: each
+
+    Raises:
+        ToolRefusalError: there are too many
+    """
     for found, member in enumerate(tar, 1):
         if found > MOST_FILES:
             raise ToolRefusalError(f"it has more than {MOST_FILES:,} files, which is the most that is read")
         yield member
 
 
-def _name(member: str) -> str:
+def name_of(member: str) -> str:
+    """An entry's path in its archive, written one way.
+
+    Args:
+        member: the path as the archive has it
+
+    Returns:
+        str: the path, or `.` for the top
+    """
     # Docker writes `./a` for a folder asked for by its contents, and `/a` for the whole of a file system.
     return posixpath.normpath(member).lstrip("/") or "."
+
+
+def kind_of(member: tarfile.TarInfo) -> str:
+    """What an entry is.
+
+    Args:
+        member: the entry
+
+    Returns:
+        str: such as "folder" or "device"; "file" for whatever is none of the others
+    """
+    return _KINDS.get(member.type, "file")
 
 
 def _from_the_root(path: str) -> str:
@@ -118,15 +152,28 @@ def _from_the_root(path: str) -> str:
     return posixpath.normpath(f"/{path.lstrip('/')}")
 
 
+def is_contents(path: str | None) -> bool:
+    """Whether a path asks for what is in a folder and not for the folder, as `/etc/nginx/.` does to Docker.
+
+    Args:
+        path: a path in a container or an archive, or None for a whole file system
+
+    Returns:
+        bool: True for one that ends so, and for the root, which has no name to be put under
+    """
+    return path is None or name_of(path) == "." or path.endswith("/.")
+
+
 def _is_in(path: str, folder: str) -> bool:
     return folder in (".", path) or path.startswith(f"{folder}/")
 
 
-def count(archive: IO[bytes]) -> int:
+def count(archive: IO[bytes], tops: list[str] | None = None) -> int:
     """How many files are in an archive, not counting folders.  Reads it to its end.
 
     Args:
         archive: the archive
+        tops: if given, gets the first `MOST_TOPS` of what is at the top of it, a folder with `/` after it
 
     Returns:
         int: the number
@@ -138,6 +185,9 @@ def count(archive: IO[bytes]) -> int:
     with _reading(archive, keep=False) as tar:
         while (member := tar.next()) is not None:
             files += not member.isdir()
+            name = name_of(member.name)
+            if tops is not None and len(tops) < MOST_TOPS and name != "." and "/" not in name:
+                tops.append(f"{name}/" if member.isdir() else name)
         # tarfile takes one cut off between two files for a whole one.  A whole one ends with zeros.
         archive.seek(tar.offset)
         if archive.read(tarfile.BLOCKSIZE) != bytes(tarfile.BLOCKSIZE):
@@ -155,14 +205,31 @@ class _Inside:
             tar: the archive
             downloaded: the path in the container it is of, or None for the whole file system
         """
-        self.entries = {_name(member.name): member for member in _each(tar)}
+        self.entries = {name_of(member.name): member for member in each(tar)}
         path = _from_the_root(downloaded or "")
         # Docker names what is in a folder from the folder's own name on, unless its contents were asked for.
-        whole = path == "/" or "." in self.entries
+        whole = is_contents(downloaded) or "." in self.entries
         self._top = path if whole else posixpath.dirname(path)
         # What everything in it is under, which is the last part of the path.
         self._root = "." if whole else posixpath.basename(path)
         self._path = path
+
+    def name_for(self, top: str, asked: str | None) -> str | None:
+        """What to call the part that is expanded, which is as `contents` lists it.
+
+        Args:
+            top: its path in the archive
+            asked: the path that was asked for, or None for all of it
+
+        Returns:
+            str or None: its name, or None for what is in a folder without the folder
+        """
+        entry = self.entries.get(top)
+        if entry is not None and not entry.isdir():
+            return posixpath.basename(top)
+        if is_contents(asked) if asked else top == ".":
+            return None
+        return posixpath.basename(self._path if top == "." else top)
 
     def everything(self) -> str:
         """What everything is in, to expand all of it.
@@ -171,17 +238,6 @@ class _Inside:
             str: the path in the archive, or `.` where not all of it is in one thing of the name it should have
         """
         return self._root if all(_is_in(path, self._root) for path in self.entries) else "."
-
-    def called(self, path: str) -> str:
-        """The name of something in it.
-
-        Args:
-            path: its path in the archive
-
-        Returns:
-            str: the name, which is empty for a whole file system
-        """
-        return posixpath.basename(self._path if path == "." else path)
 
     def _relative(self, path: str) -> str | None:
         """A path in the container as one in the archive.
@@ -222,7 +278,7 @@ class _Inside:
         """
         links, end = 0, path
         while (entry := self.entries.get(end)) is not None and entry.islnk() and links <= _MOST_LINKS:
-            end, links = _name(entry.linkname), links + 1
+            end, links = name_of(entry.linkname), links + 1
         if entry is None or entry.islnk():
             raise ToolInputError(f"{path!r} is a hard link to what is not in the archive, so nothing was expanded.")
         return end, entry
@@ -239,7 +295,7 @@ class _Inside:
         Raises:
             ToolInputError: there is none
         """
-        name = _name(given)
+        name = name_of(given)
         if name == "." or name in self.entries:
             return name
         if given.startswith("/") and (name := self._relative(given) or name) in self.entries:
@@ -298,13 +354,24 @@ class _Inside:
         end = "/".join(at) or "."
         while (entry := self.entries.get(end)) is not None and entry.islnk() and links <= _MOST_LINKS:
             # A hard link names what it shares its contents with by its whole path in the archive.
-            end, links = _name(entry.linkname), links + 1
+            end, links = name_of(entry.linkname), links + 1
         return end
 
     def _leads_out(self, path: str) -> ToolInputError:
         entry = self.entries.get(path)
         where = f" to {entry.linkname!r}" if entry is not None and entry.issym() else ""
         return ToolInputError(f"{path!r} is a link{where}, which is not in the archive: download that instead.")
+
+
+def _member(path: str, entry: tarfile.TarInfo) -> Member:
+    return Member(
+        path=path,
+        kind=kind_of(entry),
+        size=entry.size,
+        mode=stat.filemode(entry.mode)[1:],
+        owner=f"{entry.uid}:{entry.gid}",
+        link=entry.linkname,
+    )
 
 
 def contents(  # noqa: DOC502 - raised by `_Inside`
@@ -326,18 +393,7 @@ def contents(  # noqa: DOC502 - raised by `_Inside`
     with _reading(archive) as tar:
         inside = _Inside(tar, downloaded)
         top = inside.path(within) if within else "."
-        return [
-            Member(
-                path=path,
-                kind=_KINDS.get(entry.type, "file"),
-                size=entry.size,
-                mode=stat.filemode(entry.mode)[1:],
-                owner=f"{entry.uid}:{entry.gid}",
-                link=entry.linkname,
-            )
-            for path, entry in inside.entries.items()
-            if _is_in(path, top)
-        ]
+        return [_member(path, entry) for path, entry in inside.entries.items() if _is_in(path, top)]
 
 
 def text(archive: IO[bytes], downloaded: str | None, path: str | None) -> Text:
@@ -368,11 +424,116 @@ def text(archive: IO[bytes], downloaded: str | None, path: str | None) -> Text:
         source = tar.extractfile(entry) if entry.isreg() else None
         if source is None:
             raise ToolInputError(f"{path!r} is a {_KINDS.get(entry.type, 'special file')}, which has no text to read.")
-        read = source.read(MOST_TEXT + _SPARE)
+        return _text_of(source, found, entry.size)
+
+
+def _text_of(source: IO[bytes], path: str, size: int) -> Text:
+    read = source.read(MOST_TEXT + _SPARE)
     if b"\0" in read[:_JUDGED]:
-        return Text(found, entry.size, None, 0)
+        return Text(path, size, None, 0)
     spare = read[MOST_TEXT:].decode("utf-8", errors="replace")
-    return Text(found, entry.size, read[:MOST_TEXT].decode("utf-8", errors="replace") + spare, len(spare))
+    return Text(path, size, read[:MOST_TEXT].decode("utf-8", errors="replace") + spare, len(spare))
+
+
+# --- one that is arriving, read as it comes and kept nowhere ------------------------------------------------
+
+
+class TimeUpError(Exception):
+    """An archive did not arrive in the time there was for it."""
+
+
+class Arriving:
+    """An archive Docker is sending, to read from start to end for so long and no longer."""
+
+    def __init__(self, chunks: Iterable[bytes], until: float) -> None:
+        """Read from one.
+
+        Args:
+            chunks: its bytes
+            until: when to stop, by `time.monotonic`
+        """
+        self._chunks, self._until, self._held = iter(chunks), until, b""
+
+    def read(self, size: int) -> bytes:
+        """The next of it.
+
+        Args:
+            size: how many bytes
+
+        Returns:
+            bytes: as many, or fewer at its end
+
+        Raises:
+            TimeUpError: the time is up
+        """
+        parts, short = [self._held], size - len(self._held)
+        while short > 0 and (chunk := next(self._chunks, b"")):
+            if time.monotonic() > self._until:
+                raise TimeUpError
+            parts.append(chunk)
+            short -= len(chunk)
+        whole = b"".join(parts)
+        self._held = whole[size:]
+        return whole[:size]
+
+
+@contextmanager
+def arriving(chunks: Iterable[bytes], until: float) -> Generator[tarfile.TarFile]:
+    """An archive to read in order, each entry before the next.
+
+    Args:
+        chunks: its bytes
+        until: when to stop, by `time.monotonic`
+
+    Yields:
+        TarFile: the archive
+
+    Raises:
+        RemoteFailureError: it is not a whole archive
+    """
+    try:
+        with tarfile.open(mode="r|", fileobj=cast(IO[bytes], Arriving(chunks, until))) as tar:
+            yield tar
+    except (tarfile.TarError, EOFError) as exc:
+        raise RemoteFailureError(f"it is not a whole tar archive: {exc}") from exc
+
+
+def contents_arriving(chunks: Iterable[bytes], until: float) -> list[Member]:
+    """What is in an archive, without keeping any of it.
+
+    Args:
+        chunks: its bytes
+        until: when to stop, by `time.monotonic`
+
+    Returns:
+        list: each entry, in the order of the archive
+    """
+    with arriving(chunks, until) as tar:
+        return [_member(name_of(entry.name), entry) for entry in each(tar)]
+
+
+def text_arriving(chunks: Iterable[bytes], until: float, path: str) -> Text:
+    """The text of the file an archive holds, without keeping any of it, or reading more of it than that.
+
+    Args:
+        chunks: the archive's bytes
+        until: when to stop, by `time.monotonic`
+        path: what to call the file
+
+    Returns:
+        Text: the text
+
+    Raises:
+        ToolInputError: what it holds is not a file
+    """
+    with arriving(chunks, until) as tar:
+        entry = tar.next()
+        if entry is None or entry.isdir():
+            raise ToolInputError(f"{path!r} is a folder: `contents` gives what is in it.")
+        source = tar.extractfile(entry) if entry.isreg() else None
+        if source is None:
+            raise ToolInputError(f"{path!r} is a {_KINDS.get(entry.type, 'special file')}, which has no text to read.")
+        return _text_of(source, path, entry.size)
 
 
 @dataclass(frozen=True)
@@ -552,7 +713,7 @@ class _Part:
 def expand(
     archive: IO[bytes],
     downloaded: str | None,
-    place: Callable[[str], Path],
+    place: Callable[[str | None], Path],
     most: int,
     room: Callable[[int], None],
     path: str | None,
@@ -562,11 +723,11 @@ def expand(
     Args:
         archive: the archive
         downloaded: the path in the container it is of, or None for the whole file system
-        place: given the name of what is written, which is empty for a whole file system, says where to write it, which
-            is not there yet
+        place: given the name of what is written, or None for what is in a folder without the folder, says where to
+            write it, which is not there yet
         most: the most bytes the files may take
         room: given how many they do take, and raises if there is no room for that
-        path: the only file or folder of it to write, or None for all of it
+        path: the only file or folder of it to write, or None for all of it as `contents` lists it
 
     Returns:
         Expanded: what was written, and what was not
@@ -577,7 +738,7 @@ def expand(
     with _reading(archive) as tar:
         inside = _Inside(tar, downloaded)
         top = inside.followed(inside.path(path)) if path else inside.everything()
-        into, entry = place(inside.called(top)), inside.entries.get(top)
+        into, entry = place(inside.name_for(top, path)), inside.entries.get(top)
         if entry is not None and not entry.isdir():
             if not entry.isreg():
                 raise ToolInputError(

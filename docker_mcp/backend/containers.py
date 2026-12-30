@@ -7,10 +7,12 @@ Their lifecycle, and reaching inside a running one for logs, execution, stats an
 
 import contextlib
 import math
+import posixpath
 import re
 import threading
 import time
 from collections.abc import Callable, Iterable
+from dataclasses import replace
 from datetime import datetime
 from typing import Any, Literal, NotRequired, TypedDict, cast
 
@@ -20,9 +22,11 @@ import urllib3.exceptions
 from docker.models.containers import Container
 from docker.utils import parse_bytes
 
+from docker_mcp import _hosts
 from docker_mcp._failures import ANTICIPATED, reason
 from docker_mcp._words import moment
-from docker_mcp.backend import files
+from docker_mcp.backend import _uploads, files
+from docker_mcp.backend._archives import Member, Text, TimeUpError, contents_arriving, is_contents, text_arriving
 from docker_mcp.backend._labels import with_provenance
 from docker_mcp.backend._log_lines import LogReading, Stream, arrived_lines, read_lines, to_ask_for
 from docker_mcp.backend._record import Done, done_to, note, recorded
@@ -35,7 +39,8 @@ from docker_mcp.backend._utils import (
     join_bounded,
 )
 from docker_mcp.backend.system import _event_time, _get_client, guard_not_self, system_events
-from docker_mcp.exceptions import StateUnreadError, ToolInputError
+from docker_mcp.exceptions import RemoteFailureError, StateUnreadError, ToolInputError
+from docker_mcp.redaction import settings
 from docker_mcp.redaction.wire import redact_arrival, refuse_markers
 
 # --- reading containers -------------------------------------------------------------------------------
@@ -1051,7 +1056,111 @@ class Downloaded(TypedDict):  # noqa: DOC601,DOC603
     link: NotRequired[str]
 
 
-def container_download(  # noqa: DOC503 - another `NotFound` is raised again as it is
+def _archive_of(  # noqa: DOC503 - another `NotFound` is raised again as it is
+    container: Any, path: str
+) -> tuple[Iterable[bytes], str | None]:
+    """A file or folder of a container as Docker sends it, and for a link, what it leads to.
+
+    Args:
+        container: the container, running or not
+        path: the path in it
+
+    Returns:
+        tuple: the archive, and where a link led, not redacted, or None for what is not one
+
+    Raises:
+        ToolInputError: there is no such path in it, or only where Docker does not see what the container does
+    """
+    mounts, link = _uploads.Mounts(container.attrs), None
+    try:
+        _refuse_hidden(mounts, path)
+        chunks, about = container.get_archive(path)
+        # Docker sends a link by itself, and says what it leads to once every link on the way is followed.
+        link = (about or {}).get("linkTarget") or None
+        if link:
+            close_stream_quietly(chunks)
+            _refuse_hidden(mounts, link)
+            chunks, _ = container.get_archive(link)
+    except docker.errors.NotFound as exc:
+        if _NO_SUCH_PATH not in str(exc):
+            raise
+        raise ToolInputError(f"{path!r} could not be found in the container.") from exc
+    return chunks, link
+
+
+def _refuse_hidden(mounts: _uploads.Mounts, path: str) -> None:
+    if where := mounts.hides(path):
+        raise ToolInputError(
+            f"{path!r} is in {where!r}, which the container has in memory, where Docker cannot read: `exec` can read "
+            "it while the container runs."
+        )
+
+
+# The longest that reading something of a container may take.  Until it ends Docker keeps every other call about that
+# container waiting, a stop among them, and Docker Desktop does so until it has read it all, even once this gives up.
+_READ_SECONDS = 10
+
+
+def container_contents(id_or_name: str, path: str, host: str | None = None) -> list[Member]:
+    """What is in a folder of a container.  Nothing is saved.
+
+    Args:
+        id_or_name: the container, running or not
+        path: the folder, or a file
+        host: the host label to target, or None for the default
+
+    Returns:
+        list: each thing in it, at any depth, by its path in the container, without the folder itself
+
+    Raises:
+        ToolInputError: there is no such path in it, or too much in it to read in the time there is
+    """
+    container = _get_client(host).containers.get(id_or_name)
+    chunks, link = _archive_of(container, path)
+    top = posixpath.normpath(f"/{(link or path).lstrip('/')}")
+    above = top if is_contents(link or path) else posixpath.dirname(top)
+    try:
+        found = contents_arriving(chunks, time.monotonic() + _READ_SECONDS)
+    except TimeUpError as exc:
+        raise ToolInputError(
+            f"there is too much in {path!r} to list in {_READ_SECONDS} seconds, as Docker sends what is in the files "
+            "too. Ask for a folder in it."
+        ) from exc
+    finally:
+        close_stream_quietly(chunks)
+    listed = [replace(each, path=posixpath.normpath(posixpath.join(above, each.path))) for each in found]
+    listed = [each for each in listed if each.path != top or each.kind != "folder"]
+    names = redact_arrival([[each.path, each.link] for each in listed], host)
+    return [replace(each, path=path, link=link) for each, (path, link) in zip(listed, names, strict=True)]
+
+
+def container_read(id_or_name: str, path: str, host: str | None = None) -> tuple[Text, list[str]]:
+    """The text of a file in a container, redacted.  Nothing is saved.
+
+    Args:
+        id_or_name: the container, running or not
+        path: the file; for a link, what it leads to is read
+        host: the host label to target, or None for the default
+
+    Returns:
+        tuple: what was read, and its lines, which are none for a file that is not text
+
+    Raises:
+        RemoteFailureError: it did not arrive in time
+    """
+    container = _get_client(host).containers.get(id_or_name)
+    chunks, link = _archive_of(container, path)
+    try:
+        found = text_arriving(chunks, time.monotonic() + _READ_SECONDS, redact_arrival(link or path, host))
+    except TimeUpError as exc:
+        raise RemoteFailureError(f"{path!r} did not arrive in {_READ_SECONDS} seconds.") from exc
+    finally:
+        close_stream_quietly(chunks)
+    label = _hosts.resolve(host).label
+    return found, files.lines_of(found, label if settings.host_redacted(label) else None)
+
+
+def container_download(
     id_or_name: str,
     path: str,
     dest_dir: str | None = None,
@@ -1069,34 +1178,27 @@ def container_download(  # noqa: DOC503 - another `NotFound` is raised again as 
 
     Returns:
         Downloaded: the archive; for a path that is a link, of what it leads to
-
-    Raises:
-        ToolInputError: there is no such path in it
     """
     container = _get_client(host).containers.get(id_or_name)
-    try:
-        chunks, about = container.get_archive(path)
-        # Docker sends a link by itself, and says what it leads to once every link on the way is followed.
-        link = (about or {}).get("linkTarget")
-        if link:
-            chunks, _ = container.get_archive(link)
-    except docker.errors.NotFound as exc:
-        if _NO_SUCH_PATH not in str(exc):
-            raise
-        # Docker says this of what is there too, where it is not in a file system it can copy from.
-        beyond = path.startswith(("/proc", "/sys", "/dev"))
-        hint = ", as nothing in /proc, /sys or /dev can be: `exec` can read it" if beyond else ""
-        raise ToolInputError(f"{path!r} could not be found in the container{hint}.") from exc
+    chunks, link = _archive_of(container, path)
     stored = files.save(chunks, cast(str, container.name), link or path, dest_dir, overwrite=overwrite, host=host)
     return {"stored": stored, "link": redact_arrival(link, host)} if link else {"stored": stored}
 
 
 class Uploaded(TypedDict):  # noqa: DOC601,DOC603
-    """What was copied into a container; `files` is absent for a compressed archive."""
+    """What was copied into a container.
+
+    `files`, `paths` and `replaced` are absent where they could not be told, as for a compressed archive; `differing`
+    is what is not there as it was sent, and `unchecked` why that could not be told.
+    """
 
     name: str
     size: int
     files: NotRequired[int]
+    paths: NotRequired[list[str]]
+    replaced: NotRequired[list[str]]
+    differing: NotRequired[list[str]]
+    unchecked: NotRequired[str]
 
 
 def container_upload(  # noqa: DOC503 - another `NotFound` is raised again as it is
@@ -1111,14 +1213,21 @@ def container_upload(  # noqa: DOC503 - another `NotFound` is raised again as it
         host: the host label to target, or None for the default
 
     Returns:
-        Uploaded: how much was copied
+        Uploaded: how much was copied, what it replaced, and whether it is there as it was sent
 
     Raises:
-        ToolInputError: there is no such archive, or no such folder in the container
+        ToolInputError: there is no such archive, or no such folder in the container that it would see the files in
     """
     container = _get_client(host).containers.get(id_or_name)
     with files.to_send(file) as sending:
         refuse_markers("container_upload", sending.archive, sending.called, host)
+        check = None if sending.files is None else _uploads.Check(container, path, sending.archive)
+        if check and check.hidden_by:
+            raise ToolInputError(
+                f"{path!r} is in {check.hidden_by!r}, which the container has in memory, where Docker cannot copy: "
+                "nothing in it would see the files. Nothing was copied. Copy them to another folder, and `exec` can "
+                "move them once it runs."
+            )
         try:
             container.put_archive(path, sending.archive)
         except docker.errors.NotFound as exc:
@@ -1129,4 +1238,16 @@ def container_upload(  # noqa: DOC503 - another `NotFound` is raised again as it
                 "was copied."
             ) from exc
     found: Uploaded = {"name": redact_arrival(cast(str, container.name), host), "size": sending.size}
-    return found if sending.files is None else {**found, "files": sending.files}
+    if check is None:
+        return {**found, "unchecked": "it is compressed, which only Docker reads"}
+    if sending.files is not None:
+        found["files"] = sending.files
+    if check.paths:
+        found["paths"] = redact_arrival(check.paths, host)
+    if check.replaced is not None:
+        found["replaced"] = redact_arrival(check.replaced, host)
+    try:
+        found["differing"] = redact_arrival(check.differing(), host)
+    except _uploads.NotCheckedError as exc:
+        found["unchecked"] = redact_arrival(str(exc), host)
+    return found

@@ -317,6 +317,56 @@ def test_nothing_is_put_in_the_servers_own_folder(storage, tmp_path):
             storage.place(str(folder), lambda called: called("a").mkdir())
 
 
+def _two(called):
+    into = called(None)
+    into.mkdir()
+    for name in ("a", "b"):
+        (into / name).mkdir()
+
+
+def test_what_is_in_a_folder_can_be_put_in_one_that_is_new_or_empty(storage, tmp_path):
+    (tmp_path / "empty").mkdir()
+    before = (tmp_path / "empty").stat().st_ino
+    # Another server's, which is not there yet as far as anybody else is to know.
+    (tmp_path / "empty" / ".docker-mcp-server.abc123.partial").mkdir()
+    for name in ("new", "empty"):
+        assert storage.place(str(tmp_path / name), _two) == (tmp_path / name, None)
+        assert {"a", "b"} <= {path.name for path in (tmp_path / name).iterdir()}
+    # The same folder, which may be mounted or somebody's working directory.
+    assert (tmp_path / "empty").stat().st_ino == before
+
+
+def test_what_is_in_a_folder_is_not_mixed_with_what_is_there(storage, tmp_path):
+    (tmp_path / "out").mkdir()
+    (tmp_path / "out" / "theirs").touch()
+    with pytest.raises(ToolInputError, match="1 in it, such as 'theirs'"):
+        storage.place(str(tmp_path / "out"), _two)
+
+    def late(called):
+        _two(called)
+        (tmp_path / "late" / "theirs").touch()
+
+    with pytest.raises(ToolInputError, match="'theirs'"):
+        storage.place(str(tmp_path / "late"), late)
+    for name in ("out", "late"):
+        assert [path.name for path in (tmp_path / name).iterdir()] == ["theirs"]
+
+
+def test_what_cannot_all_be_put_there_is_not_put_there_at_all(storage, tmp_path, monkeypatch):
+    replace, put = os.replace, []
+
+    def fails(source, target):
+        put.append(target)
+        if len(put) == 2:
+            raise OSError(28, "No space left on device")
+        replace(source, target)
+
+    monkeypatch.setattr(_storage.os, "replace", fails)
+    with pytest.raises(CapabilityError, match="No space left"):
+        storage.place(str(tmp_path / "out"), _two)
+    assert len(put) == 2 and not (tmp_path / "out").exists()
+
+
 def test_a_name_no_file_can_have_is_replaced():
     # The first is how `tarfile` gives a byte that is no text.
     assert [_storage.file_name(name) for name in ("\udcff", "..", "", "a:1")] == ["_", "_", "_", "a_1"]
@@ -386,6 +436,29 @@ def test_a_kept_archive_only_touched_is_read_once_more_and_then_known(storage, t
         with storage.opened(saved) as (handle, _):
             assert handle.read() == b"a" * 100
     assert read == [1]
+
+
+@pytest.mark.parametrize("kept", [True, False])
+def test_damage_that_changes_nothing_but_the_contents_is_found_before_they_are_passed_on(
+    storage, tmp_path, monkeypatch, kept
+):
+    monkeypatch.setattr(_storage, "_identity", lambda found: "the same")
+    saved = save(storage, bytes(range(256)) * 40, str(tmp_path) if kept else None)
+    with storage.opened(saved, whole=True) as (handle, _):
+        assert handle.read() == bytes(range(256)) * 40
+    damaged = bytearray(saved.path.read_bytes())
+    damaged[len(damaged) // 2] ^= 1
+    saved.path.write_bytes(damaged)
+    with pytest.raises(ToolInputError, match="has changed since"), storage.opened(saved, whole=True):
+        pass
+
+
+def test_a_fault_between_what_arrives_and_what_is_written_is_found(storage, monkeypatch):
+    compressed = _storage._compressed
+    monkeypatch.setattr(_storage, "_compressed", lambda chunks: compressed(c.replace(b"80", b"81") for c in chunks))
+    saved = save(storage, b"port = 80")
+    with pytest.raises(ToolInputError, match="has changed since"), storage.opened(saved, whole=True):
+        pass
 
 
 @posix
@@ -752,5 +825,6 @@ def test_the_index_holds_what_was_saved(storage):
     connection = sqlite3.connect(storage.root / "index.sqlite3")
     [(digest, identity)] = connection.execute("SELECT sha256, identity FROM stored").fetchall()
     connection.close()
-    assert digest == hashlib.sha256(on_disk).hexdigest()
+    # Of what arrived, before it was compressed.
+    assert digest == hashlib.sha256(b"abc").hexdigest()
     assert json.loads(identity)[0] == saved.takes == len(on_disk)
