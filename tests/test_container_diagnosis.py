@@ -548,11 +548,6 @@ def test_one_killed_by_no_request_is_not_left_without_a_cause():
     assert "Nobody" not in found(event(19.5, "oom"), died(20, 137), code=137)[0]
 
 
-def test_when_a_container_was_last_signalled():
-    assert diagnosis.last_signalled([killed(5, 1), killed(20.25, 1)]) == datetime.fromtimestamp(20.25, UTC)
-    assert diagnosis.last_signalled([]) is None
-
-
 def test_an_end_docker_is_about_to_tell_of_is_known_to_be_missing():
     state = {"Status": "exited", "StartedAt": "1970-01-01T00:00:10Z", "FinishedAt": "1970-01-01T00:00:20Z"}
     now = datetime.fromtimestamp(20.1, UTC)

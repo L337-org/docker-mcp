@@ -320,9 +320,7 @@ def _in_words(
 def _inspect(  # noqa: DOC101,DOC103,DOC201
     host: str | None, container: _Name, fields: Fields = None, full: Full = False
 ) -> OneContainer:
-    """
-    one container's state, and every setting that is not the default.
-    """
+    """one container's state, and every setting that is not the default: enough to run another like it."""
     fields = as_spelt(fields, _SUMMARY_FIELDS)
     document = backend.container_inspect(container, host=host)
     if full or (fields is not None and "status" not in fields):
@@ -1080,11 +1078,12 @@ def _stop(  # noqa: DOC101,DOC103,DOC201
     host: str | None, container: _Name, stop_timeout_seconds: _Grace = None
 ) -> Changed:
     """asks it to stop, and kills it if it has not in time."""
+    last = _last_logged(container, host)
     change = backend.container_stop(container, stop_timeout_seconds, host=host)
     before, after = change["before"], change["after"]
     found = _shown(before, after, host=host)
     if after and model.running_now(before) and told.ended_with_its_own_code(after):
-        _add_what_it_logged(found, after, host)
+        _add_what_it_logged(found, after["Id"], last, host)
     return found
 
 
@@ -1105,42 +1104,49 @@ def _kill(  # noqa: DOC101,DOC103,DOC201
     signal: Annotated[str | None, Field(description="Such as `HUP`; `KILL` if left out")] = None,
 ) -> Changed:
     """sends it a signal; `stop` lets it finish what it is doing."""
+    last = _last_logged(container, host) if signal else None
     change = backend.container_kill(container, signal, host=host)
     after = _settled(change["before"], change["after"], host) if signal else change["after"]
     found = _shown(change["before"], after, host=host, just="Still running a second after the signal.")
-    if signal and after:
-        _add_what_it_logged(found, after, host)
+    if last and after:
+        _add_what_it_logged(found, after["Id"], last, host)
     return found
 
 
-def _add_what_it_logged(found: Changed, after: dict[str, Any], host: str | None) -> None:
-    lines, unread = _logged_since_a_signal(after["Id"], model.summary(after).get("created_at", "0"), host)
-    if lines:
-        found["lines"] = lines
-    elif lines is not None:
+type _Logged = tuple[dict[str, LogReading], dict[str, Exception]]
+
+
+def _last_logged(container: str, host: str | None) -> _Logged:
+    # Read before a signal is sent, to know its answer by.  Docker's own time for the signal is no use for that: it is
+    # when Docker noted it, which can be after the container has already logged something because of it.
+    return on_host({"lines": functools.partial(backend.container_logs, container, 1, host=host)}, host, ANTICIPATED)
+
+
+def _add_what_it_logged(found: Changed, full_id: str, last: _Logged, host: str | None) -> None:
+    # The last lines it logged after `last`, that it logged none, or why neither can be told.
+    read, failures = last
+    now: dict[str, LogReading] = {}
+    if not failures:
+        now, failures = on_host(
+            {"lines": functools.partial(backend.container_logs, full_id, _DIAGNOSE_SEARCHED, host=host)},
+            host,
+            ANTICIPATED,
+        )
+    if failures:
+        found["unavailable"] = found.get("unavailable", {}) | {part: explain(exc) for part, exc in failures.items()}
+        return
+    before, lines = read["lines"], now["lines"]["lines"]
+    if before["lines"] or before["earlier"]:
+        # A line with no time, or left out as part of a credential, does not say where the rest begin.
+        since = before["lines"][-1].get("at") if before["lines"] else None
+        if since is None:
+            return
+        lines = [line for line in lines if "at" in line and line["at"] > since]
+    if not lines:
         found["status"] += f"{_SPACE}Nothing logged since."
-    if unread:
-        found["unavailable"] = found.get("unavailable", {}) | unread
-
-
-def _logged_since_a_signal(full_id: str, since: str, host: str | None) -> tuple[list[str] | None, dict[str, str]]:
-    # The last lines a container logged after the last signal it was sent, or None when that cannot be told, and why.
-    parts, failures = on_host(
-        {
-            # When it was sent is the daemon's to say, since that is the clock the log has.
-            "events": functools.partial(backend.container_past, full_id, since, ["kill"], host=host),
-            "lines": functools.partial(backend.container_logs, full_id, _DIAGNOSE_SEARCHED, host=host),
-        },
-        host,
-        ANTICIPATED,
-    )
-    unread = {part: explain(exc) for part, exc in failures.items()}
-    sent = told.last_signalled(parts["events"]["events"]) if "events" in parts else None
-    if sent is None or "lines" not in parts:
-        return None, unread
-    after = [line for line in parts["lines"]["lines"] if "at" in line and line["at"] >= sent]
-    kept = shown({"lines": after[-_SINCE_SIGNAL_LINES:], "earlier": False}, False)["lines"]
-    return [shortened(line, _DIAGNOSE_CHARS) for line in kept], unread
+        return
+    kept = shown({"lines": lines[-_SINCE_SIGNAL_LINES:], "earlier": False}, False)["lines"]
+    found["lines"] = [shortened(line, _DIAGNOSE_CHARS) for line in kept]
 
 
 @action()
@@ -1217,7 +1223,7 @@ def _update(  # noqa: DOC101,DOC103,DOC201,DOC501,DOC503
 ) -> Changed:
     """
     changes its limits or restart policy, running or stopped; for anything else, remove it and run another.  A higher
-    `mem_limit` keeps the swap it has, unless `extra_kwargs` has `memswap_limit`.
+    `mem_limit` keeps the swap it has.
     """
     updates = _with_more(_limits_as_docker_py(mem_limit, cpus, restart_policy), extra_kwargs)
     if not updates:

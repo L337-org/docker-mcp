@@ -248,31 +248,65 @@ def test_a_signal_is_given_a_moment_to_act(web, write):
     web.kill.assert_called_once_with(signal="TERM")
 
 
+def logs(container, before, after=b""):
+    """Have a container's log be `before`, and `after` too once it is sent a signal."""
+
+    def read(**asked):
+        sent = container.kill.called or container.stop.called
+        lines = (before + (after if sent else b"")).splitlines(keepends=True)
+        return wrote(b"".join(lines if asked["tail"] == "all" else lines[-asked["tail"] :]))(**asked)
+
+    container.kill.reset_mock()
+    container.stop.reset_mock()
+    container.logs.side_effect = read
+
+
+_BEGUN = b"2026-01-02T04:00:00.400000000Z started\n"
+
+
 def test_a_signal_it_lives_through_is_said_to_be(web, write):
     becomes(web, ("running", 0), ("running", 0))
-    # Docker has no event for it here, so whatever is in the log may be from before.
+    logs(web, _BEGUN)
+    found = write("kill", container="web", signal="HUP")
+    assert found["status"] == "Still running a second after the signal.  Nothing logged since."
+    assert "lines" not in found
+    # Its logging driver gives no times, so there is no telling which lines are new.
+    logs(web, b"started\n", b"routes loaded\n")
     found = write("kill", container="web", signal="HUP")
     assert found["status"] == "Still running a second after the signal."
     assert "lines" not in found
 
 
 def test_a_signal_gives_what_was_logged_after_it(web, write, monkeypatch):
-    sent = {"time": 1767326400, "timeNano": 1767326400_500000000, "Action": "kill"}
+    # Docker can note the signal only once the container has answered it.
+    sent = {"time": 1767326400, "timeNano": 1767326400_602000000, "Action": "kill"}
     sent |= {"Actor": {"ID": web.id, "Attributes": {"signal": "1"}}}
     monkeypatch.setattr("docker_mcp.backend.containers.system_events", lambda **_: [sent])
-    before = b"2026-01-02T04:00:00.400000000Z started\n"
-    web.logs.side_effect = wrote(before + b"2026-01-02T04:00:00.600000000Z routes loaded\n")
     becomes(web, ("running", 0), ("running", 0))
-    assert write("kill", container="web", signal="HUP")["lines"] == ["routes loaded"]
-    web.logs.side_effect = wrote(before)
-    found = write("kill", container="web", signal="HUP")
-    assert found["status"] == "Still running a second after the signal.  Nothing logged since."
-    many = b"".join(b"2026-01-02T04:00:01Z line %d\n" % number for number in range(60))
-    web.logs.side_effect = wrote(many)
+    loaded = b"2026-01-02T04:00:00.600000000Z routes loaded\n"
+    for before in (_BEGUN, b""):
+        logs(web, before, loaded)
+        assert write("kill", container="web", signal="HUP")["lines"] == ["routes loaded"]
+    logs(web, _BEGUN, b"".join(b"2026-01-02T04:00:01Z line %d\n" % number for number in range(60)))
     lines = write("kill", container="web", signal="HUP")["lines"]
     assert (len(lines), lines[-1]) == (20, "line 59")
-    web.logs.side_effect = docker.errors.DockerException("no log")
+
+
+@pytest.mark.parametrize("readable", [0, 2])
+def test_a_log_that_cannot_be_read_around_a_signal_does_not_stop_it(web, write, readable):
+    becomes(web, ("running", 0), ("running", 0))
+    logs(web, _BEGUN)
+    read, asked = web.logs.side_effect, []
+
+    def fails(**options):
+        asked.append(options)
+        if len(asked) > readable:
+            raise docker.errors.DockerException("no log")
+        return read(**options)
+
+    web.logs.side_effect = fails
     found = write("kill", container="web", signal="HUP")
+    web.kill.assert_called_once_with(signal="HUP")
     assert "no log" in found["unavailable"]["lines"]
     assert "Nothing logged" not in found["status"]
 
@@ -280,10 +314,8 @@ def test_a_signal_gives_what_was_logged_after_it(web, write, monkeypatch):
 @pytest.mark.parametrize(
     ("code", "signal", "given"), [(79, "", True), (0, "", False), (143, "", False), (137, "", False), (130, "2", False)]
 )
-def test_a_stop_gives_the_log_of_one_that_ended_in_an_error_of_its_own(web, write, monkeypatch, code, signal, given):
-    sent = {"time": 1767326400, "Action": "kill", "Actor": {"ID": web.id, "Attributes": {"signal": signal or "15"}}}
-    monkeypatch.setattr("docker_mcp.backend.containers.system_events", lambda **_: [sent])
-    web.logs.side_effect = wrote(b"2026-01-02T03:00:00Z started\n2026-01-02T04:00:01Z could not save\n")
+def test_a_stop_gives_the_log_of_one_that_ended_in_an_error_of_its_own(web, write, code, signal, given):
+    logs(web, b"2026-01-02T03:00:00Z started\n", b"2026-01-02T04:00:01Z could not save\n")
     web.attrs["Config"]["StopSignal"] = signal
     becomes(web, ("exited", code))
     assert write("stop", container="web").get("lines") == (["could not save"] if given else None)
@@ -320,11 +352,13 @@ def test_a_start_that_goes_well_says_what_that_rests_on(web, write):
 
 
 def test_the_log_is_read_only_for_what_starting_it_came_to(web, write):
-    becomes(web, ("exited", 143))
-    write("stop", container="web")
     becomes(web, ("exited", 0))
     write("start", container="web")
     web.logs.assert_not_called()
+    becomes(web, ("exited", 143))
+    write("stop", container="web")
+    # Only where it had got to before the signal, of each stream, and nothing of a stop that needs no explaining.
+    assert [call.kwargs["tail"] for call in web.logs.call_args_list] == [2, 2]
 
 
 def test_what_explains_a_state_is_with_it(web, write):
