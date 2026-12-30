@@ -8,6 +8,8 @@ from unittest.mock import MagicMock
 import pytest
 from docker.errors import APIError, NotFound
 
+from docker_mcp import server
+from docker_mcp._words import readable_size
 from docker_mcp.backend import _archives, _storage, files
 from docker_mcp.backend import containers as backend
 from docker_mcp.objects import files as model
@@ -539,3 +541,8 @@ def test_several_hosts_say_which_a_file_is_from(call, configure_hosts):
     assert "host" not in call("file", "list")["files"][0]
     configure_hosts("dev=ssh://dev, prod=ssh://prod")
     assert call("file", "list")["files"][0]["host"] == "prod"
+
+
+@pytest.mark.parametrize("name", ["container", "file"])
+def test_the_most_text_that_is_read_is_said(name):
+    assert f"first {readable_size(_archives.MOST_TEXT)}" in server._tool_registry[name].tool.description

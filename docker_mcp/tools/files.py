@@ -81,7 +81,10 @@ def _contents(file: FileName, path: _Within = None) -> Contents:  # noqa: DOC101
 
 @action(rows="lines", text=True)
 def _read(file: FileName, path: _Within = None) -> Read:  # noqa: DOC101,DOC103,DOC201
-    """the text of one file in an archive.  `path` can be left out where it holds only one."""
+    """
+    the text of one file in an archive, up to its first 4 MiB; only the size of one that is not text.  `path` can be
+    left out where it holds only one.
+    """
     stored, found, lines = backend.file_read(file, path)
     shown = model.text(found, lines, backend.redacted(found.path, stored.origin))
     return Read(**shown, **_lifetime(stored))
@@ -133,7 +136,7 @@ def _keep(  # noqa: DOC101,DOC103,DOC201
 
 @action()
 def _delete(file: FileName) -> Deleted:  # noqa: DOC101,DOC103,DOC201
-    """deletes a temporary file.  A kept one is the user's own."""
+    """deletes a temporary file.  A kept one is the user's own, and is refused."""
     stored = backend.file_delete(file)
     left = sum(not other.kept for other in backend.file_list())
     return Deleted(deleted=stored.ref, freed=readable_size(stored.takes), temporary_left=left)
@@ -143,8 +146,8 @@ register(
     Tool(
         name="file_write",
         title="Expand, keep or delete saved files",
-        about="Expand, keep or delete an archive saved from a container.  To look inside one, use `file`, without "
-        "expanding it.",
+        about="Expand an archive saved from a container to use its files, keep it whole as a tar, or delete it.  To "
+        "look inside one, use `file`, without expanding it.",
         actions={"expand": _expand, "keep": _keep, "delete": _delete},
         target="file",
     )

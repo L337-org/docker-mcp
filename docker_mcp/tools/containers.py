@@ -439,7 +439,7 @@ def _contents(host: str | None, container: _Name, path: _InIt) -> FolderContents
 
 @action(rows="lines", text=True)
 def _read(host: str | None, container: _Name, path: _InIt) -> FileText:  # noqa: DOC101,DOC103,DOC201
-    """the text of a file in it, running or not."""
+    """the text of a file in it, running or not, up to its first 4 MiB; only the size of one that is not text."""
     found, lines = backend.container_read(container, path, host=host)
     return file_model.text(found, lines, found.path)
 
@@ -516,7 +516,8 @@ register(
         name="container",
         title="Read containers",
         about="Read about containers: list and inspect them, and read their logs, their files and their CPU and "
-        "memory use.  Changes nothing.  Start with `diagnose` for one that is failing, restarting or unhealthy.",
+        "memory use.  Changes nothing.  Start with `diagnose` for one that is failing, restarting or unhealthy.  For "
+        "files already saved from one, use `file`.",
         actions={
             "list": _list,
             "inspect": _inspect,
@@ -1594,9 +1595,10 @@ register(
         name="container_write",
         title="Change containers",
         about="Make, run, change and remove containers, and run commands in them.  To only read about them, or a "
-        "file in one, use `container`.  Each result says how that left the container, a second after a start, so "
-        "there is no need to look again.  `exec`, and `run` with `wait`, give the command's output instead, as an "
-        "error if its exit code is not 0.  `download` and `export` give a `file` to pass on, never the contents.",
+        "file in one, use `container`.  Each result gives the state it left the container in, checked a second after "
+        "any start, so there is no need to look again.  `exec`, and `run` with `wait`, give the command's output "
+        "instead, as an error if its exit code is not 0.  `download` and `export` give a `file` to pass on, never the "
+        "contents.",
         actions={
             "run": _run,
             "create": _create,
