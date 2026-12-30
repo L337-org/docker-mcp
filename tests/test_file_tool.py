@@ -66,12 +66,12 @@ def test_an_export_gives_a_reference_to_all_of_it(web, call):
 
 
 @pytest.mark.parametrize("action", ["download", "export"])
-def test_a_file_given_a_place_is_kept_there(web, call, refused, tmp_path, action):
+def test_a_file_given_a_place_is_kept_there(web, call, tmp_path, action):
     path = {"path": "/etc"} if action == "download" else {}
     dest = tmp_path / ("web-etc.tar" if path else "web.tar")
     dest.write_bytes(b"theirs")
-    text = refused("container_write", action, container="web", dest_dir=str(tmp_path), **path)
-    assert "there already" in text and dest.read_bytes() == b"theirs"
+    other = call("container_write", action, container="web", dest_dir=str(tmp_path), **path)
+    assert other["path"] == str(dest.with_name(f"{dest.stem}-2.tar")) and dest.read_bytes() == b"theirs"
     found = call("container_write", action, container="web", dest_dir=str(tmp_path), overwrite=True, **path)
     assert dest.read_bytes() == ETC.getvalue()
     assert (found["path"], found["status"]) == (str(dest), "Kept.") and "expires_at" not in found
@@ -279,14 +279,14 @@ def test_what_was_left_out_is_said_and_only_so_much_of_it(call, tmp_path):
     assert found["note"] == "`left_out` has 20 of 30." and found["files"] == 0
 
 
-def test_a_temporary_archive_is_copied_to_where_it_is_kept(call, refused, tmp_path):
+def test_a_temporary_archive_is_copied_to_where_it_is_kept(call, tmp_path):
     ref, dest = keep(ETC).ref, tmp_path / "web-etc.tar"
     found = call("file_write", "copy", file=ref, dest_dir=str(tmp_path))
     assert dest.read_bytes() == ETC.getvalue()
     assert (found["path"], found["status"], found["source"]) == (str(dest), "Kept.", "web:/etc")
     assert {row["file"] for row in call("file", "list")["files"]} == {ref, found["file"]} and found["file"] != ref
-    assert "there already" in refused("file_write", "copy", file=ref, dest_dir=str(tmp_path))
-    call("file_write", "copy", file=ref, dest_dir=str(tmp_path), overwrite=True)
+    assert call("file_write", "copy", file=ref, dest_dir=str(tmp_path))["path"] == str(tmp_path / "web-etc-2.tar")
+    assert call("file_write", "copy", file=ref, dest_dir=str(tmp_path), overwrite=True)["path"] == str(dest)
 
 
 def test_nothing_says_where_the_storage_is_or_writes_in_it(call, refused, web, tmp_path):
@@ -333,6 +333,18 @@ def test_containers_of_one_name_on_two_hosts_are_not_mixed_up(call, configure_ho
     assert {row["source"] for row in rows} == {"grafana:/etc/grafana/grafana.ini"}
     found = {row["host"]: call("file", "read", file=row["file"])["lines"] for row in rows}
     assert found == {"test": ["env = test"], "prod": ["env = prod"]}
+
+
+def test_containers_of_one_name_can_be_saved_and_expanded_in_one_folder(call, configure_hosts, tmp_path):
+    configure_hosts("test=ssh://test, prod=ssh://prod")
+    paths = []
+    for host in ("test", "prod"):
+        archive = tar(("grafana.ini", f"env = {host}"))
+        ref = keep(archive, container="grafana", inside="/etc/grafana.ini", host=host, url=f"ssh://{host}").ref
+        paths += [call("file_write", action, file=ref, dest_dir=str(tmp_path))["path"] for action in ("copy", "expand")]
+    names = ["grafana-grafana.ini.tar", "grafana.ini", "grafana-grafana.ini-2.tar", "grafana-2.ini"]
+    assert paths == [str(tmp_path / name) for name in names]
+    assert [(tmp_path / name).read_text() for name in names[1::2]] == ["env = test", "env = prod"]
 
 
 def test_several_hosts_say_which_a_file_is_from(call, configure_hosts):

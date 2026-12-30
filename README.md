@@ -388,14 +388,14 @@ For private registries, the HTTPS-backed `registry_*` tools fall back to **`DOCK
 The `download` and `export` actions of `container_write` save an archive and return a short reference to it, such as `f3a91c07e`, with its size and number of files. Other tools take the reference: `file` lists what is in the archive and reads one file's text, `upload` copies it into another container, on the same host or another, and `file_write` puts it where you or Docker can use it. The contents pass through the agent only where it reads them.
 
 - With a `dest_dir`, the archive is **kept** in that folder, as an ordinary tar. It never expires, does not count towards the limit, and no tool deletes it.
-- Without one it is **temporary**: compressed, in the server's own folder, and deleted 24 hours after it was last used. When temporary files reach the limit, those used longest ago are deleted first.
+- Without one it is **temporary**: compressed, in the server's own folder, and deleted 24 hours after it was last used. When temporary files reach the limit, which is checked every hour and whenever something is saved, those used longest ago are deleted first.
 
-The server's folder is for the server alone: no tool gives a path into it, and nothing in it is meant to be mounted or opened. What is to be used outside it is written to a `dest_dir` you choose, and is then yours to delete. You give the folder, which is made if it is not there, and the result gives the full path of what was put in it:
+The server's folder is for the server alone: no tool gives a path into it, and nothing in it is meant to be mounted or opened. Anything else put in its `files` folder is deleted. What is to be used outside it is written to a `dest_dir` you choose, and is then yours to delete. You give the folder, which is made if it is not there, and the result gives the full path of what was put in it:
 
 - **`expand`**, or `extract` on a `download`, writes ordinary files under the name they have in the container: `/etc/nginx` becomes `nginx`, `/etc/hosts` becomes `hosts`, and a whole container becomes a folder of its name. Links are made to lead to the same file in that folder, and one to what is not in the archive is left out and listed. On a disk that ignores case, as on macOS and Windows, a second name that differs only by case gets `.docker-mcp-server-2` at its end and is listed too, unless both are the same file.
 - **`copy`** writes the archive itself, as an ordinary tar. This, and an archive kept from the start, is named after the container and the path, such as `web-nginx.tar`.
 
-Nothing already there is replaced, except an archive with `overwrite`.
+If something of that name is there already it is left alone, and the new one gets a number, such as `web-nginx-2.tar`. An archive replaces it instead with `overwrite`.
 
 Files outlast a restart, and several servers run by one user share the same folder. Nothing is saved that would leave less than 1 GB free on the disk. Three variables change where they are and how long for; a value that cannot be read stops the server at startup:
 

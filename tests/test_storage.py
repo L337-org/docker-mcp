@@ -11,6 +11,7 @@ import sys
 import threading
 import time
 from compression import zstd
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from types import SimpleNamespace
 
@@ -137,19 +138,35 @@ def test_the_home_directory_is_understood_in_a_path(storage, tmp_path, monkeypat
 def test_a_file_that_is_there_is_replaced_only_when_asked(storage, tmp_path):
     dest = tmp_path / OUT
     dest.write_bytes(b"theirs")
-    with pytest.raises(ToolInputError, match="there already"):
-        save(storage, dest_dir=str(tmp_path))
-    assert dest.read_bytes() == b"theirs"
-    first = save(storage, b"one", str(tmp_path), overwrite=True)
-    second = save(storage, b"two", str(tmp_path), overwrite=True)
-    assert dest.read_bytes() == b"two"
-    assert refs(storage) == {second.ref} != {first.ref}
+    numbered = [save(storage, data, str(tmp_path)).path for data in (b"one", b"two")]
+    assert numbered == [tmp_path / "web-etc-2.tar", tmp_path / "web-etc-3.tar"]
+    assert [path.read_bytes() for path in (dest, *numbered)] == [b"theirs", b"one", b"two"]
+    first = save(storage, b"three", str(tmp_path), overwrite=True)
+    second = save(storage, b"four", str(tmp_path), overwrite=True)
+    assert first.path == second.path == dest and dest.read_bytes() == b"four"
+    assert second.ref in refs(storage) and first.ref not in refs(storage)
+
+
+def test_a_folder_is_not_replaced_even_when_asked(storage, tmp_path):
+    (tmp_path / OUT).mkdir()
+    assert save(storage, b"x", str(tmp_path), overwrite=True).path == tmp_path / "web-etc-2.tar"
+
+
+def test_servers_saving_under_one_name_at_once_each_keep_their_own(tmp_path):
+    def one(number):
+        # A storage of its own for each, as each server has, over the same files.
+        return save(Storage(tmp_path / "state", limit=1000, keep_seconds=HOUR), b"%d" % number, str(tmp_path / "out"))
+
+    with ThreadPoolExecutor(8) as pool:
+        saved = list(pool.map(one, range(24)))
+    assert len({each.path for each in saved}) == 24
+    assert [each.path.read_bytes() for each in saved] == [b"%d" % number for number in range(24)]
+    assert len(list((tmp_path / "out").iterdir())) == 24
 
 
 @pytest.mark.parametrize(
     ("path", "why"),
     [
-        ("theirs", "'.*web-etc.tar' is there already: give another `dest_dir`."),
         ("file", "file' is not a folder"),
         ("file/in", "file' is not a folder"),
         ("state", "own folder"),
@@ -157,7 +174,6 @@ def test_a_file_that_is_there_is_replaced_only_when_asked(storage, tmp_path):
 )
 def test_a_place_that_will_not_do_is_refused_before_anything_is_read(storage, tmp_path, path, why):
     save(storage)
-    (tmp_path / "theirs" / OUT).mkdir(parents=True)
     (tmp_path / "file").touch()
     dest = storage.root / "files" if path == "state" else tmp_path / path
     chunks = iter([b"x"])
@@ -262,15 +278,16 @@ def test_what_is_put_elsewhere_is_there_whole_and_is_not_the_servers(storage, tm
 
 
 def test_what_is_put_elsewhere_never_replaces_anything(storage, tmp_path):
-    (tmp_path / "a").mkdir()
-    (tmp_path / "b").write_text("theirs")
-    for name in "ab":
-        with pytest.raises(ToolInputError, match="there already"):
-            storage.place(str(tmp_path), lambda called, name=name: called(name).mkdir())
+    (tmp_path / "a.d").mkdir()
+    (tmp_path / "b.conf").write_text("theirs")
+    folder, _ = storage.place(str(tmp_path), lambda called: called("a.d").mkdir())
+    file, _ = storage.place(str(tmp_path), lambda called: called("b.conf").write_text("ours"))
+    assert (folder, file) == (tmp_path / "a.d-2", tmp_path / "b-2.conf")
     # Nor what comes to be there meanwhile.
-    with pytest.raises(ToolInputError, match="there already"):
-        storage.place(str(tmp_path), lambda called: (called("c").touch(), (tmp_path / "c").write_text("theirs")))
-    assert (tmp_path / "c").read_text() == "theirs"
+    late, _ = storage.place(
+        str(tmp_path), lambda called: (called("c").write_text("ours"), (tmp_path / "c").write_text("theirs"))
+    )
+    assert (tmp_path / "c").read_text() == "theirs" and late == tmp_path / "c-2"
 
 
 @pytest.mark.parametrize("there", [True, False])
@@ -390,7 +407,7 @@ def test_an_error_about_a_temporary_one_does_not_say_where_it_is(storage):
         assert str(storage.root) not in str(caught.value)
 
 
-def test_a_kept_archive_that_has_gone_is_said_to_be(storage, tmp_path, clock):
+def test_a_kept_archive_that_has_gone_is_said_to_be(storage, tmp_path):
     saved = save(storage, dest_dir=str(tmp_path))
     assert storage.problem(saved) is None
     saved.path.write_bytes(b"shorter")
@@ -399,9 +416,6 @@ def test_a_kept_archive_that_has_gone_is_said_to_be(storage, tmp_path, clock):
     assert "not there" in storage.problem(saved)
     with pytest.raises(ToolInputError, match="cannot be read"), storage.opened(saved):
         pass
-    storage.sweep()
-    assert refs(storage) == {saved.ref}  # it may be on a disk that is not mounted
-    clock.now += 31 * 24 * HOUR
     storage.sweep()
     assert refs(storage) == set()
 
@@ -528,6 +542,80 @@ def test_a_kept_one_is_not_deleted(storage, tmp_path):
     with pytest.raises(ToolRefusalError, match="the user's to delete"):
         storage.delete(saved)
     assert saved.path.exists()
+
+
+def test_they_make_way_when_something_else_fills_the_disk(storage, clock, monkeypatch):
+    saved = []
+    for _ in range(3):
+        saved.append(save(storage, noise(230)))
+        clock.now += 1
+    storage.sweep()
+    assert len(refs(storage)) == 3
+    # Half of what there is room for is now less than two of them take.
+    monkeypatch.setattr(_storage, "LEAVE_FREE", 0)
+    free(monkeypatch, 0)
+    assert storage.sweep() == (saved[0].ref, saved[1].ref)
+    assert refs(storage) == {saved[2].ref} and files_in(storage) == [saved[2].path.name]
+
+
+def test_what_a_save_clears_out_first_is_said_too(storage, clock, monkeypatch, tmp_path):
+    first, second = save(storage, noise(230)), save(storage, noise(230))
+    monkeypatch.setattr(_storage, "LEAVE_FREE", 0)
+    free(monkeypatch, 0)
+    assert save(storage, b"x", str(tmp_path / "out")).made_room == (first.ref,)
+    assert refs(storage) >= {second.ref}
+
+
+def test_what_is_not_the_servers_is_deleted_from_its_folder(storage, tmp_path):
+    saved = save(storage)
+    (tmp_path / "theirs").mkdir()
+    (tmp_path / "theirs" / "kept").touch()
+    (storage.root / "files" / "notes.txt").touch()
+    (storage.root / "files" / "folder" / "in").mkdir(parents=True)
+    (storage.root / "files" / "link").symlink_to(tmp_path / "theirs")
+    # Another server may be saving these now.
+    arriving = ["f00000000.tar.zst", ".f00000000.tar.zst.abc_123.partial"]
+    for name in arriving:
+        (storage.root / "files" / name).touch()
+    storage.sweep()
+    assert files_in(storage) == sorted([saved.path.name, *arriving])
+    assert (tmp_path / "theirs" / "kept").exists()
+
+
+def test_a_folder_that_was_somebody_elses_is_not_taken_over(storage):
+    theirs = storage.root / "files" / "thesis.txt"
+    theirs.parent.mkdir(parents=True)
+    theirs.touch()
+    with pytest.raises(CapabilityError, match="not this server's. Set DOCKER_MCP_SERVER_FILES_DIR"):
+        save(storage)
+    storage.sweep()
+    assert theirs.exists()
+
+
+def test_what_is_in_a_folder_that_the_servers_was_made_a_link_to_is_left_alone(storage, tmp_path):
+    save(storage)
+    theirs = tmp_path / "theirs"
+    (storage.root / "files").rename(theirs)
+    (storage.root / "files").symlink_to(theirs)
+    (theirs / "thesis.txt").touch()
+    storage.sweep()
+    assert (theirs / "thesis.txt").exists()
+
+
+def test_a_reference_goes_once_the_kept_file_it_is_to_has_gone(storage, tmp_path, clock):
+    there, gone = (save(storage, dest_dir=str(tmp_path / name)) for name in ("there", "gone"))
+    away = save(storage, dest_dir=str(tmp_path / "disk"))
+    gone.path.unlink()
+    (tmp_path / "disk").rename(tmp_path / "not mounted")
+    storage.sweep()
+    assert refs(storage) == {there.ref, away.ref}
+    (tmp_path / "not mounted").rename(tmp_path / "disk")
+    with storage.opened(away):
+        pass
+    (tmp_path / "disk").rename(tmp_path / "not mounted")
+    clock.now += 31 * 24 * HOUR
+    storage.sweep()
+    assert refs(storage) == {there.ref}
 
 
 # --- several servers, and ones that die ---------------------------------------------------------------------

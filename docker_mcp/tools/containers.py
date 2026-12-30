@@ -1262,7 +1262,7 @@ def _commit(  # noqa: DOC101,DOC103,DOC201,DOC501,DOC503
 # --- files ---------------------------------------------------------------------------------------------
 
 _InIt = Annotated[str, Field(description="In the container")]
-_Overwrite = Annotated[bool, Field(description="Replace a file of the same name")]
+_Overwrite = Annotated[bool, Field(description="Replace a file of the same name, instead of adding a number")]
 
 
 class Uploaded(Result):  # noqa: DOC601,DOC603

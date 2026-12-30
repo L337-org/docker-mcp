@@ -19,6 +19,7 @@ Nothing here is redacted, as it is not on its way to a client.
 import contextlib
 import hashlib
 import io
+import itertools
 import json
 import logging
 import os
@@ -70,12 +71,14 @@ _ZSTD_LEVEL = 3
 MOST_SECONDS = 60 * 60
 # What is in the storage and in no index is a server's that died, once it is older than anything can take to save.
 _LEFT_BEHIND_SECONDS = 2 * MOST_SECONDS
-# A record of a kept file that is not there any more goes after this long; until then it may be on a disk not mounted.
+# A reference to a kept file whose folder is not there either goes after this long, as it may be on a disk not mounted.
 _FORGET_SECONDS = 30 * 24 * 60 * 60
 _LOCK_SECONDS = 30
 _READ = 1024 * 1024
 _VERSION = 1
 _REFERENCE = re.compile(r"f[0-9a-f]{8}")
+# What a server has in the storage, in the index or on its way there.
+_OURS = re.compile(r"f[0-9a-f]{8}\.tar\.zst|\.f[0-9a-f]{8}\.tar\.zst\.\w+\.partial")
 # What Windows allows in no file name, and Docker not in what it is told to mount, for `:`.
 _NOT_IN_A_NAME = re.compile(r'[\x00-\x1f<>:"/\\|?*]')
 # Of the 255 bytes most file systems allow, as what is being written has a longer name until it is done.
@@ -182,7 +185,10 @@ def _digest(handle: IO[bytes]) -> str:
 def _delete(path: Path) -> None:
     # Out of the index already, so one that cannot be deleted now goes with what is left behind.
     try:
-        path.unlink(missing_ok=True)
+        if path.is_dir() and not path.is_symlink():
+            shutil.rmtree(path)
+        else:
+            path.unlink(missing_ok=True)
     except OSError as exc:
         logger.warning("could not delete the temporary file %r, which is tried again later: %s", str(path), exc)
 
@@ -263,13 +269,6 @@ def refuse_to_fill(path: Path, size: int = 0) -> None:
         )
 
 
-def _refuse_taken(path: Path, overwrite: bool | None = None) -> None:
-    # `overwrite` is None for what never replaces anything, as a folder does not.
-    if os.path.lexists(path) and (not overwrite or path.is_dir()):
-        advice = "" if overwrite is None or path.is_dir() else ", or `overwrite` to replace it"
-        raise ToolInputError(f"{str(path)!r} is there already: give another `dest_dir`{advice}.")
-
-
 def _unwritable(path: Path, exc: OSError) -> CapabilityError:
     return CapabilityError(f"could not write to {str(path)!r}: {exc.strerror or exc}")
 
@@ -307,6 +306,12 @@ class Storage:
         if stat.S_IMODE(found.st_mode) & 0o077:
             self.root.chmod(0o700)
         self._files.mkdir(mode=0o700, exist_ok=True)
+        # What is not this server's is deleted from there, so it must not be a folder that was somebody's already.
+        if not self._index.exists() and any(not _OURS.fullmatch(path.name) for path in self._files.iterdir()):
+            raise CapabilityError(
+                f"{str(self._files)!r}, where stored files go, has files in it that are not this server's. Set "
+                f"{DIRECTORY_VAR} to another directory."
+            )
 
     @contextlib.contextmanager
     def _transaction(self) -> Generator[sqlite3.Connection]:
@@ -517,7 +522,7 @@ class Storage:
             origin: where it came from
             count: counts the files in it, or raises if it is not whole
             dest_dir: the folder to keep it in, or None for a temporary one
-            overwrite: whether to replace a file that is there
+            overwrite: whether to replace a file of the same name, which otherwise gives this one a number
 
         Returns:
             Stored: the archive
@@ -528,9 +533,8 @@ class Storage:
         try:
             ref, kept = self._new(), dest_dir is not None
             folder = self.folder(dest_dir) if dest_dir is not None else self._files
-            path = folder / (_archive_name(origin) if kept else f"{ref}.tar.zst")
-            _refuse_taken(path, overwrite)
-            self._ready()
+            path = folder / f"{'.' * kept}{ref}.tar{'' if kept else '.zst'}"
+            crowded = self._ready()
             found, sizes, counted = hashlib.sha256(), list[int](), list[int]()
             arriving = _arriving(chunks, sizes)
             with _made(folder):
@@ -544,6 +548,8 @@ class Storage:
                         count(handle if kept else cast(IO[bytes], Unpacked(handle, sum(sizes))))
                     ),
                 )
+                if kept:
+                    path = self._put(path, folder / _archive_name(origin), overwrite=overwrite)
             identity = _identity(path.stat())
         except LIBRARY_FAILURE_TYPES:
             raise  # some of these are `OSError` too, and are Docker's
@@ -553,7 +559,8 @@ class Storage:
             close_stream_quietly(chunks)
         now = self._clock()
         stored = Stored(ref, path, kept, origin, sum(sizes), takes, counted[0], now, now)
-        return self._committed(stored, found.hexdigest(), identity)
+        stored = self._committed(stored, found.hexdigest(), identity)
+        return replace(stored, made_room=(*crowded, *stored.made_room))
 
     def place[T](  # noqa: DOC503 - made by `_unwritable`
         self, dest_dir: str, make: Callable[[Callable[[str], Path]], T]
@@ -582,22 +589,47 @@ class Storage:
 
                 def called(name: str) -> Path:
                     places.append(folder / file_name(name))
-                    _refuse_taken(places[0])
                     return Path(making) / "made"
 
                 told = make(called)
-                _refuse_taken(places[0])
-                (Path(making) / "made").rename(places[0])
+                places[0] = self._put(Path(making) / "made", places[0])
         except OSError as exc:
             raise _unwritable(places[0] if places else folder, exc) from exc
         return places[0], told
 
-    def _ready(self) -> None:
+    def _put(self, made: Path, wanted: Path, *, overwrite: bool = False) -> Path:
+        """Put what was made where it is to be, under the first name that is free.
+
+        Args:
+            made: where it is now, in the same file system
+            wanted: where it is to be, which gets a number if something is there
+            overwrite: whether to replace a file there instead
+
+        Returns:
+            Path: where it is
+        """
+        base, extension = (wanted.name, "") if made.is_dir() else (wanted.stem, wanted.suffix)
+        numbered = (wanted.with_name(f"{base}-{number}{extension}") for number in itertools.count(2))
+        try:
+            # One server at a time, or two could find the same name free and one lose what it saved.
+            with self._transaction():
+                free = (
+                    path
+                    for path in itertools.chain([wanted], numbered)
+                    if not os.path.lexists(path) or (overwrite and not path.is_dir())
+                )
+                path = next(free)
+                os.replace(made, path)
+        finally:
+            _delete(made)  # which is not there if it was put in place
+        return path
+
+    def _ready(self) -> tuple[str, ...]:
         # Before anything is written, so that what cannot be entered in the index is not saved, least of all over
         # something else.
         with self._transaction():
             pass
-        self.sweep()
+        return self.sweep()
 
     def folder(self, dest_dir: str) -> Path:
         """A folder to put something in, refused before any time is spent on it if nothing could be put there.
@@ -677,18 +709,10 @@ class Storage:
         gone: list[Stored] = []
         with self._transaction() as index:
             if not stored.kept:
-                temporary = self._rows(index, "WHERE NOT kept ORDER BY used_at")
-                needed = sum(other.takes for other in temporary) + stored.takes
-                limit = self._most(needed)
-                for other in temporary:
-                    # The least recently used go first.
-                    if needed <= limit:
-                        break
-                    gone.append(other)
-                    needed -= other.takes
+                gone, needed, limit = self._too_many(index, stored.takes)
                 if needed > limit:
                     raise self._no_room("even with every other deleted, it would not fit in", limit)
-                index.executemany("DELETE FROM stored WHERE ref = ?", [(other.ref,) for other in gone])
+                _forget(index, [other.ref for other in gone])
             self._add(index, stored, sha256, identity)
         return gone
 
@@ -711,21 +735,68 @@ class Storage:
             index.execute("DELETE FROM stored WHERE ref = ?", (stored.ref,))
         _delete(stored.path)
 
-    def sweep(self) -> None:
-        """Delete the temporary files whose time is up, and what dead servers left."""
+    def sweep(self) -> tuple[str, ...]:
+        """Delete the temporary files whose time is up or that there is no more room for, and what is not this server's.
+
+        A reference to a kept file that somebody has deleted goes too.
+
+        Returns:
+            tuple: the references of those deleted for want of room
+        """
         if not self._index.exists():
-            return
+            return ()
         now = self._clock()
         with self._transaction() as index:
-            gone = [stored for stored in self._rows(index, "WHERE NOT kept") if self._is_due(stored)]
-            index.executemany("DELETE FROM stored WHERE ref = ?", [(stored.ref,) for stored in gone])
-            for stored in self._rows(index, "WHERE kept AND used_at < ?", now - _FORGET_SECONDS):
-                if not stored.path.exists():
-                    index.execute("DELETE FROM stored WHERE ref = ?", (stored.ref,))
+            kept = self._rows(index, "WHERE kept")
+        # Not while other servers wait, as a disk that is slow to answer may be one of theirs.
+        lost = [stored.ref for stored in kept if self._is_lost(stored, now)]
+        with self._transaction() as index:
+            due = [stored for stored in self._rows(index, "WHERE NOT kept") if self._is_due(stored)]
+            _forget(index, [*lost, *(stored.ref for stored in due)])
+            # The disk may have filled with something else since the last of them was saved.
+            crowded, _, _ = self._too_many(index)
+            _forget(index, [stored.ref for stored in crowded])
             known = {stored.path.name for stored in self._rows(index, "WHERE NOT kept")}
-            old = [path for path in self._files.iterdir() if path.name not in known and _is_old(path, now)]
-        for path in [*(stored.path for stored in gone), *old]:
+            others = [path for path in self._files.iterdir() if path.name not in known]
+        # Not through a link, which may have been made since to a folder that is somebody's.
+        linked = self._files.is_symlink()
+        strange = [path for path in others if not linked and not _OURS.fullmatch(path.name)]
+        if strange:
+            logger.warning("deleting what is not this server's from %r: %r", str(self._files), sorted(strange)[:20])
+        old = [path for path in others if _OURS.fullmatch(path.name) and _is_old(path, now)]
+        for path in [*(stored.path for stored in (*due, *crowded)), *old, *strange]:
             _delete(path)
+        return tuple(stored.ref for stored in crowded)
+
+    def _is_lost(self, stored: Stored, now: float) -> bool:
+        if os.path.lexists(stored.path):
+            return False
+        # Without the folder it was in, it may be on a disk that is not there for now.
+        return stored.path.parent.is_dir() or stored.used_at + _FORGET_SECONDS < now
+
+    def _too_many(self, index: sqlite3.Connection, arriving: int = 0) -> tuple[list[Stored], int, int]:
+        """The temporary files to delete to be within the limit, the least recently used first.
+
+        Args:
+            index: the index
+            arriving: the bytes that one about to be entered takes
+
+        Returns:
+            tuple: the files, the bytes the others and that one take, and the limit
+        """
+        temporary = self._rows(index, "WHERE NOT kept ORDER BY used_at")
+        left = sum(stored.takes for stored in temporary) + arriving
+        limit, gone = self._most(left), list[Stored]()
+        for stored in temporary:
+            if left <= limit:
+                break
+            gone.append(stored)
+            left -= stored.takes
+        return gone, left, limit
+
+
+def _forget(index: sqlite3.Connection, refs: list[str]) -> None:
+    index.executemany("DELETE FROM stored WHERE ref = ?", [(ref,) for ref in refs])
 
 
 def _called(stored: Stored) -> str:

@@ -154,7 +154,9 @@ def _expand(  # noqa: DOC101,DOC103,DOC201
 def _copy(  # noqa: DOC101,DOC103,DOC201
     file: FileName,
     dest_dir: Elsewhere,
-    overwrite: Annotated[bool, Field(description="Replace a file of the same name")] = False,
+    overwrite: Annotated[
+        bool, Field(description="Replace a file of the same name, instead of adding a number")
+    ] = False,
 ) -> Saved:
     """writes an archive itself in `dest_dir`, as a tar that is kept, such as before a temporary one expires."""
     kept = backend.file_copy(file, dest_dir, overwrite=overwrite)

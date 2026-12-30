@@ -33,6 +33,14 @@ Docker.  What a user can do with them is in the README, under "Files the server 
 - **The limit is on what is stored, compressed**, and is judged once a file's size is known.  While one is being saved
   the disk can hold up to that much more, so every write also stops before it leaves less than `LEAVE_FREE`.
 
+- **`Storage.sweep` keeps it in order**, at startup, every hour and before each save.  It deletes what is due, what there
+  is no more room for now that something else has filled the disk, and whatever in `files` no server put there, which
+  `_OURS` tells by its name.  So a `files` folder that holds anything else and has no index is refused, and not taken
+  over.  A reference to a kept file goes when the file has gone and its folder has not: without the folder it may be on
+  a disk that is not mounted for now.
+- **Nothing is refused for its name being taken.**  `_put` adds a number, and holds the index while it looks for one, so
+  two servers saving under one name each keep their own.
+
 ## Several servers, and one that dies
 
 Every server run by one user shares the folder, so each has to be right with another working at the same moment.

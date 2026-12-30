@@ -253,7 +253,8 @@ def file_expand(file: str, dest_dir: str, path: str | None = None) -> tuple[Stor
 
     Args:
         file: the archive's reference or path
-        dest_dir: the folder to put it in, under the name it has in the container, which nothing there may have
+        dest_dir: the folder to put it in, under the name it has in the container, and a number if
+            something there has that
         path: the only file or folder in it to write, or None for all of it
 
     Returns:
