@@ -41,8 +41,7 @@ class Kind(enum.Enum):
             A secure route always exists: `vars`, or `env` on `compose_run` and `compose_exec`.
         ENV_NAME: refused; the value of an `env` name the CLI's own environment cannot carry, which would
             go on the command line.  The refusal gives the two routes that set it inside the container.
-        ARCHIVE: archive bytes, never swapped back, since replacing text would change a member's size;
-            `container_archive_put` searches them for markers instead (see `disk.py`).
+        ARCHIVE: archive bytes, never swapped back, since replacing text would change a member's size.
     """
 
     SWAP = "swap"
@@ -116,6 +115,7 @@ ARGUMENTS: dict[str, Kind] = {
             "description",
             "descriptor_files",
             "dest",
+            "dest_dir",
             "dest_path",
             "dockercfg_path",
             "dockerfile",
@@ -188,7 +188,6 @@ ARGUMENTS: dict[str, Kind] = {
 }
 
 _TOOL_ARGUMENTS: dict[tuple[str, str], Kind] = {
-    ("container_archive_put", "data"): Kind.ARCHIVE,
     ("image_import", "data"): Kind.ARCHIVE,
     ("image_load", "data"): Kind.ARCHIVE,
     ("buildx_build", "labels"): Kind.IMAGE_LABEL,

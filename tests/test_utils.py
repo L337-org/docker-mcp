@@ -392,8 +392,10 @@ def test_assert_host_writable_allows_mapped_path_in_container(monkeypatch):
 def test_assert_host_writable_rejects_unmapped_path_in_container(monkeypatch):
     monkeypatch.setattr(_utils, "in_container", lambda: True)
     monkeypatch.setattr(_utils, "_host_backed", lambda path: False)
-    with pytest.raises(ToolInputError, match="bind-mounted in"):
+    with pytest.raises(ToolInputError, match="bind-mounted in") as refused:
         assert_host_writable("/scratch/img.tar")
+    # Only what reads a file can be given its contents instead.
+    assert "`data`" not in str(refused.value)
 
 
 def test_stream_to_file_guard_blocks_unmapped_write_in_container(monkeypatch, tmp_path):
@@ -425,7 +427,7 @@ def test_host_read_path_existing_file_allowed_in_container(monkeypatch, tmp_path
 def test_host_read_path_missing_unmapped_raises_in_container(monkeypatch, tmp_path):
     monkeypatch.setattr(_utils, "in_container", lambda: True)
     monkeypatch.setattr(_utils, "_host_backed", lambda path: False)
-    with pytest.raises(ToolInputError, match="no such path is visible"):
+    with pytest.raises(ToolInputError, match="no such path is visible.*`data`"):
         host_read_path(str(tmp_path / "missing.tar"))
 
 

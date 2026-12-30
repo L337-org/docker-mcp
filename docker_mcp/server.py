@@ -15,7 +15,7 @@ from mcp.server.mcpserver import MCPServer
 from mcp.types import CallToolRequestParams, ToolAnnotations
 
 import docker_mcp._hosts as _hosts
-from docker_mcp._actions import ALL_HOSTS, HOST, Tool, check_arguments, without_nulls
+from docker_mcp._actions import ALL_HOSTS, HOST, Tool, as_offered, check_arguments, without_nulls
 from docker_mcp._call import Route
 from docker_mcp._env import env_flag, read_env
 from docker_mcp._operations import OPERATIONS, Effect, changes_host
@@ -23,7 +23,6 @@ from docker_mcp._output import as_error, published
 from docker_mcp.backend._utils import package_version
 from docker_mcp.exceptions import ToolInputError
 from docker_mcp.redaction import settings as redaction_settings
-from docker_mcp.redaction import wire as redaction_wire
 
 
 class StrictArguments(Extension):
@@ -50,11 +49,13 @@ class StrictArguments(Extension):
         """
         record = _tool_registry.get(params.name)
         if record is not None and record.metadata is not None:
-            params.arguments = without_nulls(record.metadata.arg_model, params.arguments or {})
+            given = without_nulls(record.metadata.arg_model, params.arguments or {})
             # As the SDK is about to read them: some clients send a list as a string of JSON.
-            arguments = record.metadata.pre_parse_json(params.arguments)
+            arguments = as_offered(record.metadata.arg_model, record.metadata.pre_parse_json(given))
+            params.arguments = arguments
+            offered = [other.tool for other in _tool_registry.values() if other.registered]
             try:
-                check_arguments(record.tool, record.metadata.arg_model, arguments)
+                check_arguments(record.tool, record.metadata.arg_model, arguments, offered)
             except ToolInputError as exc:
                 return as_error(str(exc))
         return await call_next(ctx)
@@ -160,12 +161,9 @@ def _offers(operation: str) -> bool:
         operation: the operation
 
     Returns:
-        bool: False for one that destroys when nothing may, or that returns raw bytes, which cannot be redacted, when
-            every host is redacted
+        bool: False for one that destroys when nothing may
     """
-    if NO_DESTRUCTIVE and OPERATIONS[operation] is Effect.DESTRUCTIVE:
-        return False
-    return not (redaction_settings.enabled_globally() and operation in redaction_wire.BYTE_TOOLS)
+    return not (NO_DESTRUCTIVE and OPERATIONS[operation] is Effect.DESTRUCTIVE)
 
 
 def _domain_enabled(domain: str, disabled: frozenset[str]) -> bool:
@@ -192,7 +190,8 @@ def _domain_enabled(domain: str, disabled: frozenset[str]) -> bool:
 # A domain's line is emitted only when that domain has a *registered* tool, so DOCKER_MCP_SERVER_DISABLE
 # and the read-only switches never leave the router advertising a domain the client can't actually call.
 _DOMAIN_BLURBS: dict[str, str] = {
-    "containers": "what is running, logs, resource use, why one is failing; run, change and remove them",
+    "containers": "what is running, logs, files, resource use, why one fails; run, change and remove them",
+    "files": "saved archives: list, read, expand, keep",
     "images": "pull/push/build/tag/save/load/import, prune",
     "networks": "connect/disconnect",
     "volumes": "create/remove",
@@ -571,7 +570,7 @@ def _advertise(tool: Tool, domain: str) -> Any:
     call.__name__ = tool.name
     # What the SDK builds the input and output schemas from.
     setattr(call, "__signature__", tool.signature.replace(return_annotation=published(tool)))  # noqa: B010
-    mcp.tool(name=tool.name, description=tool.description, annotations=_annotations_for(tool))(call)
+    mcp.tool(name=tool.name, description=tool.described(DISABLED_DOMAINS), annotations=_annotations_for(tool))(call)
     registered = mcp._tool_manager.get_tool(tool.name)
     assert registered is not None  # noqa: S101 - the line above registered it
     _slim_schema(registered.parameters)

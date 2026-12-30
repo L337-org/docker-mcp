@@ -1,6 +1,7 @@
 """The `container` tool as a client calls it, on a Docker that answers from memory."""
 
 import itertools
+import tarfile
 from datetime import datetime
 from unittest.mock import MagicMock, patch
 
@@ -10,6 +11,7 @@ import pytest
 from docker_mcp import _rows
 from docker_mcp.exceptions import RedactionResetError
 from tests.conftest import docker_clients
+from tests.test_archives import DIR, tar
 
 HOSTS = "dev=ssh://dev, prod=ssh://prod"
 
@@ -17,6 +19,12 @@ HOSTS = "dev=ssh://dev, prod=ssh://prod"
 def wrote(stdout=b"", stderr=b""):
     """What `container.logs` does for a container that wrote these."""
     return lambda **asked: iter([stdout if asked["stdout"] else b"", stderr if asked["stderr"] else b""])
+
+
+# What Docker sends of every container's `/etc`.
+ETC = tar(("etc", *DIR), ("etc/app.conf", "level = debug\nport = 80\n"), ("etc/link", tarfile.SYMTYPE, "app.conf"))
+
+APP_CONF = tar(("app.conf", "level = debug\nport = 80\n"))
 
 
 def made(name, status="running", text="Up 5 minutes", **config):
@@ -33,13 +41,18 @@ def made(name, status="running", text="Up 5 minutes", **config):
     }
     entry = {"Id": full_id, "Names": [f"/{name}"], "Image": "app:1", "State": status, "Status": text}
     container = MagicMock(entry=entry, id=full_id)
-    container.name = name
+    type(container).name = property(lambda self: self.attrs["Name"].removeprefix("/"))
     container.commit.return_value.attrs = {"Id": "sha256:" + "b" * 64, "RepoTags": ["app:latest"]}
     container.attrs = document
     container.logs.side_effect = wrote(b"2026-01-02T03:04:05Z ready\n", b"2026-01-02T03:04:06Z Error: boom\n")
     container.stats.return_value = {"memory_stats": {"usage": 2048, "limit": 4096}}
     container.top.return_value = {"Titles": ["PID"], "Processes": [["1"]]}
     container.diff.return_value = [{"Kind": 1, "Path": "/new"}]
+    container.get_archive.side_effect = lambda path: (
+        iter([(APP_CONF if path.endswith("/app.conf") else ETC).getvalue()]),
+        {"linkTarget": ""},
+    )
+    container.export.side_effect = lambda: iter([ETC.getvalue()])
     return container
 
 
@@ -130,32 +143,21 @@ def names(found):
 # --- list ----------------------------------------------------------------------------------------
 
 
-def test_a_list_shows_what_runs_and_says_what_it_left_out(daemon, read):
+def test_a_list_shows_every_container_with_what_runs_first(daemon, read):
+    daemon.found = dict(reversed(daemon.found.items()))
     found = read("list")
-    assert names(found) == ["web", "db"]
-    assert (found["stopped_not_shown"], found["of_which_failed"]) == (3, ["job"])
-    assert found["containers"][0] == {
+    assert names(found)[:2] == ["db", "web"] and len(names(found)) == 5
+    assert "running" not in {row["state"] for row in found["containers"][2:]}
+    assert found["containers"][1] == {
         "name": "web",
         "id": "776562000000",
         "image": "app:1",
         "state": "running",
         "state_age": "5 minutes",
     }
+    # In the same order where the rows no longer say which run.
+    assert names(read("list", fields=["name"])) == names(found)
     daemon.containers.get.assert_not_called()
-
-
-def test_a_long_list_of_failures_is_cut_and_says_so(daemon, read):
-    daemon.found = {f"j{n}": made(f"j{n}", "exited", "Exited (1) 1 day ago") for n in range(23)}
-    failed = read("list")["of_which_failed"]
-    assert len(failed) == 21
-    assert failed[-2:] == ["j19", "and 3 more"]
-
-
-@pytest.mark.parametrize("arguments", [{"all": True}, {"state": "exited"}, {"filters": {"exited": 3}}])
-def test_asking_for_stopped_containers_leaves_none_out(daemon, read, arguments):
-    found = read("list", **arguments)
-    assert len(found["containers"]) == 5
-    assert "stopped_not_shown" not in found
 
 
 def test_an_empty_list_is_still_a_list(daemon, read):
@@ -163,10 +165,8 @@ def test_an_empty_list_is_still_a_list(daemon, read):
     assert read("list") == {"containers": []}
 
 
-@pytest.mark.parametrize(("parameter", "key"), [("created_after", "since"), ("created_before", "before")])
-def test_two_containers_to_list_from_are_refused_and_one_given_twice_is_not(daemon, read, refused, parameter, key):
-    assert f"`{parameter}` and `{key}`" in refused("list", **{parameter: "web", "filters": {key: "db"}})
-    read("list", **{parameter: "web", "filters": {key: "web"}})
+def test_two_containers_to_list_from_are_refused(refused):
+    assert "`since` in `filters` takes one value" in refused("list", filters={"since": ["web", "db"]})
 
 
 def test_a_regular_expression_that_never_ends_is_stopped(daemon, read, refused, monkeypatch):
@@ -183,12 +183,10 @@ def test_every_way_to_choose_reaches_docker_as_its_filter(daemon, read):
         label="team",
         project="shop",
         state=["exited", "dead"],
-        created_after="a",
-        created_before="b",
-        filters={"label": "x=1", "network": ["n"], "is-task": True},
+        filters={"label": "x=1", "network": ["n"], "is-task": True, "since": "a", "before": "b"},
     )
     assert daemon.containers.list.call_args.kwargs["filters"] == {
-        "name": [r"w\.b"],
+        "name": [r"(?i)w\.b"],
         "label": ["x=1", "team", "com.docker.compose.project=shop"],
         "status": ["exited", "dead"],
         "since": ["a"],
@@ -216,7 +214,7 @@ def test_fields_in_a_row_cost_nothing_and_others_an_inspect_each(daemon, read):
     found = read("list", fields=["mounts", "State.Status"])
     assert found["containers"][1]["mounts"] == ["/srv:/s:rw"]
     assert found["containers"][1]["raw"] == {"State.Status": "running"}
-    assert daemon.containers.get.call_count == 2
+    assert daemon.containers.get.call_count == 5
 
 
 def test_a_container_removed_while_it_is_listed_does_not_lose_the_rest(daemon, read):
@@ -224,22 +222,22 @@ def test_a_container_removed_while_it_is_listed_does_not_lose_the_rest(daemon, r
     daemon.containers.list.side_effect = lambda **_: listing
     del daemon.found["db"]
     found = read("list", fields=["mounts"])
-    assert names(found) == ["web"]
+    assert names(found) == ["web", "job", "done", "new"]
     assert found["unavailable"] == {"db": "removed while it was being read"}
 
 
 def test_rows_can_be_searched_and_paged(daemon, read):
-    found = read("list", all=True, match="^(web|job)$", regex=True)
+    found = read("list", match="^(web|job)$", regex=True)
     assert (found["searched"], found["matched"], names(found)) == (5, 0, [])
-    assert names(read("list", all=True, match="^W.B", regex=True)) == ["web"]
-    found = read("list", all=True, match="JOB")
+    assert names(read("list", match="^W.B", regex=True)) == ["web"]
+    found = read("list", match="JOB")
     assert (found["matched"], names(found)) == (1, ["job"])
     daemon.containers.list.reset_mock()
-    first = read("list", all=True, limit=2)
+    first = read("list", limit=2)
     assert (names(first), first["total"]) == (["web", "db"], 5)
-    second = read("list", all=True, limit=2, cursor=first["next_cursor"])
+    second = read("list", limit=2, cursor=first["next_cursor"])
     assert names(second) == ["job", "done"]
-    last = read("list", all=True, limit=2, cursor=second["next_cursor"])
+    last = read("list", limit=2, cursor=second["next_cursor"])
     assert names(last) == ["new"]
     assert "next_cursor" not in last
     daemon.containers.list.assert_called_once()
@@ -252,12 +250,27 @@ def test_a_search_that_is_not_a_regular_expression_is_refused(daemon, refused):
 
 
 def test_a_cursor_is_refused_for_another_call(daemon, read, refused):
-    cursor = read("list", all=True, limit=2)["next_cursor"]
-    assert "different arguments" in refused("list", all=True, limit=3, cursor=cursor)
+    cursor = read("list", limit=2)["next_cursor"]
+    assert "different arguments" in refused("list", limit=3, cursor=cursor)
     assert "not one this server issued" in refused("list", cursor="nonsense")
 
 
 # --- one container -------------------------------------------------------------------------------
+
+
+def test_inspect_names_the_usual_settings_that_are_not_set(daemon, read):
+    rest = "Any other setting but a MAC address is also the default, of Docker or of the image."
+    document = daemon.found["web"].attrs
+    document["Config"] |= {"Env": [], "Entrypoint": None}
+    document |= {"Mounts": [], "HostConfig": {}, "NetworkSettings": {}}
+    told = read("inspect", container="web")["not_shown"]
+    assert told == f"Not set: environment, mounts, ports, entrypoint, restart policy.  {rest}"
+    document["Config"] |= {"Env": ["LEVEL=debug"], "Entrypoint": ["/start"]}
+    assert read("inspect", container="web")["not_shown"] == f"Not set: mounts, ports, restart policy.  {rest}"
+    document["Mounts"] = [{"Type": "bind", "Source": "/srv", "Destination": "/data", "RW": True}]
+    document["HostConfig"] = {"RestartPolicy": {"Name": "always"}}
+    document["NetworkSettings"] = {"Ports": {"80/tcp": [{"HostIp": "127.0.0.1", "HostPort": "8080"}]}}
+    assert read("inspect", container="web")["not_shown"] == rest.replace("also ", "")
 
 
 def test_inspect_gives_the_summary_some_fields_or_the_document(daemon, read):
@@ -280,7 +293,7 @@ def test_inspect_gives_the_summary_some_fields_or_the_document(daemon, read):
 def test_a_missing_container_says_how_to_find_one(daemon, refused):
     message = refused("inspect", container="nope")
     assert "`container` inspect of 'nope' failed: 404 Client Error: Not Found" in message
-    assert message.endswith('Use action "list" with `all` for the containers there are.')
+    assert message.endswith('Use action "list" for the containers there are.')
     assert "http" not in message
 
 
@@ -332,10 +345,10 @@ def test_a_search_that_finds_nothing_gives_what_looks_like_an_error(daemon, read
 def test_networks_are_left_out_only_where_a_list_has_none_to_show(daemon, read):
     for container in daemon.found.values():
         container.entry["NetworkSettings"] = {"Networks": {"shop": {"IPAddress": ""}}}
-    rows = {row["name"]: row.get("networks") for row in read("list", all=True)["containers"]}
+    rows = {row["name"]: row.get("networks") for row in read("list")["containers"]}
     # One that runs with no address, as on the host's network, is told from one that is stopped.
     assert (rows["web"], rows["job"]) == ({"shop": "no address"}, None)
-    asked = read("list", all=True, name="job", fields=["networks"])["containers"]
+    asked = read("list", name="job", fields=["networks"])["containers"]
     assert {row["name"]: row["networks"] for row in asked}["job"] == {"shop": "no address"}
 
 
@@ -426,7 +439,7 @@ def test_a_list_gives_the_status_of_each_from_one_read_of_the_events(daemon, rea
     for name, code in (("job", 3), ("done", 0)):
         daemon.found[name].attrs["State"] |= {"ExitCode": code, "StartedAt": "2026-01-02T03:04:05Z"}
     with patch("docker_mcp.backend.containers.system_events", return_value=events) as asked:
-        rows = read("list", all=True, fields=["Status"])["containers"]
+        rows = read("list", fields=["Status"])["containers"]
     found = {row["name"]: row["status"] for row in rows}
     assert found["job"] == "Failed with exit code 3."
     assert found["done"] == "Finished with exit code 0."
@@ -515,9 +528,9 @@ def test_a_part_that_cannot_be_read_does_not_lose_the_others(daemon, read):
 
 def test_list_takes_part_of_a_name_or_of_several(daemon, read):
     read("list", name=["web", "a.b"])
-    assert daemon.containers.list.call_args.kwargs["filters"]["name"] == ["web", r"a\.b"]
+    assert daemon.containers.list.call_args.kwargs["filters"]["name"] == ["(?i)web", r"(?i)a\.b"]
     read("list", name="web")
-    assert daemon.containers.list.call_args.kwargs["filters"]["name"] == ["web"]
+    assert daemon.containers.list.call_args.kwargs["filters"]["name"] == ["(?i)web"]
 
 
 def test_inspect_gives_every_setting_that_is_not_the_default(daemon, read):
@@ -548,7 +561,7 @@ def test_inspect_gives_every_setting_that_is_not_the_default(daemon, read):
     assert read("inspect", container="web")["container"]["other_settings"] == {"Hostname": "theirs"}
 
 
-@pytest.mark.parametrize("call", [("diagnose", {"container": "job"}), ("list", {"all": True, "fields": ["status"]})])
+@pytest.mark.parametrize("call", [("diagnose", {"container": "job"}), ("list", {"fields": ["status"]})])
 def test_an_end_docker_has_not_told_of_yet_is_asked_for_again(daemon, read, call):
     job = daemon.found["job"]
     ran = {"StartedAt": "2026-01-02T03:59:58Z", "FinishedAt": "2026-01-02T03:59:59.9Z"}
@@ -600,7 +613,7 @@ def test_a_diagnosis_uses_what_it_read_of_the_log_and_of_the_memory(daemon, read
 
 def test_a_list_is_refused_whole_when_its_events_cannot_be_redacted(daemon, refused):
     with patch("docker_mcp.backend.containers.system_events", side_effect=RedactionResetError("start again")):
-        assert "start again" in refused("list", all=True, fields=["status"])
+        assert "start again" in refused("list", fields=["status"])
 
 
 @pytest.mark.parametrize("failure", [KeyError("Id"), RedactionResetError("start again")])
@@ -658,11 +671,12 @@ def test_a_list_of_several_hosts_is_one_list_with_each_row_tagged(daemons, read)
         ("dev", "web"),
         ("prod", "web"),
         ("prod", "api"),
+        ("prod", "old"),
     ]
-    assert (found["stopped_not_shown"], found["of_which_failed"]) == (1, ["prod: old"])
     assert "host" not in found
+    # What runs on any host comes before what has stopped on another.
     daemons["dev"].found["old"] = daemons["prod"].found["old"]
-    assert read("list", host="*")["stopped_not_shown"] == 2
+    assert [row["name"] for row in read("list", host="*")["containers"]] == ["web", "web", "api", "old", "old"]
     # Whose host each row came from is not part of what is searched.
     assert read("list", host="*", match="prod")["matched"] == 0
 
@@ -690,11 +704,12 @@ def test_a_joined_list_is_paged_across_the_hosts(daemons, read):
     assert [(row["host"], row["name"]) for row in second["containers"]] == [("dev", "web")]
 
 
-@pytest.mark.parametrize("action", ["inspect", "logs", "stats", "top", "diff", "diagnose"])
+@pytest.mark.parametrize("action", ["inspect", "logs", "stats", "top", "contents", "diff", "diagnose"])
 def test_every_other_action_gives_each_host_apart_and_names_one_without_the_container(daemons, read, action):
-    found = read(action, container="web", host="*")
+    path = {"path": "/etc"} if action == "contents" else {}
+    found = read(action, container="web", host="*", **path)
     assert [result["host"] for result in found["results"]] == ["dev", "prod"]
-    found = read(action, container="api", host="*")
+    found = read(action, container="api", host="*", **path)
     assert [result["host"] for result in found["results"]] == ["prod"]
     assert "Not Found" in found["unavailable"]["dev"]
 

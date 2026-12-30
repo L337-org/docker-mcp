@@ -145,7 +145,10 @@ Look here before writing a helper in a tool.  What two tools need goes in one of
 
 - An empty value is dropped at any depth, except inside `raw`, which is Docker's.  Zero and `false` are answers
   and stay, and so does an empty list at the top, which says there are none.
-- What a tool leaves out, it says: `stopped_not_shown`, `earlier_lines`.  A part that could not be read goes in
+- A word that is one of a choice is taken in any case, as are the names of fields and filters.  Never add one that is
+  refused, or finds nothing, for its case alone.  The name of one object is left as given, since Docker can have both
+  `web` and `Web`, and so is what chooses the objects to remove.
+- What a tool leaves out, it says: `not_shown`, `earlier_lines`.  A part that could not be read goes in
   `unavailable`, with the reason, rather than failing the rest.  `docker_mcp/_together.py` runs such parts
   together, and limits how many calls one host gets at a time.
 - Rows from several hosts make one list, unless they are about one named object or in time order; then each host's

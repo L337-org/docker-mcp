@@ -537,19 +537,6 @@ def ended_with_its_own_code(document: dict[str, Any]) -> bool:
     return code not in (0, _KILLED, 128 + _stop_signal(document))
 
 
-def last_signalled(events: list[dict[str, Any]]) -> datetime | None:
-    """When a container was last sent a signal, by the clock its log lines have too.
-
-    Args:
-        events: Docker's events for it
-
-    Returns:
-        datetime or None: when, or None when no event says so
-    """
-    sent = [each for each in history({}, events, []) if each.signal is not None]
-    return datetime.fromtimestamp(sent[-1].at, UTC) if sent else None
-
-
 def before_it_started_again(happened: list[Happening] | None) -> str:
     """How the run that a restart ended did so, for the `status` it gives.
 

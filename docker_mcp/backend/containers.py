@@ -7,10 +7,12 @@ Their lifecycle, and reaching inside a running one for logs, execution, stats an
 
 import contextlib
 import math
+import posixpath
 import re
 import threading
 import time
 from collections.abc import Callable, Iterable
+from dataclasses import replace
 from datetime import datetime
 from typing import Any, Literal, NotRequired, TypedDict, cast
 
@@ -18,25 +20,29 @@ import docker.errors
 import requests.exceptions
 import urllib3.exceptions
 from docker.models.containers import Container
-from docker.utils import parse_bytes
+from docker.types import Mount
+from docker.utils import convert_volume_binds, parse_bytes
 
+from docker_mcp import _hosts
 from docker_mcp._failures import ANTICIPATED, reason
 from docker_mcp._words import moment
+from docker_mcp.backend import _uploads, files
+from docker_mcp.backend._archives import Member, Text, TimeUpError, contents_arriving, is_contents, text_arriving
 from docker_mcp.backend._labels import with_provenance
 from docker_mcp.backend._log_lines import LogReading, Stream, arrived_lines, read_lines, to_ask_for
 from docker_mcp.backend._record import Done, done_to, note, recorded
+from docker_mcp.backend._storage import Stored
 from docker_mcp.backend._utils import (
     MAX_PAYLOAD_BYTES,
     as_byte_chunks,
     close_stream_quietly,
     drop_none,
     join_bounded,
-    open_host_read_file,
-    stream_to_file,
 )
 from docker_mcp.backend.system import _event_time, _get_client, guard_not_self, system_events
-from docker_mcp.exceptions import StateUnreadError, ToolInputError
-from docker_mcp.redaction.wire import redact_arrival
+from docker_mcp.exceptions import RemoteFailureError, StateUnreadError, ToolInputError
+from docker_mcp.redaction import settings
+from docker_mcp.redaction.wire import redact_arrival, refuse_markers
 
 # --- reading containers -------------------------------------------------------------------------------
 #
@@ -351,7 +357,62 @@ class Created(TypedDict):
 _NO_SUCH_OPTION = "`extra_kwargs` has an option docker-py does not: {}"
 
 
-def container_create(
+# A host's folder or file, and where in the container.  Not a Windows pipe, which starts with two slashes.
+_FROM_THE_HOST = re.compile(
+    r"(?P<source>/(?!/)[^:]*|[A-Za-z]:[\\/][^:]*):(?P<target>/[^:]*|[A-Za-z]:[\\/][^:]*)(?::(?P<how>[^:]*))?"
+)
+_PROPAGATIONS = {"private", "rprivate", "shared", "rshared", "slave", "rslave"}
+_CONSISTENCIES = {"consistent", "cached", "delegated"}
+_NOT_THERE = "bind source path does not exist"
+
+
+def _as_mount(volume: str) -> Mount | None:
+    """A host's folder as a mount, which Docker refuses if it is not there; as a volume it makes an empty one.
+
+    Args:
+        volume: it as `docker run --volume` takes it
+
+    Returns:
+        Mount or None: the mount, or None for what is not one or cannot be: only a volume can be relabelled for SELinux
+    """
+    if not (found := _FROM_THE_HOST.fullmatch(volume)):
+        return None
+    how = set(filter(None, (found["how"] or "").split(",")))
+    propagation, consistency = how & _PROPAGATIONS, how & _CONSISTENCIES
+    access = how - propagation - consistency
+    if not access <= {"ro", "rw"} or max(map(len, (propagation, consistency, access))) > 1:
+        return None
+    return Mount(
+        found["target"],
+        found["source"],
+        type="bind",
+        read_only=access == {"ro"},
+        propagation=next(iter(propagation), None),
+        # One of `_CONSISTENCIES`, which the type checker cannot tell.
+        consistency=cast(Any, next(iter(consistency), None)),
+    )
+
+
+def _mounting(options: dict[str, Any]) -> list[Mount]:
+    """Turn the volumes among the options that are a host's folders into mounts.
+
+    Args:
+        options: docker-py's, which this changes
+
+    Returns:
+        list: those mounts
+    """
+    volumes = convert_volume_binds(options.pop("volumes", None) or [])
+    made = {volume: _as_mount(volume) for volume in volumes}
+    mounts = [mount for mount in made.values() if mount]
+    if others := [volume for volume, mount in made.items() if not mount]:
+        options["volumes"] = others
+    if mounts:
+        options["mounts"] = [*(options.get("mounts") or ()), *mounts]
+    return mounts
+
+
+def container_create(  # noqa: DOC503 - Docker's own error is raised again as it is
     image: str,
     command: str | list[str] | None = None,
     extra_kwargs: dict[str, Any] | None = None,
@@ -371,9 +432,10 @@ def container_create(
         Created: it, and what Docker warned of
 
     Raises:
-        ToolInputError: docker-py has no such option
+        ToolInputError: docker-py has no such option, or the host no such folder to mount
     """
     options = dict(extra_kwargs or {})
+    mounts = _mounting(options)
     options |= drop_none(labels=with_provenance(options.get("labels"), created_by))
     client = _get_client(host)
     warnings: list[str] = []
@@ -388,6 +450,17 @@ def container_create(
             container = containers.create(image, command, **options)
     except TypeError as exc:
         raise ToolInputError(_NO_SUCH_OPTION.format(exc)) from exc
+    except docker.errors.APIError as exc:
+        said = str(exc.explanation)
+        if _NOT_THERE not in said:
+            raise
+        # Docker Desktop puts a folder of its own before the path.
+        sources = [mount["Source"] for mount in mounts if said.endswith(mount["Source"])]
+        source = max(sources, key=len, default=said.rpartition(": ")[2])
+        raise ToolInputError(
+            f"{source!r} is not there on the Docker host, so it cannot be mounted. Nothing was made. Correct the "
+            "path, or make the folder first."
+        ) from exc
     note(cast(str, container.id), "create", began)
     return {"document": redact_arrival(container.attrs, host), "warnings": redact_arrival(warnings, host)}
 
@@ -832,7 +905,7 @@ def container_exec(  # noqa: DOC503
     return {
         **arrived_lines(chunks, host),
         "id": container.id or "",
-        "name": container.name or "",
+        "name": redact_arrival(container.name or "", host),
         "exit_code": exit_code,
         "cut": state["cut"],
     }
@@ -1021,106 +1094,228 @@ def _wait_container(
         time.sleep(min(poll_interval, remaining))
 
 
-def container_export(  # noqa: DOC101,DOC103
-    id_or_name: str,
-    dest_path: str,
-    overwrite: bool = False,
-    host: str | None = None,
-) -> dict:
-    """
-    Export a container's filesystem as a tar archive written to a file on the server host.
+# What the Engine says of a path that is not in a container, whose error is otherwise the one for no such container.
+_NO_SUCH_PATH = "Could not find the file"
 
-    The tar is a flat filesystem snapshot with no image metadata or layers - use `image_save` for
-    an archive that `image_load` can restore, and `container_archive_get` for a single file or
-    directory. The archive streams straight to disk (no byte cap), so it handles large containers -
-    the file is written by the server's user, `~` is expanded, and an existing file is refused
-    unless `overwrite=True`.
+
+def container_export(
+    id_or_name: str, dest_dir: str | None = None, overwrite: bool = False, host: str | None = None
+) -> Stored:
+    """Save a container's whole file system as an archive, without its volumes or the image's own metadata.
 
     Args:
-        dest_path: Destination path on the server host
-        overwrite: Replace dest_path if it already exists
+        id_or_name: the container
+        dest_dir: the folder to keep it in, or None for a temporary one
+        overwrite: whether to replace a file that is there
+        host: the host label to target, or None for the default
 
     Returns:
-        dict: {"path": <resolved path>, "bytes_written": int}
+        Stored: the archive
     """
     container = _get_client(host).containers.get(id_or_name)
-    path, written = stream_to_file(cast(Iterable[bytes], container.export()), dest_path, overwrite=overwrite)
-    return {"path": str(path), "bytes_written": written}
+    chunks = cast(Iterable[bytes], container.export())
+    return files.save(chunks, cast(str, container.name), None, dest_dir, overwrite=overwrite, host=host)
 
 
-def container_archive_get(  # noqa: DOC101,DOC103
-    id_or_name: str, path: str, max_bytes: int = MAX_PAYLOAD_BYTES, host: str | None = None
-) -> dict:
-    """
-    Retrieve a file or directory from a container as a tar archive, returned in band.
+class Downloaded(TypedDict):  # noqa: DOC601,DOC603
+    """A path saved out of a container; `link` is what was saved instead, when it is a link."""
 
-    In-band bytes are capped (default 32 MiB) because MCP base64-encodes them;
-    `container_archive_get_to_file` streams to a host path instead.
+    stored: Stored
+    link: NotRequired[str]
+
+
+def _archive_of(  # noqa: DOC503 - another `NotFound` is raised again as it is
+    container: Any, path: str
+) -> tuple[Iterable[bytes], str | None]:
+    """A file or folder of a container as Docker sends it, and for a link, what it leads to.
 
     Args:
-        path: Path inside the container
-        max_bytes: Abort with ToolInputError if the archive exceeds this many bytes (defaults to 32 MiB)
+        container: the container, running or not
+        path: the path in it
 
     Returns:
-        dict: Mapping with archive (bytes) and stat (dict) keys
+        tuple: the archive, and where a link led, not redacted, or None for what is not one
+
+    Raises:
+        ToolInputError: there is no such path in it, or only where Docker does not see what the container does
     """
-    container = _get_client(host).containers.get(id_or_name)
-    stream, stat = container.get_archive(path)
-    return {"archive": join_bounded(stream, max_bytes, f"archive of {id_or_name}:{path}"), "stat": stat}
+    mounts, link = _uploads.Mounts(container.attrs), None
+    try:
+        _refuse_hidden(mounts, path)
+        chunks, about = container.get_archive(path)
+        # Docker sends a link by itself, and says what it leads to once every link on the way is followed.
+        link = (about or {}).get("linkTarget") or None
+        if link:
+            close_stream_quietly(chunks)
+            _refuse_hidden(mounts, link)
+            chunks, _ = container.get_archive(link)
+    except docker.errors.NotFound as exc:
+        if _NO_SUCH_PATH not in str(exc):
+            raise
+        raise ToolInputError(f"{path!r} could not be found in the container.") from exc
+    return chunks, link
 
 
-def container_archive_get_to_file(  # noqa: DOC101,DOC103
-    id_or_name: str, path: str, dest_path: str, overwrite: bool = False, host: str | None = None
-) -> dict:
-    """
-    Retrieve a file or directory from a container as a tar archive written to a file on the server host.
+def _refuse_hidden(mounts: _uploads.Mounts, path: str) -> None:
+    if where := mounts.hides(path):
+        raise ToolInputError(
+            f"{path!r} is in {where!r}, which the container has in memory, where Docker cannot read: `exec` can read "
+            "it while the container runs."
+        )
 
-    File-writing variant of `container_archive_get` - prefer it for anything large, since in-band
-    bytes are base64-encoded by MCP. For the whole filesystem use `container_export`. Streams
-    straight to disk (no in-band byte cap). The file is written by the server's user; `~` is
-    expanded and an existing file is refused unless `overwrite=True`.
+
+# The longest that reading something of a container may take.  Until it ends Docker keeps every other call about that
+# container waiting, a stop among them, and Docker Desktop does so until it has read it all, even once this gives up.
+_READ_SECONDS = 10
+
+
+def container_contents(id_or_name: str, path: str, host: str | None = None) -> list[Member]:
+    """What is in a folder of a container.  Nothing is saved.
 
     Args:
-        path: Path inside the container
-        dest_path: Destination path on the server host for the tarball
-        overwrite: Replace dest_path if it already exists
+        id_or_name: the container, running or not
+        path: the folder, or a file
+        host: the host label to target, or None for the default
 
     Returns:
-        dict: {"path": <resolved path>, "bytes_written": int, "stat": dict}
+        list: each thing in it, at any depth, by its path in the container, without the folder itself
+
+    Raises:
+        ToolInputError: there is no such path in it, or too much in it to read in the time there is
     """
     container = _get_client(host).containers.get(id_or_name)
-    stream, stat = container.get_archive(path)
-    written_path, written = stream_to_file(stream, dest_path, overwrite=overwrite)
-    return {"path": str(written_path), "bytes_written": written, "stat": stat}
+    chunks, link = _archive_of(container, path)
+    top = posixpath.normpath(f"/{(link or path).lstrip('/')}")
+    above = top if is_contents(link or path) else posixpath.dirname(top)
+    try:
+        found = contents_arriving(chunks, time.monotonic() + _READ_SECONDS)
+    except TimeUpError as exc:
+        raise ToolInputError(
+            f"there is too much in {path!r} to list in {_READ_SECONDS} seconds, as Docker sends what is in the files "
+            "too. Ask for a folder in it."
+        ) from exc
+    finally:
+        close_stream_quietly(chunks)
+    listed = [replace(each, path=posixpath.normpath(posixpath.join(above, each.path))) for each in found]
+    listed = [each for each in listed if each.path != top or each.kind != "folder"]
+    names = redact_arrival([[each.path, each.link] for each in listed], host)
+    return [replace(each, path=path, link=link) for each, (path, link) in zip(listed, names, strict=True)]
 
 
-def container_archive_put(  # noqa: DOC101,DOC103,DOC501,DOC503
+def container_read(id_or_name: str, path: str, host: str | None = None) -> tuple[Text, list[str]]:
+    """The text of a file in a container, redacted.  Nothing is saved.
+
+    Args:
+        id_or_name: the container, running or not
+        path: the file; for a link, what it leads to is read
+        host: the host label to target, or None for the default
+
+    Returns:
+        tuple: what was read, and its lines, which are none for a file that is not text
+
+    Raises:
+        RemoteFailureError: it did not arrive in time
+    """
+    container = _get_client(host).containers.get(id_or_name)
+    chunks, link = _archive_of(container, path)
+    try:
+        found = text_arriving(chunks, time.monotonic() + _READ_SECONDS, redact_arrival(link or path, host))
+    except TimeUpError as exc:
+        raise RemoteFailureError(f"{path!r} did not arrive in {_READ_SECONDS} seconds.") from exc
+    finally:
+        close_stream_quietly(chunks)
+    label = _hosts.resolve(host).label
+    return found, files.lines_of(found, label if settings.host_redacted(label) else None)
+
+
+def container_download(
     id_or_name: str,
     path: str,
-    data: bytes | None = None,
-    from_file: str | None = None,
+    dest_dir: str | None = None,
+    overwrite: bool = False,
     host: str | None = None,
-) -> bool:
-    """
-    Upload a tar archive to a path inside a container, from in-band bytes or a file on the server host.
-
-    Inverse of `container_archive_get`: the archive is extracted at `path` inside the container.
-    Pass exactly one of `data` (tar bytes in band) or `from_file` (a path on the server host, streamed
-    straight to the daemon - preferred for large archives, since in-band bytes are base64-encoded by
-    MCP). `from_file` is read by the server's user; `~` is expanded.
+) -> Downloaded:
+    """Save a file or folder of a container as an archive.
 
     Args:
-        path: Destination path inside the container (must already exist)
-        data: Tar archive bytes; exactly one of data/from_file
-        from_file: Path on the server host to the tar archive to upload; exactly one of data/from_file
+        id_or_name: the container, running or not
+        path: the path in it
+        dest_dir: the folder to keep the archive in, or None for a temporary one
+        overwrite: whether to replace a file that is there
+        host: the host label to target, or None for the default
 
     Returns:
-        bool: True if the upload succeeded
+        Downloaded: the archive; for a path that is a link, of what it leads to
     """
-    if (data is None) == (from_file is None):
-        raise ToolInputError("Pass exactly one of `data` (in-band tar bytes) or `from_file` (a server-host path).")
     container = _get_client(host).containers.get(id_or_name)
-    if data is not None:
-        return container.put_archive(path, data)
-    with open_host_read_file(cast(str, from_file)) as handle:
-        return container.put_archive(path, handle)
+    chunks, link = _archive_of(container, path)
+    stored = files.save(chunks, cast(str, container.name), link or path, dest_dir, overwrite=overwrite, host=host)
+    return {"stored": stored, "link": redact_arrival(link, host)} if link else {"stored": stored}
+
+
+class Uploaded(TypedDict):  # noqa: DOC601,DOC603
+    """What was copied into a container.
+
+    `files`, `paths` and `replaced` are absent where they could not be told, as for a compressed archive; `differing`
+    is what is not there as it was sent, and `unchecked` why that could not be told.
+    """
+
+    name: str
+    size: int
+    files: NotRequired[int]
+    paths: NotRequired[list[str]]
+    replaced: NotRequired[list[str]]
+    differing: NotRequired[list[str]]
+    unchecked: NotRequired[str]
+
+
+def container_upload(  # noqa: DOC503 - another `NotFound` is raised again as it is
+    id_or_name: str, path: str, file: str, host: str | None = None
+) -> Uploaded:
+    """Copy an archive's files into a container.
+
+    Args:
+        id_or_name: the container, running or not
+        path: a folder in it, to put them in
+        file: the archive: a reference to one this server saved, or the path of a tar on its machine
+        host: the host label to target, or None for the default
+
+    Returns:
+        Uploaded: how much was copied, what it replaced, and whether it is there as it was sent
+
+    Raises:
+        ToolInputError: there is no such archive, or no such folder in the container that it would see the files in
+    """
+    container = _get_client(host).containers.get(id_or_name)
+    with files.to_send(file) as sending:
+        refuse_markers("container_upload", sending.archive, sending.called, host)
+        check = None if sending.files is None else _uploads.Check(container, path, sending.archive)
+        if check and check.hidden_by:
+            raise ToolInputError(
+                f"{path!r} is in {check.hidden_by!r}, which the container has in memory, where Docker cannot copy: "
+                "nothing in it would see the files. Nothing was copied. Copy them to another folder, and `exec` can "
+                "move them once it runs."
+            )
+        try:
+            container.put_archive(path, sending.archive)
+        except docker.errors.NotFound as exc:
+            if _NO_SUCH_PATH not in str(exc):
+                raise
+            raise ToolInputError(
+                f"{path!r} is not in the container, and must be a folder there already: `exec` can make it. Nothing "
+                "was copied."
+            ) from exc
+    found: Uploaded = {"name": redact_arrival(cast(str, container.name), host), "size": sending.size}
+    if check is None:
+        return {**found, "unchecked": "it is compressed, which only Docker reads"}
+    if sending.files is not None:
+        found["files"] = sending.files
+    if check.paths:
+        found["paths"] = redact_arrival(check.paths, host)
+    if check.replaced is not None:
+        found["replaced"] = redact_arrival(check.replaced, host)
+    try:
+        found["differing"] = redact_arrival(check.differing(), host)
+    except _uploads.NotCheckedError as exc:
+        found["unchecked"] = redact_arrival(str(exc), host)
+    return found

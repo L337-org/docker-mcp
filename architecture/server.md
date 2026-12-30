@@ -102,6 +102,10 @@ area).  Underscore-prefixed modules (`_cli.py`, `_utils.py`) are helpers the oth
 | `docker_mcp/backend/_utils.py` | Shared helpers (private) | - |
 | `docker_mcp/backend/_labels.py` | Provenance labels stamped on created resources (private) | - |
 | `docker_mcp/backend/_record.py` | What this server did to each container, kept in memory so that a diagnosis can say what was its own doing (private) | - |
+| `docker_mcp/backend/_storage.py` | The files the server keeps ([files.md](files.md)) (private) | - |
+| `docker_mcp/backend/_archives.py` | Looking inside a tar archive and expanding one (private) | - |
+| `docker_mcp/backend/_uploads.py` | Reading back what was copied into a container (private) | - |
+| `docker_mcp/backend/files.py` | The stored files where they meet Docker: putting them elsewhere, and redaction | - |
 | `docker_mcp/backend/_results.py` | Results too large for one reply: output through a file, search filters, paging from memory (private) | - |
 | `docker_mcp/backend/system.py` | `DockerClient` - connection and low-level client | docker-py |
 | `docker_mcp/backend/containers.py` | Container lifecycle and management | docker-py |

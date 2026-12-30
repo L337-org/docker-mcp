@@ -2,7 +2,7 @@
 
 import os
 import tempfile
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from functools import lru_cache
 from importlib.metadata import version as _pkg_version
 from pathlib import Path
@@ -156,12 +156,13 @@ def _host_backed(path: Path) -> bool:
     return best_len >= 0 and best_fstype not in _PSEUDO_FSTYPES
 
 
-def _unmapped_path_message(path: Path, *, for_write: bool) -> str:
+def _unmapped_path_message(path: Path, *, for_write: bool, folder: bool = False) -> str:
     """Actionable error text telling the user how to bind-mount a host directory into the container.
 
     Args:
         path: the path that is not mounted
         for_write: whether the caller was writing, which changes the verb and the consequence
+        folder: whether the path is that of a folder, which is then the one to mount
 
     Returns:
         str: the error text, naming the bind mount to add
@@ -171,20 +172,21 @@ def _unmapped_path_message(path: Path, *, for_write: bool) -> str:
             "write to",
             ("it would land in the container's ephemeral filesystem and be lost when the container exits"),
         )
+        instead = ""
     else:
         verb, consequence = "read from", "no such path is visible inside the container"
-    parent = path.parent
+        instead = " Where the tool takes `data`, a small payload can use that instead, which needs no mount."
+    parent = path if folder else path.parent
     return (
         f"Cannot {verb} {path}: {consequence}. This docker-mcp-server is running in a container, so "
         f"host paths must be bind-mounted in. Add a mount for the directory to the `docker run` args "
         f"in your MCP client config - e.g. `-v {parent}:{parent}` (using the same path inside and out "
-        f"keeps host and container paths identical) - then retry. Where the tool has an in-band form "
-        f"(`data`, or `container_archive_get`), a small payload can use that instead, which needs no mount."
+        f"keeps host and container paths identical) - then retry.{instead}"
     )
 
 
-def assert_host_writable(dest_path: str) -> None:
-    """Pre-flight guard for the `*_to_file` tools: refuse a destination that isn't on a host bind mount.
+def assert_host_writable(dest_path: str, *, folder: bool = False) -> None:
+    """Refuse a `dest_path` or `dest_dir` that is not on a host bind mount, before anything is written.
 
     A no-op outside a container. Inside one, a write to a non-mounted path silently lands in the
     container's overlay layer and vanishes on `--rm`, so we fail up front with mount instructions
@@ -192,6 +194,7 @@ def assert_host_writable(dest_path: str) -> None:
 
     Args:
         dest_path: the destination the caller asked to write to
+        folder: whether that is a folder to write in
 
     Raises:
         ToolInputError: running in a container and the destination is not on a host
@@ -200,7 +203,7 @@ def assert_host_writable(dest_path: str) -> None:
     if not in_container():
         return
     if not _host_backed(Path(dest_path).expanduser()):
-        raise ToolInputError(_unmapped_path_message(Path(dest_path).expanduser(), for_write=True))
+        raise ToolInputError(_unmapped_path_message(Path(dest_path).expanduser(), for_write=True, folder=folder))
 
 
 def host_read_path(file_path: str) -> Path:
@@ -323,7 +326,61 @@ def drop_none(**kwargs: Any) -> dict[str, Any]:
     return {k: v for k, v in kwargs.items() if v is not None}
 
 
-def stream_to_file(  # noqa: DOC503
+def refuse_missing_parent(path: Path) -> None:
+    """Refuse a path to write to whose directory is not there.
+
+    Checked rather than caught: making a file raises an `OSError` for a missing parent, which is the caller's path to
+    fix, and for a full or read-only disk too, which is not the caller's doing.
+
+    Args:
+        path: the path
+
+    Raises:
+        ToolInputError: its parent is missing, or is a file
+    """
+    if not path.parent.is_dir():
+        raise ToolInputError(
+            f"Cannot write {str(path)!r}: {str(path.parent)!r} is not a directory. Create it first, "
+            f"or choose a dest_path inside one that exists."
+        )
+
+
+def write_atomically(  # noqa: DOC502,DOC503 - whatever writing, the chunks or the check raises
+    chunks: Iterable[bytes], path: Path, *, check: Callable[[IO[bytes]], Any] | None = None
+) -> int:
+    """Write a file whole or not at all, readable only by this user, replacing one that is there.
+
+    Args:
+        chunks: what to write
+        path: where; its directory must exist
+        check: given what was written before it is put in place, and raises if that is not right
+
+    Returns:
+        int: how many bytes were written
+
+    Raises:
+        OSError: it could not be written; what was at the path is untouched
+    """
+    # Beside it, so that putting it in place is a rename and never a copy.
+    descriptor, name = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".partial")
+    partial, written = Path(name), 0
+    try:
+        with os.fdopen(descriptor, "w+b") as handle:
+            for chunk in chunks:
+                handle.write(chunk)
+                written += len(chunk)
+            if check is not None:
+                handle.seek(0)
+                check(handle)
+        # Closed first, as Windows needs.
+        os.replace(partial, path)
+    except BaseException:
+        partial.unlink(missing_ok=True)
+        raise
+    return written
+
+
+def stream_to_file(
     chunks: Iterable[bytes],
     dest_path: str,
     *,
@@ -360,32 +417,11 @@ def stream_to_file(  # noqa: DOC503
     path = Path(dest_path).expanduser()
     if path.exists() and not overwrite:
         raise ToolInputError(f"{path} already exists; pass overwrite=True to replace it.")
-    # Checked rather than caught: `mkstemp` below raises `FileNotFoundError`/`NotADirectoryError`
-    # for a parent that is missing or is a file, which is the caller's path to fix, but it raises
-    # `OSError` for a full or read-only disk too - and that is not the caller's doing. Naming this
-    # case explicitly keeps the message actionable without classifying a disk failure as a bad
-    # argument.
-    if not path.parent.is_dir():
-        raise ToolInputError(
-            f"Cannot write {str(path)!r}: {str(path.parent)!r} is not a directory. Create it first, "
-            f"or choose a dest_path inside one that exists."
-        )
-    fd, tmp_name = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".partial")
-    tmp_path = Path(tmp_name)
-    written = 0
+    refuse_missing_parent(path)
     try:
-        with os.fdopen(fd, "wb") as handle:
-            for chunk in chunks:
-                handle.write(chunk)
-                written += len(chunk)
-        # The handle is closed (with-block exited) before replace, so this is safe on Windows too.
-        os.replace(tmp_path, path)
-    except BaseException:
-        tmp_path.unlink(missing_ok=True)
-        raise
+        return path, write_atomically(chunks, path)
     finally:
         close_stream_quietly(chunks)
-    return path, written
 
 
 def as_byte_chunks(chunks: Iterable | bytes | bytearray | str) -> Iterable[bytes]:

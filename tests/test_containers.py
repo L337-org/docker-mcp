@@ -11,13 +11,9 @@ from mcp.server.mcpserver.exceptions import ToolError
 
 from docker_mcp.backend.containers import (
     _wait_container,
-    container_archive_get,
-    container_archive_get_to_file,
-    container_archive_put,
     container_commit,
     container_create,
     container_exec,
-    container_export,
     container_kill,
     container_pause,
     container_prunable,
@@ -72,6 +68,41 @@ def test_a_container_is_made_with_docker_pys_options_and_its_provenance(containe
     assert kwargs["labels"]["docker-mcp-server.managed"] == "true"
     assert (kwargs["labels"]["team"], kwargs["labels"]["docker-mcp-server.tool"]) == ("infra", "mine")
     assert options["labels"] == {"team": "infra", "docker-mcp-server.tool": "mine"}
+
+
+@pytest.mark.parametrize(
+    ("volume", "mount"),
+    [
+        ("/srv/a:/a", {"Source": "/srv/a", "ReadOnly": False}),
+        ("/srv/a:/a:ro", {"Source": "/srv/a", "ReadOnly": True}),
+        ("/srv/a:/a:rw,cached", {"Source": "/srv/a", "ReadOnly": False, "Consistency": "cached"}),
+        ("/srv/a:/a:ro,rslave", {"Source": "/srv/a", "ReadOnly": True, "BindOptions": {"Propagation": "rslave"}}),
+        ("C:\\srv:/a:ro", {"Source": "C:\\srv", "ReadOnly": True}),
+        # Volumes, a pipe, what only a volume can have, and what is Docker's to refuse.
+        *((each, None) for each in ("data:/a:ro", "/a", "//./pipe/docker_engine://./pipe/x", "/srv/a:/a:ro,z")),
+        *((each, None) for each in ("/srv/a:/a:ro,rw", "./a:/a", "/srv/a:/a:new")),
+    ],
+)
+def test_a_hosts_folder_is_mounted_so_that_docker_refuses_one_that_is_not_there(container, volume, mount):
+    container_create("app", extra_kwargs={"volumes": [volume], "mounts": [{"Target": "/b"}]})
+    given = container.client.containers.create.call_args.kwargs
+    if mount is None:
+        assert (given["volumes"], given["mounts"]) == ([volume], [{"Target": "/b"}])
+    else:
+        assert "volumes" not in given
+        assert given["mounts"] == [{"Target": "/b"}, {"Target": "/a", "Type": "bind"} | mount]
+
+
+def test_a_folder_that_is_not_there_is_named_as_it_was_given(container):
+    said = 'invalid mount config for type "bind": bind source path does not exist: /host_mnt/srv/a'
+    container.client.containers.create.side_effect = APIError("400", MagicMock(status_code=400), said)
+    with pytest.raises(ToolInputError, match="'/srv/a' is not there on the Docker host.*Nothing was made"):
+        container_create(
+            "app", extra_kwargs={"volumes": {"/a": {"bind": "/x"}, "/srv/a": {"bind": "/a", "mode": "ro"}}}
+        )
+    container.client.containers.create.side_effect = APIError("400", MagicMock(status_code=400), "something else")
+    with pytest.raises(APIError):
+        container_create("app", extra_kwargs={"volumes": ["/srv/a:/a"]})
 
 
 @pytest.mark.parametrize("created_by", ["container_create", "container_run"])
@@ -495,96 +526,6 @@ def test_wait_container_surfaces_daemon_error_message():
     container.wait.assert_called_once_with(timeout=600, condition="next-exit")
 
 
-def test_container_export_needs_a_dest_path(on_the_wire):
-    with pytest.raises(ToolError, match="dest_path"):
-        on_the_wire("container_export", {"id_or_name": "web"})
-
-
-def test_container_archive_get():
-    container = MagicMock()
-    container.get_archive.return_value = (iter([b"tar"]), {"name": "etc"})
-    with _patch() as mock_client:
-        mock_client.return_value.containers.get.return_value = container
-        result = container_archive_get("web", "/etc")
-    assert result == {"archive": b"tar", "stat": {"name": "etc"}}
-
-
-def test_container_archive_get_raises_when_max_bytes_exceeded():
-    container = MagicMock()
-    container.get_archive.return_value = (iter([b"x" * 50, b"x" * 60]), {"name": "etc"})
-    with _patch() as mock_client:
-        mock_client.return_value.containers.get.return_value = container
-        with pytest.raises(ToolInputError, match="exceeded max_bytes=100"):
-            container_archive_get("web", "/etc", max_bytes=100)
-
-
-def test_container_archive_put_rejects_ambiguous_source(tmp_path):
-    src = tmp_path / "payload.tar"
-    src.write_bytes(b"archive-bytes")
-    with pytest.raises(ToolInputError, match="exactly one"):
-        container_archive_put("web", "/dest")
-    with pytest.raises(ToolInputError, match="exactly one"):
-        container_archive_put("web", "/dest", data=b"tar", from_file=str(src))
-
-
-def test_container_archive_put():
-    container = MagicMock()
-    container.put_archive.return_value = True
-    with _patch() as mock_client:
-        mock_client.return_value.containers.get.return_value = container
-        assert container_archive_put("web", "/etc", b"tar") is True
-    container.put_archive.assert_called_once_with("/etc", b"tar")
-
-
-# ---------- file-path archive variants ----------
-
-
-def test_container_export_to_dest_path_streams_and_returns_metadata(tmp_path):
-    container = MagicMock()
-    container.export.return_value = iter([b"aa", b"bbb"])
-    dest = tmp_path / "ct.tar"
-    with _patch() as mock_client:
-        mock_client.return_value.containers.get.return_value = container
-        result = container_export("web", dest_path=str(dest))
-    assert dest.read_bytes() == b"aabbb"
-    assert result == {"path": str(dest), "bytes_written": 5}
-
-
-def test_container_export_to_dest_path_refuses_existing(tmp_path):
-    dest = tmp_path / "ct.tar"
-    dest.write_bytes(b"old")
-    container = MagicMock()
-    container.export.return_value = iter([b"new"])
-    with _patch() as mock_client:
-        mock_client.return_value.containers.get.return_value = container
-        with pytest.raises(ToolInputError):
-            container_export("web", dest_path=str(dest))
-
-
-def test_container_archive_get_to_file_writes_and_returns_stat(tmp_path):
-    container = MagicMock()
-    container.get_archive.return_value = (iter([b"tar", b"data"]), {"name": "etc", "size": 7})
-    dest = tmp_path / "etc.tar"
-    with _patch() as mock_client:
-        mock_client.return_value.containers.get.return_value = container
-        result = container_archive_get_to_file("web", "/etc", str(dest))
-    assert dest.read_bytes() == b"tardata"
-    assert result == {"path": str(dest), "bytes_written": 7, "stat": {"name": "etc", "size": 7}}
-
-
-def test_container_archive_put_from_file_streams_handle(tmp_path):
-    src = tmp_path / "payload.tar"
-    src.write_bytes(b"archive-bytes")
-    container = MagicMock()
-    container.put_archive.return_value = True
-    with _patch() as mock_client:
-        mock_client.return_value.containers.get.return_value = container
-        assert container_archive_put("web", "/dest", from_file=str(src)) is True
-    call = container.put_archive.call_args
-    assert call.args[0] == "/dest"
-    assert hasattr(call.args[1], "read")  # an open file handle, not raw bytes
-
-
 # ---------- wait_container(until="healthy") ----------
 
 
@@ -779,7 +720,7 @@ def test_a_bad_timeout_says_what_is_wrong_on_the_wire(on_the_wire):
     """`timeout_seconds` is validated unconditionally, before the daemon is touched, so this is a
     pure caller mistake and the model needs the bound in order to correct it. (`poll_interval` is
     checked only for the `healthy`/`log-match` modes, which is why this uses the timeout instead.)"""
-    from mcp.server.mcpserver.exceptions import ToolError, UnexpectedToolError
+    from mcp.server.mcpserver.exceptions import UnexpectedToolError
 
     with pytest.raises(ToolError) as excinfo:
         on_the_wire("system_wait", {"kind": "container", "target": "x", "until": "not-running", "timeout_seconds": -1})

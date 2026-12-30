@@ -22,24 +22,30 @@ from docker_mcp._output import Result, Rows
 from docker_mcp._together import NEVER_TOLERATED, on_host
 from docker_mcp._words import age, moment, readable_size, short_id
 from docker_mcp.backend import containers as backend
+from docker_mcp.backend import files as stored_files
 from docker_mcp.backend._log_lines import LogReading, Stream
 from docker_mcp.backend._record import Done
+from docker_mcp.backend._storage import Stored
 from docker_mcp.backend._utils import drop_none
 from docker_mcp.exceptions import (
     CapabilityError,
     CommandFailedError,
+    DockerMcpError,
     RemoteFailureError,
     StateUnreadError,
     ToolInputError,
 )
 from docker_mcp.objects import container_diagnosis as told
 from docker_mcp.objects import containers as model
+from docker_mcp.objects import files as file_model
 from docker_mcp.objects.containers import Container, ContainerEvent, ContainerState, HealthCheck, Usage
+from docker_mcp.objects.files import DestDir, Entry, Expanded, FileText, Saved
 from docker_mcp.server import register
+
+_InIt = Annotated[str, Field(description="In the container")]
 
 _LOG_LINES = 200
 _LIKE_ERRORS = 5
-_FAILED_SHOWN = 20
 # What `diagnose` carries of each part: enough to see the cause, with the other actions there for more.
 _DIAGNOSE_LINES = 30
 # Docker times the two streams apart, so an error written last can come more than a hundred lines before the end.
@@ -61,8 +67,6 @@ class Containers(Rows):  # noqa: DOC601,DOC603
 
     containers: NotRequired[list[Container]]
     counts: NotRequired[Annotated[dict[str, int], Field(description="How many in each state, for `count`")]]
-    stopped_not_shown: NotRequired[Annotated[int, Field(description="Give `all` to list them")]]
-    of_which_failed: NotRequired[Annotated[list[str], Field(description="With an error, newest first")]]
 
 
 class OneContainer(Result):  # noqa: DOC601,DOC603
@@ -126,9 +130,10 @@ class Diagnosis(Result):  # noqa: DOC601,DOC603
     usage: NotRequired[Usage]
 
 
-# Said in the result, as agents read the whole of Docker's document to make sure of it.
 # Docker does not say whether a MAC address was asked for.
-_THE_REST = "Any other setting but a MAC address is the default, of Docker or of the image."
+_THE_REST = "Any other setting but a MAC address is {}the default, of Docker or of the image."
+# Those that agents read from Docker's document, even so, to make sure of them.
+_LOOKED_FOR: tuple[Literal["environment", "mounts", "ports"], ...] = ("environment", "mounts", "ports")
 
 # What several actions take, each once so that it means the same to all of them.
 _Name = Annotated[str, Field(description="Name or ID")]
@@ -137,27 +142,28 @@ _Name = Annotated[str, Field(description="Name or ID")]
 # --- list -------------------------------------------------------------------------------------------
 
 
-@action(rows="containers")
+def _runs(row: dict[str, Any]) -> bool:
+    return row.get("state") in model.RUNNING
+
+
+# Again once those of every host are together, though not where `fields` left the state out.
+@action(rows="containers", largest_first=_runs)
 def _list(  # noqa: DOC101,DOC103,DOC201
     host: str | None,
     name: Annotated[str | list[str] | None, Field(description="Part of the name, or a list of them")] = None,
     label: Label = None,
     state: ContainerState | list[ContainerState] | None = None,
     project: Project = None,
-    all: Annotated[bool, Field(description="Include stopped containers")] = False,  # noqa: A002 - docker's own word
     filters: Filters = None,
-    created_after: Annotated[str | None, Field(description="Those created after this container")] = None,
-    created_before: Annotated[str | None, Field(description="Those created before this container")] = None,
     count: Annotated[bool, Field(description="How many in each state, instead of rows")] = False,
     fields: Fields = None,
     full: Full = False,
 ) -> Containers:
     """
-    running containers (`all` for every one), each with name, image, state, health, ports, Compose project, and
-    networks while it runs; says how many stopped ones it left out and which had failed.  `fields` or `full` for
-    more costs a request per container, whatever the `limit`.
+    every container, running ones first, each with name, image, state, health, ports, Compose project, and networks
+    while it runs.  `fields` or `full` for more costs a request per container, whatever the `limit`.
     """
-    fields = as_spelt(fields, _SUMMARY_FIELDS, model.IN_BOTH)
+    fields = as_spelt(fields, _SUMMARY_FIELDS)
     chosen = engine_filters(
         filters,
         model.LIST_FILTERS,
@@ -167,26 +173,23 @@ def _list(  # noqa: DOC101,DOC103,DOC201
             "name": [re.escape(part) for part in several(name)] if name else None,
             "label": labels_wanted(label, project),
             "status": state,
-            "since": created_after,
-            "before": created_before,
         },
-        one_only={"since": "created_after", "before": "created_before"},
+        one_only=("since", "before"),
     )
+    if "name" in chosen:
+        # Not for a prune, which would then remove more than was named.
+        chosen["name"] = [f"(?i){name}" for name in chosen["name"]]
     rows = [model.row(entry) for entry in backend.container_list(chosen or None, host=host)]
     if count:
         return Containers(counts=count_by(rows, "state"))
-    by_state = "status" in chosen or "exited" in chosen
-    listed = rows if all or by_state else [row for row in rows if model.is_running(row)]
-    hidden = [] if all or by_state else [row for row in rows if not model.is_running(row)]
-    failed = [row["name"] for row in hidden if row.get("exit_code")]
-    if len(failed) > _FAILED_SHOWN:
-        failed[_FAILED_SHOWN:] = [f"and {len(failed) - _FAILED_SHOWN} more"]
+    # So that a page is not all of what stopped lately.
+    rows.sort(key=model.is_running, reverse=True)
     past, unread = _Past(None, None), None
-    if listed and "status" in (fields or ()):
+    if rows and "status" in (fields or ()):
         # Of them all in one request, which is cheaper than one for each.
         past, unread = _past_of_all(host)
     containers, gone = with_fields(
-        listed,
+        rows,
         fields,
         full,
         in_row=model.ROW_FIELDS,
@@ -201,11 +204,7 @@ def _list(  # noqa: DOC101,DOC103,DOC201
                 each.pop("networks", None)
     return Containers(
         containers=containers,
-        **drop_none(
-            stopped_not_shown=len(hidden) or None,
-            of_which_failed=failed or None,
-            unavailable=gone | (unread or {}) or None,
-        ),
+        **drop_none(unavailable=gone | (unread or {}) or None),
     )
 
 
@@ -318,19 +317,29 @@ def _in_words(
 # --- one container ----------------------------------------------------------------------------------
 
 
+def _not_shown(summary: Container, document: dict[str, Any]) -> str:
+    # The settings most looked for are named, since a summary that only leaves them out is not believed.
+    unset: list[str] = [name for name in _LOOKED_FOR if not summary.get(name)]
+    if not (document.get("Config") or {}).get("Entrypoint"):
+        unset.append("entrypoint")
+    if "restart_policy" not in summary:
+        unset.append("restart policy")
+    if not unset:
+        return _THE_REST.format("")
+    return f"Not set: {', '.join(unset)}.{_SPACE}{_THE_REST.format('also ')}"
+
+
 @action()
 def _inspect(  # noqa: DOC101,DOC103,DOC201
     host: str | None, container: _Name, fields: Fields = None, full: Full = False
 ) -> OneContainer:
-    """
-    one container's state, and every setting that is not the default.
-    """
-    fields = as_spelt(fields, _SUMMARY_FIELDS, model.IN_BOTH)
+    """one container's state, and every setting that is not the default: enough to run another like it."""
+    fields = as_spelt(fields, _SUMMARY_FIELDS)
     document = backend.container_inspect(container, host=host)
     if full or (fields is not None and "status" not in fields):
         return OneContainer(container=select(model.summary(document), document, fields, full))
     summary, unread = _in_words(document, host)
-    rest = _THE_REST if fields is None else None
+    rest = _not_shown(summary, document) if fields is None else None
     chosen = select(summary, document, fields, full)
     return OneContainer(container=chosen, **drop_none(not_shown=rest, unavailable=unread))
 
@@ -345,7 +354,7 @@ def _logs(  # noqa: DOC101,DOC103,DOC201
     container: _Name,
     tail: Annotated[
         Annotated[int, Field(ge=1)] | Literal["all"] | None,
-        Field(description=f"Lines from the end; {_LOG_LINES}, or `all` with `match`"),
+        Field(description=f"Lines from the end, or `all`.  If left out, {_LOG_LINES}, or `all` with `match`"),
     ] = None,
     since: Annotated[str | float | None, Field(description="Such as `10m` ago, or an RFC 3339 or Unix time")] = None,
     until: Annotated[str | float | None, Field(description="In the same forms")] = None,
@@ -416,9 +425,28 @@ def _top(  # noqa: DOC101,DOC103,DOC201
     return Processes(processes=model.processes(backend.container_top(container, ps_args, host=host)))
 
 
+class FolderContents(Rows):  # noqa: DOC601,DOC603
+    """What is in a folder of a container."""
+
+    entries: list[Entry]
+
+
+@action(rows="entries")
+def _contents(host: str | None, container: _Name, path: _InIt) -> FolderContents:  # noqa: DOC101,DOC103,DOC201
+    """every file and folder under a path in it, running or not, with sizes, permissions and links."""
+    return FolderContents(entries=file_model.entries(backend.container_contents(container, path, host=host)))
+
+
+@action(rows="lines", text=True)
+def _read(host: str | None, container: _Name, path: _InIt) -> FileText:  # noqa: DOC101,DOC103,DOC201
+    """the text of a file in it, running or not, up to its first 4 MiB; only the size of one that is not text."""
+    found, lines = backend.container_read(container, path, host=host)
+    return file_model.text(found, lines, found.path)
+
+
 @action(rows="changes")
 def _diff(host: str | None, container: _Name) -> Changes:  # noqa: DOC101,DOC103,DOC201
-    """files changed since it was created, outside its mounts, which it names."""
+    """files added, changed or deleted since it was created; not those in its mounts, which it names."""
     found = backend.container_diff(container, host=host)
     mounts = model.summary(found["document"]).get("mounts")
     return Changes(
@@ -487,20 +515,24 @@ register(
     Tool(
         name="container",
         title="Read containers",
-        about="Read about containers: list and inspect them, and read their logs and their CPU and memory use.  "
-        "Changes nothing.  Start with `diagnose` for one that is failing, restarting or unhealthy.",
+        about="Read about containers: list and inspect them, and read their logs, their files and their CPU and "
+        "memory use.  Changes nothing.  Start with `diagnose` for one that is failing, restarting or unhealthy.  For "
+        "files already saved from one, use `file`.",
         actions={
             "list": _list,
             "inspect": _inspect,
             "logs": _logs,
             "stats": _stats,
             "top": _top,
+            "contents": _contents,
+            "read": _read,
             "diff": _diff,
             "diagnose": _diagnose,
         },
         target="container",
-        not_found='Use action "list" with `all` for the containers there are.',
+        not_found='Use action "list" for the containers there are.',
         to_change="To change one, use `container_write`.",
+        without={"files": {"  For files already saved from one, use `file`.": ""}},
     )
 )
 
@@ -554,7 +586,9 @@ _Timeout = Annotated[
 ]
 _Grace = Annotated[int | None, Field(ge=0, description="Before it is killed; the container's own setting, or 10")]
 _Ports = Annotated[list[str] | None, Field(description="`8080:80`, `127.0.0.1:8080:80/udp`, or `80` for any free port")]
-_Volumes = Annotated[list[str] | None, Field(description="`source:destination`, with `:ro` for read-only")]
+_Volumes = Annotated[
+    list[str] | None, Field(description="`source:destination`, `:ro` for read-only; a host path must exist")
+]
 
 
 _Warnings = Annotated[list[str], Field(description="Docker's own, such as of a setting it ignored")]
@@ -664,7 +698,7 @@ def _bindings(ports: list[str]) -> dict[str, list[tuple[str, int | None]]]:
 
 
 def _limits_as_docker_py(mem_limit: str | int | None, cpus: float | None, restart_policy: str | None) -> dict[str, Any]:
-    policy, _, retries = (restart_policy or "").partition(":")
+    policy, _, retries = (restart_policy or "").lower().partition(":")
     return drop_none(
         mem_limit=mem_limit,
         # Not `nano_cpus`, which docker-py cannot change on a container that has it.
@@ -1059,11 +1093,12 @@ def _stop(  # noqa: DOC101,DOC103,DOC201
     host: str | None, container: _Name, stop_timeout_seconds: _Grace = None
 ) -> Changed:
     """asks it to stop, and kills it if it has not in time."""
+    last = _last_logged(container, host)
     change = backend.container_stop(container, stop_timeout_seconds, host=host)
     before, after = change["before"], change["after"]
     found = _shown(before, after, host=host)
     if after and model.running_now(before) and told.ended_with_its_own_code(after):
-        _add_what_it_logged(found, after, host)
+        _add_what_it_logged(found, after["Id"], last, host)
     return found
 
 
@@ -1084,42 +1119,49 @@ def _kill(  # noqa: DOC101,DOC103,DOC201
     signal: Annotated[str | None, Field(description="Such as `HUP`; `KILL` if left out")] = None,
 ) -> Changed:
     """sends it a signal; `stop` lets it finish what it is doing."""
+    last = _last_logged(container, host) if signal else None
     change = backend.container_kill(container, signal, host=host)
     after = _settled(change["before"], change["after"], host) if signal else change["after"]
     found = _shown(change["before"], after, host=host, just="Still running a second after the signal.")
-    if signal and after:
-        _add_what_it_logged(found, after, host)
+    if last and after:
+        _add_what_it_logged(found, after["Id"], last, host)
     return found
 
 
-def _add_what_it_logged(found: Changed, after: dict[str, Any], host: str | None) -> None:
-    lines, unread = _logged_since_a_signal(after["Id"], model.summary(after).get("created_at", "0"), host)
-    if lines:
-        found["lines"] = lines
-    elif lines is not None:
+type _Logged = tuple[dict[str, LogReading], dict[str, Exception]]
+
+
+def _last_logged(container: str, host: str | None) -> _Logged:
+    # Read before a signal is sent, to know its answer by.  Docker's own time for the signal is no use for that: it is
+    # when Docker noted it, which can be after the container has already logged something because of it.
+    return on_host({"lines": functools.partial(backend.container_logs, container, 1, host=host)}, host, ANTICIPATED)
+
+
+def _add_what_it_logged(found: Changed, full_id: str, last: _Logged, host: str | None) -> None:
+    # The last lines it logged after `last`, that it logged none, or why neither can be told.
+    read, failures = last
+    now: dict[str, LogReading] = {}
+    if not failures:
+        now, failures = on_host(
+            {"lines": functools.partial(backend.container_logs, full_id, _DIAGNOSE_SEARCHED, host=host)},
+            host,
+            ANTICIPATED,
+        )
+    if failures:
+        found["unavailable"] = found.get("unavailable", {}) | {part: explain(exc) for part, exc in failures.items()}
+        return
+    before, lines = read["lines"], now["lines"]["lines"]
+    if before["lines"] or before["earlier"]:
+        # A line with no time, or left out as part of a credential, does not say where the rest begin.
+        since = before["lines"][-1].get("at") if before["lines"] else None
+        if since is None:
+            return
+        lines = [line for line in lines if "at" in line and line["at"] > since]
+    if not lines:
         found["status"] += f"{_SPACE}Nothing logged since."
-    if unread:
-        found["unavailable"] = found.get("unavailable", {}) | unread
-
-
-def _logged_since_a_signal(full_id: str, since: str, host: str | None) -> tuple[list[str] | None, dict[str, str]]:
-    # The last lines a container logged after the last signal it was sent, or None when that cannot be told, and why.
-    parts, failures = on_host(
-        {
-            # When it was sent is the daemon's to say, since that is the clock the log has.
-            "events": functools.partial(backend.container_past, full_id, since, ["kill"], host=host),
-            "lines": functools.partial(backend.container_logs, full_id, _DIAGNOSE_SEARCHED, host=host),
-        },
-        host,
-        ANTICIPATED,
-    )
-    unread = {part: explain(exc) for part, exc in failures.items()}
-    sent = told.last_signalled(parts["events"]["events"]) if "events" in parts else None
-    if sent is None or "lines" not in parts:
-        return None, unread
-    after = [line for line in parts["lines"]["lines"] if "at" in line and line["at"] >= sent]
-    kept = shown({"lines": after[-_SINCE_SIGNAL_LINES:], "earlier": False}, False)["lines"]
-    return [shortened(line, _DIAGNOSE_CHARS) for line in kept], unread
+        return
+    kept = shown({"lines": lines[-_SINCE_SIGNAL_LINES:], "earlier": False}, False)["lines"]
+    found["lines"] = [shortened(line, _DIAGNOSE_CHARS) for line in kept]
 
 
 @action()
@@ -1196,7 +1238,7 @@ def _update(  # noqa: DOC101,DOC103,DOC201,DOC501,DOC503
 ) -> Changed:
     """
     changes its limits or restart policy, running or stopped; for anything else, remove it and run another.  A higher
-    `mem_limit` keeps the swap it has, unless `extra_kwargs` has `memswap_limit`.
+    `mem_limit` keeps the swap it has.
     """
     updates = _with_more(_limits_as_docker_py(mem_limit, cpus, restart_policy), extra_kwargs)
     if not updates:
@@ -1252,6 +1294,124 @@ def _commit(  # noqa: DOC101,DOC103,DOC201,DOC501,DOC503
             f"it made the image {made} ({image_id}), but the container's state could not be read: {reason(exc)}"
         ) from exc
     return _shown(None, document, host=host, image=made, image_id=image_id)
+
+
+# --- files ---------------------------------------------------------------------------------------------
+
+# The most that are given of what an upload put there, replaced or got wrong.
+_MOST_NAMED = 20
+
+_Overwrite = Annotated[bool, Field(description="Replace a file of the same name, instead of adding a number")]
+
+
+class Uploaded(Result):  # noqa: DOC601,DOC603
+    """What was copied into a container."""
+
+    name: str
+    status: Annotated[str, Field(description="Whether it was read back and matches the archive")]
+    paths: NotRequired[list[str]]
+    replaced: NotRequired[list[str]]
+    differing: NotRequired[Annotated[list[str], Field(description="What is not there as it was sent")]]
+    files: NotRequired[Annotated[int, Field(description="How many; not known of a compressed archive")]]
+    size: Annotated[str, Field(description="Of the files, or of a compressed archive")]
+    note: NotRequired[str]
+
+
+def _saved(stored: Stored, **more: Any) -> Saved:
+    shown = {**file_model.saved(stored, stored_files.storage().expires_at(stored)), **more}
+    return cast(Saved, stored_files.redacted(shown, stored.origin))
+
+
+@action()
+def _download(  # noqa: DOC101,DOC103,DOC201,DOC501,DOC503
+    host: str | None,
+    container: _Name,
+    path: _InIt,
+    dest_dir: DestDir = None,
+    overwrite: _Overwrite = False,
+    extract: Annotated[bool, Field(description="Write its files in `dest_dir`, and save no archive")] = False,
+) -> Saved | Expanded:
+    """
+    saves a file or folder of it, running or not, for the `file` tool to read.  `/etc/nginx/.` is what is in `nginx`,
+    without the folder.
+    """
+    if not extract:
+        saved = backend.container_download(container, path, dest_dir, overwrite, host=host)
+        return _saved(saved["stored"], holds=list(saved["stored"].tops), **_about_a_link(path, saved))
+    if dest_dir is None or overwrite:
+        why = (
+            "`extract` needs a `dest_dir`"
+            if dest_dir is None
+            else "`extract` makes something new, and replaces nothing"
+        )
+        raise ToolInputError(f"{why}. Nothing was saved.")
+    stored_files.storage().folder(dest_dir, empty=stored_files.is_contents(path))
+    saved = backend.container_download(container, path, host=host)
+    archive = saved["stored"]
+    try:
+        stored, place, written = stored_files.file_expand(archive.ref, dest_dir)
+    except DockerMcpError as exc:
+        raise type(exc)(f"it is saved as the archive {archive.ref!r}, but not expanded: {exc}") from exc
+    # They are what was asked for, and a copy of them left in the storage is one nobody thinks to mention or delete.
+    stored_files.file_delete(archive.ref)
+    shown = file_model.expanded(place, written)
+    if archive.made_room:
+        shown["deleted_for_room"] = list(archive.made_room)
+    notes = [note for note in (shown.get("note"), _about_a_link(path, saved).get("note")) if note]
+    return cast(
+        Expanded, {**stored_files.redacted(shown, stored.origin), **({"note": " ".join(notes)} if notes else {})}
+    )
+
+
+def _about_a_link(path: str, saved: backend.Downloaded) -> dict[str, str]:
+    if "link" not in saved:
+        return {}
+    return {"note": f"{path!r} is a link, so what it leads to was saved: {saved['link']!r}."}
+
+
+@action()
+def _export(  # noqa: DOC101,DOC103,DOC201
+    host: str | None, container: _Name, dest_dir: DestDir = None, overwrite: _Overwrite = False
+) -> Saved:
+    """saves its whole file system, without its volumes, as `download` does one path."""
+    return _saved(backend.container_export(container, dest_dir, overwrite, host=host))
+
+
+@action()
+def _upload(  # noqa: DOC101,DOC103,DOC201
+    host: str | None,
+    container: _Name,
+    path: _InIt,
+    file: Annotated[str, Field(description="A stored `file`, or the path of a tar archive on this server's machine")],
+) -> Uploaded:
+    """
+    puts an archive's files in the folder `path`, replacing any of the same name, and checks them.  A download of
+    `/etc/nginx` holds `nginx/`, so goes back in `/etc`.
+    """
+    done = backend.container_upload(container, path, file, host=host)
+    differing, unchecked = done.get("differing") or [], done.get("unchecked")
+    if differing:
+        status = f"Copied, but {len(differing):,} of what was sent is not there as it was sent."
+    elif unchecked:
+        status = f"Copied, but not checked: {unchecked.rstrip('.')}."
+    else:
+        status = "Copied and checked: every file there matches the archive."
+    if (replaced := done.get("replaced")) is None:
+        status += " What it replaced is not known."
+    elif not replaced:
+        status += " It replaced nothing."
+    shown = Uploaded(name=done["name"], status=status, size=readable_size(done["size"]))
+    notes = []
+    for key, named in (("paths", done.get("paths")), ("replaced", replaced), ("differing", differing)):
+        if named:
+            shown[key] = named[:_MOST_NAMED]
+        if named and len(named) > _MOST_NAMED:
+            notes.append(f"`{key}` has {_MOST_NAMED} of {len(named):,}.")
+    if notes:
+        shown["note"] = " ".join(notes)
+    if "files" in done:
+        shown["files"] = done["files"]
+    return shown
 
 
 # --- removing ----------------------------------------------------------------------------------------
@@ -1387,7 +1547,9 @@ def _prune(  # noqa: DOC101,DOC103,DOC201,DOC501,DOC503
     host: str | None,
     label: Label = None,
     project: Project = None,
-    until: Annotated[str | float | None, Field(description="Only those created before this")] = None,
+    until: Annotated[
+        str | float | None, Field(description="Only those created before this: `24h` ago, or an RFC 3339 or Unix time")
+    ] = None,
     filters: Filters = None,
     dry_run: Annotated[bool, Field(description="Only list them")] = False,
     plan: Annotated[str | None, Field(description="From a `dry_run`")] = None,
@@ -1433,10 +1595,11 @@ register(
     Tool(
         name="container_write",
         title="Change containers",
-        about="Make, run, change and remove containers, and run commands in them.  To only read about them, use "
-        "`container`.  Each action gives the `status` it left the container in, so "
-        "there is no need to look again; one that starts it looks a second later.  `exec`, and `run` with `wait`, "
-        "give the command's output instead, as an error if its exit code is not 0.",
+        about="Make, run, change and remove containers, and run commands in them.  To only read about them, or a "
+        "file in one, use `container`.  Each result gives the state it left the container in, checked a second after "
+        "any start, so there is no need to look again.  `exec`, and `run` with `wait`, give the command's output "
+        "instead, as an error if its exit code is not 0.  `download` and `export` give a `file` to pass on, never the "
+        "contents.",
         actions={
             "run": _run,
             "create": _create,
@@ -1450,10 +1613,14 @@ register(
             "update": _update,
             "rename": _rename,
             "commit": _commit,
+            "download": _download,
+            "upload": _upload,
+            "export": _export,
             "remove": _remove,
             "prune": _prune,
         },
         target="container",
-        not_found='Use action "list" of `container` with `all` for the containers there are.',
+        not_found='Use action "list" of `container` for the containers there are.',
+        without={"files": {", for the `file` tool to read": ""}},
     )
 )

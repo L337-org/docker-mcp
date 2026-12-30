@@ -1045,15 +1045,15 @@ def compose_cp(  # noqa: DOC101,DOC103
     Exactly one of `source`/`dest` is `SERVICE:PATH`; the other is a path on the host running this
     MCP server, read/written as the server's user (same host exposure as the file-path archive
     tools - see SECURITY.md). Copying to stdout (`dest="-"`) is unsupported; use
-    `container_archive_get`.
+    `container_download` and `file_read`.
     Does not raise on a non-zero CLI exit - inspect `returncode`/`stderr`. With no local compose plugin and an
     `ssh://` target, runs the real `docker compose cp` on that host instead and relays whichever side of the copy is
     local over the same SSH connection - every parameter above behaves the same either way, since the actual copy
     always runs through the real CLI. The one difference: a container->host copy is refused if the local destination
     already exists, since only this host (not the remote one) knows that. `unix://`/`tcp://`+TLS hosts with no local
     plugin are not covered by this fallback (no shell to run the CLI on) and still raise `CapabilityError` - use
-    `container_archive_put` (host to container) or `container_archive_get_to_file` (container to host) there
-    instead; both talk to the daemon directly and need no local CLI (`compose_ps` gives you the container name).
+    `container_upload` (host to container) or `container_download` (container to host) there instead; both
+    talk to the daemon directly and need no local CLI (`compose_ps` gives you the container name).
 
     Args:
         source: `SERVICE:SRC_PATH` or a host path

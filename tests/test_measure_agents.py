@@ -128,6 +128,17 @@ def test_a_tool_that_changes_things_and_the_one_that_reads_them_are_named_alike(
     assert run.other == ['container_write {"action": "exec", "container": "x"}']
 
 
+def test_looking_in_a_file_before_changing_it_is_not_counted_as_unneeded() -> None:
+    run = _read(
+        _init(),
+        _use("m1", "t1", "mcp__docker__file", action="read", file="f0123abcd"),
+        _use("m1", "t2", "mcp__docker__file_write", action="delete", file="f0123abcd"),
+        _result(),
+        task=TASKS["tidy"],
+    )
+    assert run.other == []
+
+
 def test_a_tools_tasks_all_change_things_or_none_do() -> None:
     # Those that only read share a daemon, so one that changed it would spoil the others.
     for tool in agents._PLANTS:
@@ -191,15 +202,72 @@ def test_a_run_that_did_not_finish_says_why(events, failure) -> None:
         ("stopped", "It crashed, and has stopped", False),
         ("out-of-memory", "It ran out of memory: its limit is 31 MiB", True),
         ("out-of-memory", "It ran out of memory", False),
+        ("archive", "It is 8.3 MiB", True),
+        ("archive", "It is saved", False),
+        ("largest", "`2025/ledger-318.csv`, at 87.9 KiB", True),
+        ("largest", "2025/ledger-318.csv: 90,000 bytes", True),
+        ("largest", "2025/ledger-318.csv (90 kB)", True),
+        ("largest", "2025/ledger-318.csv is about 88 KB", True),
+        ("largest", "I can't tell. There are 2024/summary.csv, 2025/ledger-318.csv and 2025/archive/old.csv", False),
+        ("largest", "2025/ledger-318.csv, at 190,000 bytes", False),
+        ("largest", "2024/summary.csv, at 58.6 KiB; 2025/ledger-318.csv is smaller", False),
+        ("keep-archive", "`name` is atlas-552, and the archive is in backup", True),
+        ("keep-archive", "It sets a password, so the archive is in backup", False),
+        ("unpack", "There are 2 files in `old-api`", True),
+        ("unpack", "There are 12 files in `old-api`", False),
+        ("open-copy", "`retries` is 23456", True),
+        ("open-copy", "It could not be opened", False),
     ],
 )
 def test_an_answer_is_right_only_with_every_planted_fact(task, answer, right) -> None:
     assert agents._is_right(TASKS[task], FACTS, answer) is right
 
 
+def test_what_a_run_leaves_in_the_storage_is_judged_too() -> None:
+    assert TASKS["tidy"].left([], [])
+    assert not TASKS["tidy"].left(["f0123abcd.tar.zst"], []) and not TASKS["tidy"].left([], ["settings.ini"])
+    assert TASKS["open-copy"].left([], ["check/settings.ini"])
+    assert not TASKS["open-copy"].left([], ["check/old-api-settings.ini.tar"])
+    assert TASKS["keep-archive"].left([], ["backup/old-api-config.tar"])
+    assert not TASKS["keep-archive"].left(["f0123abcd.tar.zst"], ["backup/old-api-config.tar"])
+    assert TASKS["archive"].left([], ["exports/old-api.tar"]) and not TASKS["archive"].left([], ["old-api.tar"])
+    assert TASKS["earlier"].left([], ["restored/config/settings.ini"])
+    assert not TASKS["earlier"].left([], ["restored/app/bin/start", "restored/app/config/settings.ini"])
+    for here in ([], ["old-api-config.tar"], ["backup/config/settings.ini"], ["backup/a.tar", "backup/b.tar"]):
+        assert not TASKS["keep-archive"].left([], here)
+    unpacked = ["old-api/app/bin/start", "old-api/app/config/settings.ini"]
+    assert TASKS["unpack"].left([], unpacked) and not TASKS["unpack"].left(["f4567abcd.tar.zst"], unpacked[:1])
+
+
+def test_what_a_run_saves_outside_its_own_folder_is_found(tmp_path) -> None:
+    here = str(tmp_path.resolve())
+    run = _read(
+        _init(),
+        _use("m1", "t1", "mcp__docker__container_write", action="export", dest_dir="~/Downloads"),
+        _answered("t1", "{}"),
+        _use("m1", "t2", "mcp__docker__file_write", action="keep", dest_dir=f"{here}/backup"),
+        _answered("t2", "{}"),
+        _use("m1", "t3", "mcp__docker__file_write", action="keep", dest_dir="/nowhere"),
+        _answered("t3", "refused", is_error=True),
+        _result(),
+    )
+    assert run.saved == ["~/Downloads", f"{here}/backup"]
+    assert agents._elsewhere(run.saved, here) == ["~/Downloads"]
+
+
 def test_the_question_does_not_give_the_answer_away() -> None:
     # Those that only ask for a change have nothing to tell, and are judged by what `done` finds on the daemon.
-    only_done = {"prepare", "freeze", "restart-one", "snapshot", "replace", "get-rid"}
+    only_done = {
+        "prepare",
+        "freeze",
+        "restart-one",
+        "snapshot",
+        "replace",
+        "get-rid",
+        "copy-across",
+        "mount-copy",
+        "tidy",
+    }
     given_away = {task.name for task in agents.TASKS if agents._is_right(task, FACTS, task.prompt(FACTS))}
     assert given_away == only_done
     assert all(TASKS[name].done for name in only_done)

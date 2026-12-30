@@ -17,6 +17,7 @@ import os
 import pkgutil
 import shutil
 import subprocess
+import uuid
 from collections.abc import Generator
 from pathlib import Path
 from typing import Any
@@ -40,6 +41,10 @@ for _tunable in (
     "DOCKER_MCP_SERVER_NO_LABELS",
     # Read at import by `redaction.settings.load()`: a malformed value would abort collection with SystemExit.
     "DOCKER_MCP_SERVER_REDACT_NAMES",
+    # Read at import too, and the tools' descriptions say how long a file is kept.
+    "DOCKER_MCP_SERVER_FILES_DIR",
+    "DOCKER_MCP_SERVER_FILES_LIMIT_GB",
+    "DOCKER_MCP_SERVER_FILES_KEEP_HOURS",
 ):
     os.environ.pop(_tunable, None)
 
@@ -82,6 +87,24 @@ def _pin_registry_to_local_daemon(monkeypatch):
     from docker_mcp import _hosts
 
     monkeypatch.setattr(_hosts, "_registry", {"default": _hosts.Host("default", "unix:///var/run/docker.sock")})
+
+
+@pytest.fixture(scope="session")
+def _files_dir(tmp_path_factory) -> Path:
+    return tmp_path_factory.mktemp("stored-files")
+
+
+@pytest.fixture(autouse=True)
+def stored_files_dir(monkeypatch, _files_dir) -> Path:
+    """Give every test a storage of its own for the files the server saves, in place of the developer's.
+
+    Only a path: nothing is made there until something is saved.
+    """
+    from docker_mcp.backend import _storage
+
+    base = _files_dir / uuid.uuid4().hex
+    monkeypatch.setattr(_storage, "_settings", _storage.Settings(base, 5 * 1024**3, 24.0))
+    return base
 
 
 @pytest.fixture

@@ -11,6 +11,7 @@ from docker_mcp.backend.images import image_remove
 from docker_mcp.backend.volumes import volume_remove
 from docker_mcp.server import _tool_registry
 from tests.integration.conftest import SSH_HOST
+from tests.integration.test_stored_files import FILE_ACTIONS
 
 _IMAGE = "alpine:3"
 _FAILS = ["sh", "-c", "echo 'FATAL no such file' >&2; exit 4"]
@@ -109,10 +110,18 @@ def test_run_makes_what_was_asked_for(new, inspect):
     assert "LEVEL=debug" in config["Env"]
     assert (config["WorkingDir"], config["Hostname"]) == ("/usr", "box")
     assert config["Labels"]["docker-mcp-server.tool"] == "container_run"
-    assert host_config["Binds"] == ["/tmp:/host:ro"]
+    [mount] = document["Mounts"]
+    assert (mount["Type"], mount["Destination"], mount["RW"]) == ("bind", "/host", False)
     assert host_config["Memory"] == 64 * 1024 * 1024
     assert host_config["CpuQuota"] / host_config["CpuPeriod"] == 0.5
     assert host_config["CapAdd"] in (["NET_ADMIN"], ["CAP_NET_ADMIN"])
+
+
+def test_a_folder_the_host_does_not_have_is_not_mounted(call):
+    missing = f"/tmp/not-there-{uuid.uuid4().hex}"
+    for how in ("", ":ro"):  # and has not been made by the first try
+        result = call("create", image=_IMAGE, volumes=[f"{missing}:/data{how}"])
+        assert result.is_error and f"'{missing}' is not there on the Docker host" in result.content[0].text
 
 
 def test_one_that_does_not_stay_up_is_said_not_to(new, write):
@@ -376,4 +385,4 @@ def test_every_action_was_tried():
     """Last, so that an action added later cannot go without a test against a real daemon."""
     if len(_USED) < 2:
         pytest.skip("the tests above were not run with this one")
-    assert _USED == set(_tool_registry["container_write"].tool.actions)
+    assert _USED == set(_tool_registry["container_write"].tool.actions) - FILE_ACTIONS

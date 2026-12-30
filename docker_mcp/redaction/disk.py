@@ -15,14 +15,12 @@ directory is the one the CLI resolves the call's relative paths against: for Com
 first compose file's directory where one is named.
 `tests/test_redaction_disk.py` holds the table to the write tools that take a path.
 
-An archive passed to `container_archive_put` is searched as bytes: a plain tar stores each member's
+An archive passed to `container_upload` is searched as bytes: a plain tar stores each member's
 contents as one contiguous run, so a byte search finds a marker without unpacking it.  A compressed
 archive, which a byte search cannot see into, is refused; each compression is one step in
 `_ARCHIVE_FORMATS`, so a streaming search can be added for one later without changing the rest.
 """
 
-import contextlib
-import io
 import logging
 import os
 import re
@@ -195,9 +193,9 @@ FILE_INPUTS: dict[str, Callable[[dict[str, Any]], list[_Input]]] = {
 NOT_SEARCHED = {
     "buildx_create": "`config` is the builder's own configuration, read by BuildKit, not copied anywhere",
     "buildx_imagetools_create": "`descriptor_files` hold image descriptors, not content",
-    "container_archive_get_to_file": "`dest_path` is written, not read",
-    "container_archive_put": "its archive is searched by `search_archive`",
-    "container_export": "`dest_path` is written, not read",
+    "container_download": "`dest_dir` is written, not read",
+    "container_upload": "its archive is searched by `search_archive` once it is open",
+    "container_export": "`dest_dir` is written, not read",
     "image_import": "a filesystem tarball, usually compressed; not searched (REDACTION.md)",
     "image_load": "an image tarball of compressed layers; not searched (REDACTION.md)",
     "image_save": "`dest_path` is written, not read",
@@ -352,6 +350,8 @@ _ARCHIVE_FORMATS: tuple[tuple[str, bytes, Callable[[IO[bytes]], int | None] | No
     ("bzip2", b"BZh", None),
     ("xz", b"\xfd7zXZ\x00", None),
 )
+# What a compressed archive starts with.
+COMPRESSED = tuple(magic for _, magic, _ in _ARCHIVE_FORMATS)
 
 
 def _member_at(stream: IO[bytes], offset: int) -> str | None:
@@ -375,54 +375,43 @@ def _member_at(stream: IO[bytes], offset: int) -> str | None:
     return None
 
 
-def search_archive(tool: str, arguments: dict[str, Any], label: str) -> None:
-    """Refuse a `container_archive_put` whose archive holds a marker or is compressed, before it runs.
+def search_archive(tool: str, stream: IO[bytes], source: str, label: str) -> None:
+    """Refuse an archive going into a container that holds a marker or is compressed.
 
     Args:
-        tool: the tool's name
-        arguments: the call's arguments: `data` in band, or `from_file`
-        label: the redacted, writable host the call targets
+        tool: the operation that sends it
+        stream: the archive, seekable
+        source: what to call it in an error
+        label: the redacted host it is for
 
     Raises:
         MarkerRefusedError: the archive holds a marker, or is compressed
     """
-    data, from_file = arguments.get("data"), arguments.get("from_file")
-    if data is not None:
-        source, opened = "the archive in `data`", contextlib.nullcontext(io.BytesIO(bytes(data)))
-    elif isinstance(from_file, str):
-        path = Path(os.path.expanduser(from_file))
-        try:
-            handle = path.open("rb")
-        except OSError:
-            return  # the tool reports the file it cannot open, with its own message
-        source, opened = f"the archive {str(path)!r}", handle
-    else:
+    stream.seek(0)
+    head = stream.read(8)
+    stream.seek(0)
+    search: Callable[[IO[bytes]], int | None] = _find_marker
+    for compression, magic, step in _ARCHIVE_FORMATS:
+        if not head.startswith(magic):
+            continue
+        if step is None:
+            raise MarkerRefusedError(
+                f"{tool}: refused before anything ran on host {label!r}: {source} is {compression}-"
+                "compressed, and on a redacted host an archive is searched for "
+                "[REDACTED:...] markers, which cannot be done inside a compressed one. Pass an "
+                "uncompressed tar. See REDACTION.md."
+            )
+        search = step
+        break
+    found = search(stream)
+    if found is None:
         return
-    with opened as stream:
-        head = stream.read(8)
-        stream.seek(0)
-        search: Callable[[IO[bytes]], int | None] = _find_marker
-        for compression, magic, step in _ARCHIVE_FORMATS:
-            if not head.startswith(magic):
-                continue
-            if step is None:
-                raise MarkerRefusedError(
-                    f"{tool}: refused before anything ran on host {label!r}: {source} is {compression}-"
-                    "compressed, and on a redacted host that accepts writes an archive is searched for "
-                    "[REDACTED:...] markers, which cannot be done inside a compressed one. Pass an "
-                    "uncompressed tar. See REDACTION.md."
-                )
-            search = step
-            break
-        found = search(stream)
-        if found is None:
-            return
-        # A member is named only in a plain tar; a later decompressing step reports its own offsets.
-        member = _member_at(stream, found) if search is _find_marker else None
+    # A member is named only in a plain tar; a later decompressing step reports its own offsets.
+    member = _member_at(stream, found) if search is _find_marker else None
     where = f"member {member!r} of {source}" if member is not None else source
     raise MarkerRefusedError(
         f"{tool}: refused before anything ran on host {label!r}: {where} holds a [REDACTED:...] marker. "
         "A marker in an archive is never swapped back, since replacing it would change the member's size. "
         "Remove it, and pass the credential to the container another way, such as an environment or "
-        "container_exec, where a marker is swapped back. See REDACTION.md."
+        "`exec`, where a marker is swapped back. See REDACTION.md."
     )

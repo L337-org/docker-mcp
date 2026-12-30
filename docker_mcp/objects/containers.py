@@ -96,8 +96,6 @@ class ContainerEvent(TypedDict, total=False):  # noqa: DOC601,DOC603
     last_at: str
 
 
-# What Docker's own document and the summary both have, by names that differ only in case.
-IN_BOTH = ("Id", "Name", "Image", "State", "Mounts")
 # The Engine's filters for a container list (its API reference, `ContainerList`), and the states it accepts.
 LIST_FILTERS = frozenset(
     "ancestor annotation before expose exited health id isolation is-task label name network publish since status "

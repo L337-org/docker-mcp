@@ -48,7 +48,7 @@ module per concern:
   the same.  Each image's history is read once.  A container or image removed mid-harvest is skipped.
 - **`wire.py`** - what a call passes through: `prepare` before it, `redact_arrival` as Docker's answer comes in,
   `redact_answer` or `redact_message` on the way out; and `REDACTOR`, the process's one `Redactor`.  It also holds `NO_DAEMON_TOOLS`,
-  `BYTE_TOOLS`, `FILE_TOOLS`, the Compose `.env` harvest and `disable_core_dumps` (called from `main()`).
+  `FILE_TOOLS`, the Compose `.env` harvest and `disable_core_dumps` (called from `main()`).
   A harvest that fails with a library failure refuses the call, with the error worded as
   `LIBRARY_FAILURES` does it: output that might hold a value the harvest could not read is not
   returned.  The connection-control tools are not held up by a harvest, so `system_reconnect` still
@@ -67,7 +67,7 @@ module per concern:
   `_cli.values_by_name` would put on the command line is refused (`ENV_NAME`), by the same test, with
   the two routes that set it inside the container.
 - **`disk.py`** - the search of what a write reads from disk (`FILE_INPUTS`, with Compose tools matched
-  by prefix) and of `container_archive_put`'s archive, refusing on any marker-shaped text.  The
+  by prefix) and of `container_upload`'s archive, refusing on any marker-shaped text.  The
   directories searched are the ones the CLI resolves the call's relative paths against, which for Compose
   and a stack is the first compose file's directory, where the fallback stages `project_dir` or `cwd`.  A
   build context is walked with docker-py's `exclude_paths` and the fallback's `_read_dockerignore`, so what
@@ -135,7 +135,7 @@ read from the daemon is legitimate, it first deals with markers, on every host w
 back on a redacted host that accepts writes, refused everywhere else, since no marker was issued for an unfiltered host.
 Connection control is allowed on a read-only host, so a `system_login` to one has its markers refused here.
 
-For a call to a redacted host it then refuses (the budget; bytes in band), searches the files or archive a write reads
+For a call to a redacted host it then refuses (the budget), searches the files or archive a write reads
 (`disk.py`), and refreshes the harvest.  `redact_arrival` asks the harvest about IDs it has not seen, so a container
 created during the call is covered.  A failure's message is redacted too, and raised without its cause, which holds
 the same text unredacted.  Anything that fails inside redaction fails the call rather than returning output.
@@ -248,8 +248,7 @@ Each is a single table, so adding a case is a one-line change plus its test.
    tool has an entry in `SENT` in `tests/test_tool_contract.py`.
 2. An operation that reaches no daemon and takes no `host` goes in `NO_DAEMON_TOOLS` in
    `docker_mcp/redaction/wire.py`; `tests/test_operations.py` fails until it is there.
-3. One returning raw bytes in band goes in `BYTE_TOOLS`, and one writing daemon output to a file on the server host in
-   `FILE_TOOLS`.  The lists in `REDACTION.md` are held to them by tests in `tests/test_redaction_wire.py`.
+3. One writing daemon output to a file on the server host goes in `FILE_TOOLS`.  The lists in `REDACTION.md` are held to them by tests in `tests/test_redaction_wire.py`.
 4. An operation that filters or pages its own output does it through `_results.keep_matching` and
    `_results.first_page`, which judge a redacted copy and return the original, for the wire to redact.
 

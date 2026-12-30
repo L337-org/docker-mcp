@@ -19,7 +19,7 @@ import inspect
 import re
 import textwrap
 from collections.abc import Callable, Collection, Iterable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from functools import cached_property
 from types import NoneType, UnionType
 from typing import Annotated, Any, Literal, Union, get_args, get_origin, get_type_hints
@@ -66,6 +66,7 @@ class Action:
         rows: the result's key holding its rows, which `match`, `regex`, `limit` and `cursor` then act on.
         in_time_order: the rows run oldest to newest, so the first page is the last of them, a cursor gives earlier
             ones, and `context` applies.
+        text: the rows are lines from the start of a file, so `context` applies to them too.
         largest_first: what to put the rows in order of, largest first, once those of every host are together.
         none_matched: what else to give, from all the rows, when `match` finds none of them.
     """
@@ -73,6 +74,7 @@ class Action:
     run: Callable[..., Any]
     rows: str | None = None
     in_time_order: bool = False
+    text: bool = False
     largest_first: Callable[[dict[str, Any]], float] | None = None
     none_matched: Callable[[list[Any]], dict[str, Any]] | None = None
 
@@ -89,7 +91,8 @@ class Action:
     @cached_property
     def accepts(self) -> frozenset[str]:  # noqa: DOC201 - an attribute
         """Every parameter a call to it can give, besides `action` and `host`."""
-        shared = {name for name in ROW_PARAMETERS if self.rows and (name != CONTEXT or self.in_time_order)}
+        lines = self.in_time_order or self.text
+        shared = {name for name in ROW_PARAMETERS if self.rows and (name != CONTEXT or lines)}
         return frozenset(self.takes) - {HOST} | shared
 
     @property
@@ -111,6 +114,7 @@ def action(
     *,
     rows: str | None = None,
     in_time_order: bool = False,
+    text: bool = False,
     largest_first: Callable[[dict[str, Any]], float] | None = None,
     none_matched: Callable[[list[Any]], dict[str, Any]] | None = None,
 ) -> Callable[[Callable[..., Any]], Action]:
@@ -119,13 +123,14 @@ def action(
     Args:
         rows: the result's key holding its rows, for one that returns a list of things
         in_time_order: its rows run oldest to newest, as a log's lines do
+        text: its rows are the lines of a file, in order
         largest_first: gives the figure in a row that puts the rows in order, largest first
         none_matched: gives what else the result has when `match` finds none of the rows
 
     Returns:
         Callable: a decorator turning the function into an `Action`
     """
-    return lambda run: Action(run, rows, in_time_order, largest_first, none_matched)
+    return lambda run: Action(run, rows, in_time_order, text, largest_first, none_matched)
 
 
 def _optional(parameter: inspect.Parameter) -> inspect.Parameter:
@@ -163,7 +168,9 @@ def _same_meaning(one: inspect.Parameter, other: inspect.Parameter) -> bool:
 
 
 def _one_of(names: Iterable[str]) -> Any:
-    return Literal[tuple(names)]  # pyright: ignore - known only at run time
+    choice: Any = Literal[tuple(names)]  # pyright: ignore - known only at run time
+    # What a rating of the definition counts is how many parameters say something.
+    return Annotated[choice, Field(description="One of those listed above")]
 
 
 @dataclass(frozen=True)
@@ -178,6 +185,7 @@ class Tool:
         target: the parameter naming the object acted on, for errors.
         not_found: what to do when Docker has no such object, added to that error.
         to_change: for a tool that only reads, which to use to change something; a read-only server leaves it out.
+        without: for each domain it names the tools of, what in its description does, and what to say if that is off.
     """
 
     name: str
@@ -187,6 +195,7 @@ class Tool:
     target: str = ""
     not_found: str = ""
     to_change: str = ""
+    without: Mapping[str, Mapping[str, str]] = field(default_factory=dict)
 
     def operation(self, name: str) -> str:
         """The name `docker_mcp/_operations.py` has an action's rules under.
@@ -242,6 +251,21 @@ class Tool:
             for name, action in self.actions.items()
         ]
         return "\n".join([f"{self.about}  {self.to_change}".rstrip(), "", *lines])
+
+    def described(self, off: Collection[str]) -> str:
+        """Its description, for a server with some domains off.
+
+        Args:
+            off: the domains
+
+        Returns:
+            str: the description, which names no tool of theirs
+        """
+        said = self.description
+        for domain in self.without.keys() & set(off):
+            for words, instead in self.without[domain].items():
+                said = said.replace(words, instead)
+        return said
 
     @cached_property
     def signature(self) -> inspect.Signature:  # noqa: DOC201 - an attribute
@@ -310,6 +334,16 @@ def shown(name: str) -> str:
         str: it in quotes, cut when it is longer than any name should be
     """
     return repr(name if len(name) <= _NAME_CHARS else name[:_NAME_CHARS] + "...")
+
+
+def _refuse_elsewhere(tool: Tool, name: object, others: Iterable[Tool]) -> None:
+    # Checked before the arguments, as those it was given fit the action and not this tool.
+    if not isinstance(name, str) or name in tool.actions:
+        return
+    name = name.lower()
+    for other in others:
+        if other.name.removesuffix("_write") == tool.name.removesuffix("_write") and name in other.actions:
+            raise ToolInputError(f'action "{name}" is one of `{other.name}`, not of `{tool.name}`. Nothing was run.')
 
 
 def _refuse_unknown(tool: str, arguments: Iterable[str], accepted: list[str]) -> None:
@@ -421,8 +455,43 @@ def without_nulls(model: type[BaseModel], arguments: dict[str, Any]) -> dict[str
     return {name: value for name, value in arguments.items() if value is not None or name not in optional}
 
 
+def _choices(annotation: Any) -> set[str]:
+    # The words a parameter offers, wherever in its annotation they are.
+    if get_origin(annotation) is Literal:
+        return {choice for choice in get_args(annotation) if isinstance(choice, str)}
+    return {choice for part in get_args(annotation) for choice in _choices(part)}
+
+
+def as_offered(model: type[BaseModel], arguments: dict[str, Any]) -> dict[str, Any]:
+    """The arguments a call gives, with each word that is one of a choice spelt as the choice has it.
+
+    Args:
+        model: the SDK's model of the tool's arguments
+        arguments: the call's arguments, by name
+
+    Returns:
+        dict: the same, but for the case of those; a word that is no choice stays to be refused
+    """
+    spelt = {}
+    for name, value in arguments.items():
+        field = model.model_fields.get(name)
+        choices = _hosts.labels() if name == HOST else _choices(field.annotation) if field else ()
+        if choices and isinstance(value, str | list):
+            words = [_in_its_case(word, choices) for word in (value if isinstance(value, list) else [value])]
+            value = words if isinstance(value, list) else words[0]
+        spelt[name] = value
+    return spelt
+
+
+def _in_its_case(word: Any, choices: Collection[str]) -> Any:
+    if not isinstance(word, str) or word in choices:
+        return word
+    same = [choice for choice in choices if choice.casefold() == word.casefold()]
+    return same[0] if len(same) == 1 else word
+
+
 def check_arguments(  # noqa: DOC502 - raised by the helpers
-    tool: Tool, model: type[BaseModel], arguments: dict[str, Any]
+    tool: Tool, model: type[BaseModel], arguments: dict[str, Any], others: Iterable[Tool] = ()
 ) -> None:
     """Refuse a call whose arguments do not fit, naming what does.
 
@@ -430,13 +499,16 @@ def check_arguments(  # noqa: DOC502 - raised by the helpers
         tool: the tool called
         model: the SDK's model of its arguments
         arguments: the call's arguments, by name
+        others: the tools this server offers, one of which may have the action asked for
 
     Raises:
-        ToolInputError: an argument is unknown, invalid, missing or does not apply to the action
+        ToolInputError: the action is another tool's, or an argument is unknown, invalid, missing or does not apply
+            to it
     """
     # With one host there is no choice to offer, so `host` is not suggested.
     accepted = [name for name in model.model_fields if name != HOST or _hosts.is_multi()]
     given = [name for name in arguments if name != HOST or not tool.takes_host]
+    _refuse_elsewhere(tool, arguments.get("action"), others)
     _refuse_unknown(tool.name, given, accepted)
     _refuse_invalid(tool.name, model, arguments)
     _refuse_for_action(tool, model, arguments)

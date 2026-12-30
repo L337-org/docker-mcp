@@ -271,6 +271,7 @@ _REDACTION_MENTIONS = {
     "MCP_VS_SKILLS.md": False,
     "CONTRIBUTING.md": False,
     "architecture/server.md": False,
+    "architecture/files.md": False,
     "docker_mcp/server.py": False,
     "DOCKERHUB.md": True,
     "claude-plugin/README.md": True,

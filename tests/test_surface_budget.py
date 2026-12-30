@@ -24,26 +24,32 @@ import os
 import subprocess
 import sys
 from dataclasses import dataclass
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
+
+from docker.errors import NotFound
 
 from tests.conftest import docker_clients
+from tests.test_archives import DIR, tar
 from tests.test_container_tool import Docker, made
-from tests.test_tool_contract import CALLS, EXAMPLES
+from tests.test_files import keep_as_stored
+from tests.test_tool_contract import CALLS, EXAMPLES, with_new_places
 
 # Each tool, prompt or resource added raises its ceiling to what it measures plus about two per cent: enough that
 # ordinary rewording does not trip the gate, little enough that real growth does.
-MAX_SINGLE_TOOL_WIRE_BYTES = 16_360
-MAX_TOOL_WIRE_BYTES = 28_690
+MAX_SINGLE_TOOL_WIRE_BYTES = 19_260
+MAX_TOOL_WIRE_BYTES = 46_940
 MAX_PROMPT_WIRE_BYTES = 0
 MAX_RESOURCE_WIRE_BYTES = 0  # resources and templates together
 # The default rendering only: the host caveat adds to it, and `tests/test_server.py` checks the longest
 # rendering against `INSTRUCTIONS_CHAR_LIMIT`, so this ceiling only has to stop the default creeping up.
-MAX_INSTRUCTIONS_BYTES = 660
-MAX_TOTAL_WIRE_BYTES = 29_340
+MAX_INSTRUCTIONS_BYTES = 725
+MAX_TOTAL_WIRE_BYTES = 47_670
 # What each action's default result may take on the sample objects below, held to the same two per cent.
 MAX_DEFAULT_RESULT_BYTES = {
     "container list": 5_039,
-    "container inspect": 955,
+    "container contents": 150,
+    "container read": 3_130,
+    "container inspect": 966,
     "container logs": 10_097,
     "container stats": 361,
     "container stats of all": 7_880,
@@ -66,6 +72,17 @@ MAX_DEFAULT_RESULT_BYTES = {
     "container_write remove": 135,
     "container_write prune": 1_299,
     "container_write prune with dry_run": 2_870,
+    "container_write download": 156,
+    "container_write download with extract, dest_dir": 340,
+    "container_write upload": 168,
+    "container_write export": 134,
+    # Those that write one give its path, which is as long as the test's own directory.
+    "file list": 445,
+    "file contents": 4_794,
+    "file read": 3_200,
+    "file_write expand": 830,
+    "file_write keep": 260,
+    "file_write delete": 62,
 }
 
 # Measured in a child, because this process also has the tools `tests/stand_in.py` registers.
@@ -202,12 +219,30 @@ def _busy_container(number: int):
     return container
 
 
-def test_default_results_stay_within_budget(ask) -> None:
+def test_default_results_stay_within_budget(ask, monkeypatch, tmp_path) -> None:
     """What a call costs an agent that asked for nothing in particular, on twenty containers like the one above.
 
     A definition is paid for once a session and a result on every call, so the results are the larger cost.
     """
     docker_client = Docker(*map(_busy_container, range(20)))
+    # A folder of settings as a service has it.
+    setting = "".join(f"setting_{line:03} = value-{line}\n" for line in range(120))
+    pages = [(f"etc/service.d/{number:02}-part.conf", setting) for number in range(60)]
+    settings = tar(("etc", *DIR), ("etc/app.conf", setting), ("etc/service.d", *DIR), *pages)
+    keep_as_stored(monkeypatch, settings)
+    web = docker_client.containers.get("shop-service1-1")
+    downloaded = web.get_archive
+
+    def get_archive(path):
+        if path == "/etc/app.conf":
+            return iter([tar(("app.conf", setting)).getvalue()]), {}
+        if path != "/etc/etc":  # where the upload puts it
+            return downloaded(path)
+        if not web.put_archive.called:
+            raise NotFound("no such file", MagicMock(status_code=404))
+        return iter([settings.getvalue()]), {}
+
+    web.get_archive = get_archive
     events = [{"time": 1767323045 + index, "Action": "start"} for index in range(10)]
     with (
         docker_clients(return_value=docker_client),
@@ -216,7 +251,9 @@ def test_default_results_stay_within_budget(ask) -> None:
         sizes = {}
         for tool, action, arguments in CALLS:
             named = {key: "shop-service1-1" if value == "web" else value for key, value in arguments.items()}
-            result = ask(tool, action=action, **named)
+            if tool == "file_write":
+                keep_as_stored(monkeypatch, settings)  # again, as the last action may have moved it
+            result = ask(tool, action=action, **with_new_places(named, tmp_path))
             assert not result.is_error, result.content[0].text
             call = f"{tool} {action}"
             if call in sizes:

@@ -58,14 +58,22 @@ OPERATIONS: dict[str, Effect] = {
     "container_top": Effect.READ_ONLY,
     "container_exec": Effect.MUTATING,
     "container_commit": Effect.MUTATING,
+    "container_contents": Effect.READ_ONLY,
     "container_diff": Effect.READ_ONLY,
     "container_diagnose": Effect.READ_ONLY,
+    "container_read": Effect.READ_ONLY,
     "container_rename": Effect.MUTATING,
     "container_update": Effect.MUTATING,
-    "container_export": Effect.MUTATING,  # can write a file on the server host (dest_path)
-    "container_archive_get": Effect.READ_ONLY,
-    "container_archive_get_to_file": Effect.MUTATING,  # writes a file on the server host
-    "container_archive_put": Effect.MUTATING,
+    "container_download": Effect.MUTATING,  # writes a file on the server host, as does an export
+    "container_upload": Effect.MUTATING,
+    "container_export": Effect.MUTATING,
+    # the files this server saved
+    "file_list": Effect.READ_ONLY,
+    "file_contents": Effect.READ_ONLY,
+    "file_read": Effect.READ_ONLY,
+    "file_expand": Effect.MUTATING,
+    "file_keep": Effect.MUTATING,
+    "file_delete": Effect.DESTRUCTIVE,
     # images
     "image_build": Effect.MUTATING,
     "image_inspect": Effect.READ_ONLY,

@@ -4,4 +4,4 @@ Importing this package is what registers everything: each module decorates its f
 import time, so a module missing from here is a domain the server does not advertise.
 """
 
-from docker_mcp.tools import containers  # noqa: F401
+from docker_mcp.tools import containers, files  # noqa: F401

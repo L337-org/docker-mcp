@@ -78,15 +78,16 @@ def test_vars_is_offered_by_exactly_the_cli_tools_that_take_a_credential_and_nev
     assert _tools_taking_vars_in_child(["DOCKER_MCP_SERVER_READONLY=1"]) == set()
 
 
-def test_the_file_tools_are_exactly_the_registered_tools_that_write_to_dest_path():
+def test_the_file_tools_are_exactly_the_operations_that_write_to_a_place_they_are_given():
     from docker_mcp.redaction import wire
 
-    taking_dest_path = {
-        name
-        for name, registered in _registered_tools().items()
-        if "dest_path" in (registered.parameters.get("properties") or {})
+    given_a_place = {
+        record.tool.operation(name)
+        for record in _tool_registry.values()
+        for name, action in record.tool.actions.items()
+        if {"dest_dir", "dest_path"} & set(action.takes)
     }
-    assert set(wire.FILE_TOOLS) == taking_dest_path
+    assert set(wire.FILE_TOOLS) == given_a_place
 
 
 def _registered_tools() -> dict:
@@ -111,7 +112,7 @@ def test_the_server_offers_these_tools_and_no_prompts_or_resources():
     result = subprocess.run(  # noqa: S603 - fixed argv, sys.executable, no shell; trusted test input
         [sys.executable, "-c", code], capture_output=True, text=True, env=_env_with([]), check=True
     )
-    assert result.stdout.splitlines() == ["['container', 'container_write']", "0", "0", "0"]
+    assert result.stdout.splitlines() == ["['container', 'container_write', 'file', 'file_write']", "0", "0", "0"]
 
 
 def test_every_tool_is_registered_by_default():
@@ -245,6 +246,22 @@ def test_no_destructive_env_registers_exactly_the_non_destructive_tools():
 
 @pytest.mark.parametrize("switch", [None, "DOCKER_MCP_SERVER_READONLY=1", "DOCKER_MCP_SERVER_NO_DESTRUCTIVE=1"])
 def test_a_description_names_no_tool_that_is_left_out(switch):
+    described = _descriptions([switch] if switch else [])
+    named = {name for text in described.values() for name in _ALL_TOOLS if f"`{name}`" in text}
+    assert named <= described.keys()
+    assert ("container_write" in named) == (switch != "DOCKER_MCP_SERVER_READONLY=1")
+
+
+def test_a_description_names_no_tool_of_a_domain_that_is_off():
+    described = _descriptions(["DOCKER_MCP_SERVER_DISABLE=files"])
+    off = _names_by_domain("files")
+    assert off and not off & described.keys()
+    # What `download` gives is called `file` too, whether or not there is a tool of that name.
+    text = "\n".join(described.values()).replace("give a `file` to pass on", "")
+    assert [name for name in off if f"`{name}`" in text] == []
+
+
+def _descriptions(env_vars: list[str]) -> dict[str, str]:
     code = (
         "import json, docker_mcp\n"
         "from docker_mcp import server\n"
@@ -254,13 +271,10 @@ def test_a_description_names_no_tool_that_is_left_out(switch):
         [sys.executable, "-c", code],
         capture_output=True,
         text=True,
-        env=_env_with([switch] if switch else []),
+        env=_env_with(env_vars),
         check=True,
     )
-    described = json.loads(result.stdout)
-    named = {name for text in described.values() for name in _ALL_TOOLS if f"`{name}`" in text}
-    assert named <= described.keys()
-    assert ("container_write" in named) == (switch != "DOCKER_MCP_SERVER_READONLY=1")
+    return json.loads(result.stdout)
 
 
 def test_default_env_registers_all_tools():
@@ -1008,6 +1022,8 @@ DELIBERATE_CRASHES = {
     # `SystemExit` on an unreadable DOCKER_MCP_SERVER_REDACT or DOCKER_MCP_SERVER_REDACT_NAMES, for the same
     # reason as the DOCKER_MCP_SERVER_HOSTS one above: raised at import, before there is a client to tell.
     ("redaction/settings.py", "load"): 2,
+    # `SystemExit` on a storage setting that cannot be read, for the same reason.
+    ("backend/_storage.py", "load"): 1,
     # Pickling a stored credential would copy it out of this process's memory; only a programming error
     # tries, and no caller can act on the refusal, so its text belongs in the log.
     ("redaction/store.py", "__reduce__"): 1,
@@ -1204,22 +1220,6 @@ def test_a_bare_builtin_raise_is_a_deliberate_crash_or_a_mistake():
         "DockerMcpError subclass (see docker_mcp/exceptions.py) so the caller is told why, or add "
         "the site above with the reason its text belongs only in the log"
     )
-
-
-def test_under_global_redaction_the_byte_tools_are_not_offered():
-    code = (
-        "import asyncio, docker_mcp, tests.stand_in; from docker_mcp.server import mcp; "
-        "print('container_archive_get' in {t.name for t in asyncio.run(mcp.list_tools())})"
-    )
-
-    def run(env_vars):
-        result = subprocess.run(  # noqa: S603 - fixed argv, sys.executable, no shell; trusted test input
-            [sys.executable, "-c", code], capture_output=True, text=True, env=_env_with(env_vars), check=True
-        )
-        return result.stdout.strip()
-
-    assert run(["DOCKER_MCP_SERVER_REDACT=1"]) == "False"
-    assert run([]) == "True"
 
 
 def test_the_docstring_exemption_names_the_decorators_in_use() -> None:

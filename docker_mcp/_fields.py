@@ -56,23 +56,23 @@ def _spelt(name: str, known: Iterable[str]) -> str | None:
     return same[0] if len(same) == 1 else None
 
 
-def as_spelt(fields: Iterable[str] | None, known: Iterable[str], in_both: Iterable[str]) -> list[str] | None:
+def as_spelt(fields: Iterable[str] | None, known: Iterable[str]) -> list[str] | None:
     """The fields asked for as the summary spells them, before anything is read.
 
     Args:
         fields: the fields asked for, in any case, or None
         known: the summary's fields
-        in_both: the top-level keys of Docker's own document that differ from one of those only in case
 
     Returns:
         list or None: a summary's field, or else a path, for each; None when none were asked for
     """
     if fields is None:
         return None
-    known, in_both, spelt = list(known), set(in_both), []
+    known, spelt = list(known), []
     for field in fields:
-        # `State` is Docker's own and `state` the summary's, so what is spelt right for either is that one.
-        found = field if field in in_both else _spelt(field, known)
+        # Where Docker's document has one too, such as `State`, the summary's is still what was wanted: a word, and not
+        # everything about it.  What is in Docker's is had by a path, such as `State.Pid`.
+        found = _spelt(field, known)
         # Any other name is looked for in the document itself, in any case, so nothing here need know what Docker has.
         spelt.append(found or (field if _looks_raw(field) else field[:1].upper() + field[1:]))
     return spelt

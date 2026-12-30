@@ -47,6 +47,11 @@ Set these in the plugin's settings in Claude Code (`/plugin`).  All are optional
   **This reduces accidental exposure only.  It is not access control**, and an agent that can run
   commands in a container can still read a credential.  Use it with read-only mode, and read
   [REDACTION.md](https://github.com/L337-org/docker-mcp/blob/main/REDACTION.md) first.
+- **Folder for stored files**: where files taken out of containers are kept until they expire.  Blank uses the
+  server's own folder under your home directory.
+- **Most space for stored files (GB)**: when they reach this, those used longest ago are deleted first.
+  10 unless you change it, and never more than half of the free space.
+- **Hours to keep stored files**: how long after its last use one is deleted.  24 unless you change it.
 - **Redacted variable names**: extra variable names whose values redaction treats as credentials,
   with `*` and `?` globs and `!` to exclude a built-in name.  Names only, never values.
 

@@ -435,9 +435,9 @@ _ASKED = {
     "container_update": ("web", {"mem_limit": "1g"}),
 }
 # A container removed is not there to diagnose, and Docker's events for an exec are not read.
-_UNRECORDED = {"container_remove", "container_prune", "container_exec", "container_archive_put"}
+_UNRECORDED = {"container_remove", "container_prune", "container_exec", "container_upload"}
 # Made of others here, or writing on the server's side.
-_NOT_ONE_CHANGE = {"container_run", "container_export", "container_archive_get_to_file"}
+_NOT_ONE_CHANGE = {"container_run", "container_export", "container_download"}
 
 
 @pytest.mark.parametrize(
@@ -546,11 +546,6 @@ def test_one_killed_by_no_request_is_not_left_without_a_cause():
     # Somebody did ask, or Docker noted the reason.
     assert "Nobody" not in found(killed(19.5, 9), died(20, 137), code=137)[0]
     assert "Nobody" not in found(event(19.5, "oom"), died(20, 137), code=137)[0]
-
-
-def test_when_a_container_was_last_signalled():
-    assert diagnosis.last_signalled([killed(5, 1), killed(20.25, 1)]) == datetime.fromtimestamp(20.25, UTC)
-    assert diagnosis.last_signalled([]) is None
 
 
 def test_an_end_docker_is_about_to_tell_of_is_known_to_be_missing():

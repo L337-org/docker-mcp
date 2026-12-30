@@ -45,10 +45,10 @@ def test_a_filter_docker_does_not_have_is_refused_with_the_ones_it_has():
 
 
 def test_two_values_are_refused_only_where_docker_reads_one():
-    one_only = {"since": "created_after"}
-    with pytest.raises(ToolInputError, match="`created_after` and `since` in `filters`"):
-        filters({"since": "a"}, {"since": "b"}, one_only=one_only)
-    assert filters({"since": "a"}, {"since": "a"}, one_only=one_only) == {"since": ["a", "a"]}
+    one_only = ("since",)
+    with pytest.raises(ToolInputError, match="`since` in `filters` takes one value"):
+        filters({"since": ["a", "b"]}, one_only=one_only)
+    assert filters({"since": "a"}, one_only=one_only) == {"since": ["a"]}
     assert filters({"label": "a"}, {"label": "b"}, one_only=one_only) == {"label": ["a", "b"]}
 
 

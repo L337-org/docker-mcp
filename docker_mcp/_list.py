@@ -23,6 +23,9 @@ Filters = Annotated[
     dict[str, str | int | bool | list[str]] | None, Field(description="Docker's other filters for a list")
 ]
 
+# The Engine's filters whose values are its own words, each of them in small letters.
+_WORDS = ("status", "health")
+
 
 def several(value: Any) -> list[Any]:
     """The values given to a parameter that takes one or a list.
@@ -50,7 +53,8 @@ def labels_wanted(label: str | list[str] | None, project: str | None) -> list[st
     Returns:
         list: every label an object must have
     """
-    return several(label) + ([f"{COMPOSE_LABEL}project={project}"] if project else [])
+    # Compose accepts a project's name only in small letters.
+    return several(label) + ([f"{COMPOSE_LABEL}project={project.lower()}"] if project else [])
 
 
 def engine_filters(
@@ -58,7 +62,7 @@ def engine_filters(
     accepted: Collection[str],
     of: str,
     named: Mapping[str, Any],
-    one_only: Mapping[str, str] | None = None,
+    one_only: Collection[str] = (),
 ) -> dict[str, list[Any]]:
     """The Engine's filters for a list, from `filters` and from the parameters that name the common ones.
 
@@ -67,7 +71,7 @@ def engine_filters(
         accepted: every filter the Engine has for this list; it ignores some it does not know, and lists everything
         of: what is listed, in the plural, for the error
         named: what the parameters were given, by the Engine's name for each
-        one_only: the filters the Engine reads only one value of, each with the parameter that names it
+        one_only: the filters the Engine reads only one value of
 
     Returns:
         dict: every value asked for, by the Engine's name
@@ -76,21 +80,22 @@ def engine_filters(
         ToolInputError: the Engine has no such filter for these, or reads only one of the values
     """
     chosen: dict[str, list[Any]] = {}
-    for key, value in (filters or {}).items():
+    for given, value in (filters or {}).items():
+        key = given.lower()
         if key not in accepted:
             near = closest(key, accepted)
             hint = f"did you mean `{near}`? " if near else ""
             raise ToolInputError(
                 f"`filters` has a key Docker does not accept for {of}: {hint}It accepts {names(sorted(accepted))}."
             )
-        chosen[key] = several(value)
+        chosen[key] = [str(item).lower() for item in several(value)] if key in _WORDS else several(value)
     for key, value in named.items():
         if value:
             chosen.setdefault(key, []).extend(several(value))
-    for key, parameter in (one_only or {}).items():
+    for key in one_only:
         # Docker acts on only one of several, without saying which.
         if len(set(map(str, chosen.get(key, [])))) > 1:
-            raise ToolInputError(f"give one value: `{parameter}` and `{key}` in `filters` are the same filter.")
+            raise ToolInputError(f"`{key}` in `filters` takes one value, and was given several.")
     return chosen
 
 
