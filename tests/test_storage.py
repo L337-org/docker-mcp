@@ -424,10 +424,11 @@ def free(monkeypatch, *left):
 GB = 1024**3
 
 
-def test_the_limit_nobody_chose_is_ten_gigabytes_or_half_of_what_there_is_room_for(tmp_path, clock, monkeypatch):
-    storage = Storage(tmp_path, limit=None, keep_seconds=HOUR, clock=clock)
+@pytest.mark.parametrize("most", [10 * GB, 40 * GB])
+def test_the_limit_is_what_was_set_or_half_of_what_there_is_room_for(tmp_path, clock, monkeypatch, most):
+    storage = Storage(tmp_path, limit=most, keep_seconds=HOUR, clock=clock)
     free(monkeypatch, 100 * GB)
-    assert storage.limit == 10 * GB
+    assert storage.limit == most
     free(monkeypatch, 6 * GB)
     assert storage.limit == 3 * GB
     # What is stored already does not make it smaller.
@@ -438,7 +439,17 @@ def test_the_limit_nobody_chose_is_ten_gigabytes_or_half_of_what_there_is_room_f
         raise OSError("not supported")
 
     monkeypatch.setattr(shutil, "disk_usage", unknown)
-    assert storage.limit == 10 * GB
+    assert storage.limit == most
+
+
+def test_what_to_do_about_the_limit_depends_on_what_sets_it(storage, monkeypatch):
+    with pytest.raises(ToolInputError, match="or have the user raise DOCKER_MCP_SERVER_FILES_LIMIT_GB"):
+        save(storage, noise(5000))
+    storage._limit = GB
+    monkeypatch.setattr(_storage, "LEAVE_FREE", 0)
+    free(monkeypatch, 1000)
+    with pytest.raises(ToolInputError, match="than the 500 B .* or have the user free some of the disk"):
+        save(storage, noise(5000))
 
 
 @pytest.mark.parametrize("dest", [None, "out.tar"])
@@ -578,7 +589,7 @@ def test_the_settings_say_where_how_much_and_how_long(monkeypatch, tmp_path):
 
 def test_what_is_left_blank_is_the_default(monkeypatch):
     chosen = _load(monkeypatch, DIR="", LIMIT_GB=" ", KEEP_HOURS="")
-    assert (chosen.limit, chosen.hours) == (None, 24.0)
+    assert (chosen.limit, chosen.hours) == (10 * GB, 24.0)
 
 
 @posix

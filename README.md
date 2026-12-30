@@ -398,7 +398,7 @@ The server's folder is for the server alone: no tool gives a path into it, and n
 Files outlast a restart, and several servers run by one user share the same folder. Nothing is saved that would leave less than 1 GB free on the disk. Three variables change where they are and how long for; a value that cannot be read stops the server at startup:
 
 - **`DOCKER_MCP_SERVER_FILES_DIR`** - the folder to make `docker-mcp-server` in. By default `$XDG_STATE_HOME`, or `~/.local/state` without it; on Windows `%LOCALAPPDATA%`.
-- **`DOCKER_MCP_SERVER_FILES_LIMIT_GB`** - the most gigabytes that all temporary files may take, compressed, such as `20` or `0.5`. By default `10`, or half of the free space if that is less. It is also the most that the files of one archive may take when expanded.
+- **`DOCKER_MCP_SERVER_FILES_LIMIT_GB`** - the most gigabytes that all temporary files may take, compressed, such as `20` or `0.5`. By default `10`. Whatever it is set to, they never take more than half of the free space. It is also the most that the files of one archive may take when expanded.
 - **`DOCKER_MCP_SERVER_FILES_KEEP_HOURS`** - how many hours after its last use a temporary file is deleted. By default `24`.
 
 The Claude Desktop extension and the Claude Code plugin have all three in their settings.

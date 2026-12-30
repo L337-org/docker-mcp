@@ -84,10 +84,11 @@
       "required": false
     },
     "files_limit_gb": {
-      "type": "string",
+      "type": "number",
       "title": "Most space for stored files (GB)",
-      "description": "When stored files reach this, those used longest ago are deleted first. A number, such as 20. Blank = 10, or half of the free space if that is less.",
-      "required": false
+      "description": "When stored files reach this, those used longest ago are deleted first. They never take more than half of the free space, whatever is set here.",
+      "required": false,
+      "default": 10
     },
     "files_keep_hours": {
       "type": "number",

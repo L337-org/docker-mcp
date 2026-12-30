@@ -226,14 +226,12 @@ def _unwritable(path: Path, exc: OSError) -> CapabilityError:
 class Storage:
     """The stored files, in one directory.  Thread-safe, and safe to share with other servers."""
 
-    def __init__(
-        self, base: Path, *, limit: int | None, keep_seconds: float, clock: Callable[[], float] = time.time
-    ) -> None:
+    def __init__(self, base: Path, *, limit: int, keep_seconds: float, clock: Callable[[], float] = time.time) -> None:
         """Say where it is.  Nothing is made there until something is saved.
 
         Args:
             base: the directory to make the storage in
-            limit: the most bytes the temporary files may take together, or None for as much as is reasonable
+            limit: the most bytes the temporary files may take together, however much room there is
             keep_seconds: how long after its last use a temporary file is deleted
             clock: the time, in seconds since 1970
         """
@@ -356,19 +354,20 @@ class Storage:
         Returns:
             int: bytes
         """
-        return sum(stored.takes for stored in self.all() if not stored.kept)
+        if not self._index.exists():
+            return 0
+        with self._transaction() as index:
+            return sum(stored.takes for stored in self._rows(index, "WHERE NOT kept") if not self._is_due(stored))
 
     @property
     def limit(self) -> int:  # noqa: DOC201 - an attribute
         """The most bytes the temporary files may take together, and the files of one that is expanded."""
-        return self._limit or self._most(self.used())
+        return self._most(self.used())
 
     def _most(self, used: int) -> int:
-        if self._limit is not None:
-            return self._limit
         free = _free(self.root)
         # What they take now is room for them too, or the limit would fall as they were saved.
-        return DEFAULT_LIMIT if free is None else min(DEFAULT_LIMIT, (free + used) // 2)
+        return self._limit if free is None else min(self._limit, (free + used) // 2)
 
     def find(self, name: str) -> Stored:
         """A stored file.
@@ -577,9 +576,11 @@ class Storage:
             yield chunk
 
     def _no_room(self, why: str, limit: int) -> ToolInputError:
+        # Less than was set is half of the disk's free space, which raising the setting would not change.
+        more = f"raise {LIMIT_VAR}" if limit == self._limit else "free some of the disk, half of which they may take"
         return ToolInputError(
             f"{why} the {readable_size(limit)} there is for temporary files, so nothing was saved. Give a "
-            f"`dest_path` to keep it elsewhere, delete temporary files, or have the user raise {LIMIT_VAR}."
+            f"`dest_path` to keep it elsewhere, delete temporary files, or have the user {more}."
         )
 
     def _committed(  # noqa: DOC503 - anything else is raised again as it is
@@ -760,12 +761,12 @@ class Settings:
 
     Attributes:
         base: the directory to make the storage in.
-        limit: the most bytes the temporary files may take together, or None where nothing was chosen.
+        limit: the most bytes the temporary files may take together.
         hours: how long after its last use a temporary file is deleted.
     """
 
     base: Path
-    limit: int | None
+    limit: int
     hours: float
 
 
@@ -794,7 +795,7 @@ def _number(name: str, of: str) -> float | None:
 def _parsed() -> Settings:
     limit, hours = _number(LIMIT_VAR, "gigabytes"), _number(HOURS_VAR, "hours")
     base = (read_env(DIRECTORY_VAR) or "").strip()
-    most = None if limit is None else int(limit * _GB)
+    most = DEFAULT_LIMIT if limit is None else int(limit * _GB)
     return Settings(_absolute(base) if base else _default_base(), most, DEFAULT_HOURS if hours is None else hours)
 
 
