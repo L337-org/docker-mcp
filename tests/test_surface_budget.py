@@ -49,7 +49,7 @@ MAX_DEFAULT_RESULT_BYTES = {
     "container list": 5_039,
     "container contents": 150,
     "container read": 3_130,
-    "container inspect": 955,
+    "container inspect": 966,
     "container logs": 10_097,
     "container stats": 361,
     "container stats of all": 7_880,

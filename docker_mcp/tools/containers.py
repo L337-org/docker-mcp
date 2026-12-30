@@ -130,9 +130,10 @@ class Diagnosis(Result):  # noqa: DOC601,DOC603
     usage: NotRequired[Usage]
 
 
-# Said in the result, as agents read the whole of Docker's document to make sure of it.
 # Docker does not say whether a MAC address was asked for.
-_THE_REST = "Any other setting but a MAC address is the default, of Docker or of the image."
+_THE_REST = "Any other setting but a MAC address is {}the default, of Docker or of the image."
+# Those that agents read from Docker's document, even so, to make sure of them.
+_LOOKED_FOR: tuple[Literal["environment", "mounts", "ports"], ...] = ("environment", "mounts", "ports")
 
 # What several actions take, each once so that it means the same to all of them.
 _Name = Annotated[str, Field(description="Name or ID")]
@@ -316,6 +317,18 @@ def _in_words(
 # --- one container ----------------------------------------------------------------------------------
 
 
+def _not_shown(summary: Container, document: dict[str, Any]) -> str:
+    # The settings most looked for are named, since a summary that only leaves them out is not believed.
+    unset: list[str] = [name for name in _LOOKED_FOR if not summary.get(name)]
+    if not (document.get("Config") or {}).get("Entrypoint"):
+        unset.append("entrypoint")
+    if "restart_policy" not in summary:
+        unset.append("restart policy")
+    if not unset:
+        return _THE_REST.format("")
+    return f"Not set: {', '.join(unset)}.{_SPACE}{_THE_REST.format('also ')}"
+
+
 @action()
 def _inspect(  # noqa: DOC101,DOC103,DOC201
     host: str | None, container: _Name, fields: Fields = None, full: Full = False
@@ -326,7 +339,7 @@ def _inspect(  # noqa: DOC101,DOC103,DOC201
     if full or (fields is not None and "status" not in fields):
         return OneContainer(container=select(model.summary(document), document, fields, full))
     summary, unread = _in_words(document, host)
-    rest = _THE_REST if fields is None else None
+    rest = _not_shown(summary, document) if fields is None else None
     chosen = select(summary, document, fields, full)
     return OneContainer(container=chosen, **drop_none(not_shown=rest, unavailable=unread))
 

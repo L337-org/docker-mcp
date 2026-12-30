@@ -258,6 +258,21 @@ def test_a_cursor_is_refused_for_another_call(daemon, read, refused):
 # --- one container -------------------------------------------------------------------------------
 
 
+def test_inspect_names_the_usual_settings_that_are_not_set(daemon, read):
+    rest = "Any other setting but a MAC address is also the default, of Docker or of the image."
+    document = daemon.found["web"].attrs
+    document["Config"] |= {"Env": [], "Entrypoint": None}
+    document |= {"Mounts": [], "HostConfig": {}, "NetworkSettings": {}}
+    told = read("inspect", container="web")["not_shown"]
+    assert told == f"Not set: environment, mounts, ports, entrypoint, restart policy.  {rest}"
+    document["Config"] |= {"Env": ["LEVEL=debug"], "Entrypoint": ["/start"]}
+    assert read("inspect", container="web")["not_shown"] == f"Not set: mounts, ports, restart policy.  {rest}"
+    document["Mounts"] = [{"Type": "bind", "Source": "/srv", "Destination": "/data", "RW": True}]
+    document["HostConfig"] = {"RestartPolicy": {"Name": "always"}}
+    document["NetworkSettings"] = {"Ports": {"80/tcp": [{"HostIp": "127.0.0.1", "HostPort": "8080"}]}}
+    assert read("inspect", container="web")["not_shown"] == rest.replace("also ", "")
+
+
 def test_inspect_gives_the_summary_some_fields_or_the_document(daemon, read):
     daemon.found["web"].attrs["Config"]["Labels"] = {"traefik.enable": "", "team": "x"}
     summary = read("inspect", container="web")["container"]
