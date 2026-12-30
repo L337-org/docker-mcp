@@ -229,11 +229,6 @@ jobs:
       - name: Run pytest
         run: uv run pytest -v
 
-      - name: Check the tool definitions as the Glama rating does, without a model
-        # A step and not a job of its own, so that this job being required covers it.  The script brings
-        # `tdqs` in an environment of its own: in ours it would hold back the version of `mcp`.
-        run: uv run scripts/measure-definitions.py --lint
-
   ruff-run:
     # Runs ruff lint + format checks. `uv run` (not `uvx`) so the ruff version is the
     # dev-group pin resolved through uv.lock — the same version pre-commit hooks run
@@ -267,6 +262,31 @@ jobs:
 
       - name: Run ruff format check
         run: uv run ruff format --check .
+
+  definitions-lint:
+    # What the rating on Glama takes marks off a tool definition for without a model.  NOT a required
+    # check, on purpose: it uses the newest release of Glama's method and of all that needs, so it can
+    # fail with nothing wrong in the pull request.  Look at why before merging past it.
+    runs-on: [ubuntu-latest]
+    name: Check tool definitions
+    timeout-minutes: 5
+    steps:
+      - name: Check out source repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Set up Python environment
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.14"
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+
+      - name: Install dependencies
+        run: uv sync --all-groups --locked
+
+      - name: Check the definitions as the rating does
+        run: uv run scripts/measure-definitions.py --lint
 
   pydoclint-run:
     # Checks that each docstring agrees with its signature. ruff's D rules cannot: D417 only

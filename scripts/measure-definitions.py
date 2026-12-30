@@ -1,7 +1,9 @@
 #!/usr/bin/env -S uv run --script
 # /// script
 # requires-python = ">=3.14"
-# dependencies = ["tdqs==0.1.0"]
+# dependencies = ["tdqs"]
+# [tool.uv]
+# upgrade = true
 # ///
 """Score the tools' definitions as Glama does for the rating this project shows, on your own Claude login.
 
@@ -20,7 +22,8 @@ ANTHROPIC_AUTH_TOKEN are not passed on, so a key in the shell is never charged b
 fails if a definition would lose marks whatever a model made of it.
 
 `tdqs` is in this script's own environment and not among the project's development dependencies, since it would
-hold the `mcp` the server is built and tested with to the versions it works with itself.
+hold the `mcp` the server is built and tested with to the versions it works with itself.  It is the newest there
+is at each run, and not pinned, so that this marks as Glama does now.
 
 What is reported:
 
@@ -34,8 +37,8 @@ Marks for one wording vary from run to run.  So compare averages, from one model
 difference inside the spread of the runs as a change.  Glama may use another model, so its figure
 will not be the same.
 
-With `--against`, a tool whose definition is the same on both sides is scored once.  To take up a newer
-version of the method, change the version of `tdqs` above, and score both sides again.
+With `--against`, a tool whose definition is the same on both sides is scored once.  Score both sides in one
+run, as the method may have changed since an earlier one.
 """
 
 import argparse
