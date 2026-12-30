@@ -141,7 +141,7 @@ class Sending(NamedTuple):
     Attributes:
         archive: the archive, at its start.
         called: what to call it in an error.
-        size: how many bytes it is.
+        size: how many bytes the files in it take, or for a compressed one from elsewhere, how many it is.
         files: how many files are in it, or None for a compressed one from elsewhere.
     """
 
@@ -167,7 +167,7 @@ def to_send(file: str) -> Generator[Sending]:
     if _storage.is_reference(file):
         kept = storage()
         with kept.opened(kept.find(file), whole=True) as (archive, stored):
-            yield Sending(archive, repr(file), stored.size, stored.files)
+            yield Sending(archive, repr(file), _archives.size_of_files(archive), stored.files)
         return
     path = host_read_path(file)
     if path.resolve().is_relative_to(storage().root.resolve()):
@@ -177,7 +177,9 @@ def to_send(file: str) -> Generator[Sending]:
     if path.exists() and not path.is_file():
         raise ToolInputError(f"{str(path)!r} is not a file.")
     with open_host_read_file(file) as archive:
-        yield Sending(archive, repr(str(path)), path.stat().st_size, _count_to_send(archive, path))
+        files = _count_to_send(archive, path)
+        size = path.stat().st_size if files is None else _archives.size_of_files(archive)
+        yield Sending(archive, repr(str(path)), size, files)
 
 
 def _count_to_send(archive: IO[bytes], path: Path) -> int | None:

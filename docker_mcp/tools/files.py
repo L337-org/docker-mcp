@@ -114,7 +114,7 @@ def _expand(  # noqa: DOC101,DOC103,DOC201
     empty `dest_dir`.  Links lead to the same file there, or are left out if it is not in the archive.
     """
     stored, place, written = backend.file_expand(file, dest_dir, path)
-    return backend.redacted(model.expanded(stored, backend.storage().expires_at(stored), place, written), stored.origin)
+    return backend.redacted(model.expanded(place, written, stored, backend.storage().expires_at(stored)), stored.origin)
 
 
 @action()

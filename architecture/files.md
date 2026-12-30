@@ -36,6 +36,8 @@ Docker.  What a user can do with them is in the README, under "Files the server 
   in it, which goes only in a folder that is new or empty: a number cannot keep loose files apart from what is there.
   They are moved into that folder one by one, not the folder replaced, since it may be mounted or somebody's working
   folder.
+- **`extract` leaves no archive**, unless expanding it failed.  Agents never used the one it left, and did not always say
+  that a copy of a file with a password in it was still there.
 - **An upload is checked by reading it back** (`_uploads.py`), by SHA-256.  Agents looked for themselves until it was.
   What cannot be told, for want of time or for a link on the way, is said not to be checked, never to be wrong.
 - **What leaves the storage is what arrived in it.**  The index has the SHA-256 of an archive as Docker sent it, taken

@@ -134,6 +134,7 @@ def test_what_is_in_a_folder_is_saved_and_expanded_without_it(call, source, tmp_
     dest = tmp_path / "old-api"
     found = call("container_write", "download", container=source, path="/srv/app/.", extract=True, dest_dir=str(dest))
     assert found["path"] == str(dest) and {path.name for path in dest.iterdir()} == {"conf", "current", "tool"}
+    assert set(found["written"]) == {"conf/app.conf", "current", "tool"} and "archive" not in found
 
 
 def test_an_archive_is_looked_into_after_its_container_has_gone(call, source, tmp_path):

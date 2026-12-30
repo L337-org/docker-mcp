@@ -195,6 +195,21 @@ def count(archive: IO[bytes], tops: list[str] | None = None) -> int:
     return files
 
 
+def size_of_files(archive: IO[bytes]) -> int:
+    """How many bytes the files in an archive take, without what the archive itself adds.
+
+    Args:
+        archive: the archive, which is left at its start
+
+    Returns:
+        int: the bytes
+    """
+    with _reading(archive, keep=False) as tar:
+        size = sum(member.size for member in each(tar) if member.isreg())
+    archive.seek(0)
+    return size
+
+
 class _Inside:
     """An archive's entries by path, as `download` was given it or as the container has it."""
 
@@ -545,12 +560,14 @@ class Expanded:
         files: how many there are, not counting folders.
         left_out: what was not written, and why.
         renamed: what has another name than in the archive, and what that is.
+        written: each file, by its path in the folder that was written; none where that is itself a file.
     """
 
     size: int
     files: int
     left_out: list[str] = field(default_factory=list)
     renamed: list[str] = field(default_factory=list)
+    written: list[str] = field(default_factory=list)
 
 
 def _ignores_case(folder: Path) -> bool:
@@ -772,8 +789,10 @@ def expand(
             tar.extractall(into, members=members, filter=checked)  # noqa: S202 - `data_filter`, as `checked` has it
         except tarfile.FilterError as exc:
             raise ToolInputError(f"{exc}, which is not safe to expand, so nothing was. {_WITHOUT}") from exc
-    files = sum(not member.isdir() for member in members) - len(skipped)
-    return Expanded(sum(member.size for member in members if member.isreg()), files, found.left_out, found.renamed)
+    not_written = {member.name for member in skipped}
+    written = [member.name for member in members if not member.isdir() and member.name not in not_written]
+    size = sum(member.size for member in members if member.isreg())
+    return Expanded(size, len(written), found.left_out, found.renamed, written)
 
 
 def _judge(size: int, most: int, room: Callable[[int], None]) -> None:

@@ -80,7 +80,7 @@ MAX_DEFAULT_RESULT_BYTES = {
     "file list": 445,
     "file contents": 4_794,
     "file read": 3_200,
-    "file_write expand": 310,
+    "file_write expand": 830,
     "file_write copy": 260,
     "file_write delete": 42,
 }

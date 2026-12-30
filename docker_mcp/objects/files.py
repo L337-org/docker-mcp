@@ -51,7 +51,7 @@ class Saved(Result, StoredFile):  # noqa: DOC601,DOC603
 
 
 class ExpandedFrom(TypedDict):  # noqa: DOC601,DOC603
-    """The archive that was expanded, which is still stored."""
+    """The archive that was expanded, where it is still stored."""
 
     file: str
     status: str
@@ -65,7 +65,8 @@ class Expanded(Result):  # noqa: DOC601,DOC603
     files: int
     size: str
     status: str
-    archive: ExpandedFrom
+    written: NotRequired[Annotated[list[str], Field(description="The files, by their paths in `path`")]]
+    archive: NotRequired[Annotated[ExpandedFrom, Field(description="Still stored; `extract` leaves none")]]
     left_out: NotRequired[Annotated[list[str], Field(description="Links to what is not in the archive, and devices")]]
     renamed: NotRequired[Annotated[list[str], Field(description="Names this disk takes for another's")]]
     deleted_for_room: NotRequired[_DeletedForRoom]
@@ -94,18 +95,18 @@ class FileText(Rows):  # noqa: DOC601,DOC603
 
 # The most of one line that is shown.  A file made by a program can be all one line, and a page holds little more.
 _LINE_CHARS = 20_000
-# The most that are given of what was left out or renamed.
+# The most that are given of what was written, left out or renamed.
 _MOST_NAMED = 20
 
 
-def expanded(stored: Stored, expires_at: float | None, path: Path, what: Written) -> Expanded:
+def expanded(path: Path, what: Written, stored: Stored | None = None, expires_at: float | None = None) -> Expanded:
     """What was expanded, as the action that has just done it shows it.
 
     Args:
-        stored: the archive
-        expires_at: when that goes unless it is used first, in seconds since 1970
         path: where its files are
         what: what was written
+        stored: the archive, if it is still stored
+        expires_at: when that goes unless it is used first, in seconds since 1970
 
     Returns:
         Expanded: the summary, not yet redacted
@@ -115,10 +116,11 @@ def expanded(stored: Stored, expires_at: float | None, path: Path, what: Written
         files=what.files,
         size=readable_size(what.size),
         status="Kept.",
-        archive=cast(ExpandedFrom, {"file": stored.ref, **lifetime(stored, expires_at)}),
     )
+    if stored:
+        found["archive"] = cast(ExpandedFrom, {"file": stored.ref, **lifetime(stored, expires_at)})
     more = []
-    for key, named in (("left_out", what.left_out), ("renamed", what.renamed)):
+    for key, named in (("written", what.written), ("left_out", what.left_out), ("renamed", what.renamed)):
         if named:
             found[key] = named[:_MOST_NAMED]
         if len(named) > _MOST_NAMED:

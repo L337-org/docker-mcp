@@ -570,8 +570,8 @@ def test_a_secret_is_replaced_as_it_arrives_wherever_docker_sends_it(
                 assert "pl4nted" not in text and "k9Vw3" not in text, (key, call)
                 shown += "[REDACTED:" in text
         holder[key] = kept
-    # A deletion says only the reference, which is the server's own, and what is expanded from a download only where.
-    silent = (tool, action) == ("file_write", "delete") or "extract" in arguments
+    # A deletion says only the reference, which is the server's own.
+    silent = (tool, action) == ("file_write", "delete")
     assert shown or silent, "nothing planted reached a result, so this showed nothing"
 
 

@@ -237,7 +237,17 @@ def test_what_a_run_leaves_in_the_storage_is_judged_too() -> None:
 
 def test_the_question_does_not_give_the_answer_away() -> None:
     # Those that only ask for a change have nothing to tell, and are judged by what `done` finds on the daemon.
-    only_done = {"prepare", "freeze", "restart-one", "snapshot", "replace", "get-rid", "copy-across", "mount-copy"}
+    only_done = {
+        "prepare",
+        "freeze",
+        "restart-one",
+        "snapshot",
+        "replace",
+        "get-rid",
+        "copy-across",
+        "mount-copy",
+        "tidy",
+    }
     given_away = {task.name for task in agents.TASKS if agents._is_right(task, FACTS, task.prompt(FACTS))}
     assert given_away == only_done
     assert all(TASKS[name].done for name in only_done)

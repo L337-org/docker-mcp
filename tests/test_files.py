@@ -119,10 +119,10 @@ def test_a_tar_from_elsewhere_can_be_sent_and_anything_else_cannot(tmp_path):
     (tmp_path / "a.tar").write_bytes(data)
     (tmp_path / "a.tgz").write_bytes(gzip.compress(data))
     (tmp_path / "a.txt").write_text("hello")
-    for name, count in {"a.tar": 2, "a.tgz": None}.items():
+    compressed = (tmp_path / "a.tgz").stat().st_size
+    for name, sizes in {"a.tar": (2, 2), "a.tgz": (compressed, None)}.items():
         with files.to_send(str(tmp_path / name)) as (archive, _, size, counted):
-            read = archive.read()
-            assert (read, size, counted) == ((tmp_path / name).read_bytes(), len(read), count)
+            assert (archive.read(), size, counted) == ((tmp_path / name).read_bytes(), *sizes)
     for name, why in {"a.txt": "not a whole tar", "": "is a folder", "gone.tar": "gone.tar"}.items():
         with pytest.raises(ToolInputError, match=why), files.to_send(str(tmp_path / name)):
             pass
@@ -131,7 +131,8 @@ def test_a_tar_from_elsewhere_can_be_sent_and_anything_else_cannot(tmp_path):
 def test_a_file_in_the_storage_is_sent_by_its_reference_and_not_its_path():
     saved = keep()
     with files.to_send(saved.ref) as (archive, _, size, counted):
-        assert (len(archive.read()), counted) == (size, 1)
+        # All of the archive, with the size of the file in it.
+        assert (len(archive.read()), size, counted) == (10240, 24, 1)
     with pytest.raises(ToolInputError, match="own folder, which only it uses"), files.to_send(str(saved.path)):
         pass
 

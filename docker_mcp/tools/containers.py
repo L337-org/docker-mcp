@@ -1299,7 +1299,7 @@ class Uploaded(Result):  # noqa: DOC601,DOC603
     replaced: NotRequired[list[str]]
     differing: NotRequired[Annotated[list[str], Field(description="What is not there as it was sent")]]
     files: NotRequired[Annotated[int, Field(description="How many; not known of a compressed archive")]]
-    size: str
+    size: Annotated[str, Field(description="Of the files, or of a compressed archive")]
     note: NotRequired[str]
 
 
@@ -1315,7 +1315,7 @@ def _download(  # noqa: DOC101,DOC103,DOC201,DOC501,DOC503
     path: _InIt,
     dest_dir: DestDir = None,
     overwrite: _Overwrite = False,
-    extract: Annotated[bool, Field(description="Also expand it, in `dest_dir`")] = False,
+    extract: Annotated[bool, Field(description="Write its files in `dest_dir`, and save no archive")] = False,
 ) -> Saved | Expanded:
     """
     saves a file or folder of it, running or not, and gives a `file` for `file` to list and read.  `/etc/nginx/.` is
@@ -1337,8 +1337,10 @@ def _download(  # noqa: DOC101,DOC103,DOC201,DOC501,DOC503
     try:
         stored, place, written = stored_files.file_expand(archive.ref, dest_dir)
     except DockerMcpError as exc:
-        raise type(exc)(f"it was saved as the archive {archive.ref!r}, but not expanded: {exc}") from exc
-    shown = file_model.expanded(stored, stored_files.storage().expires_at(stored), place, written)
+        raise type(exc)(f"it is saved as the archive {archive.ref!r}, but not expanded: {exc}") from exc
+    # They are what was asked for, and a copy of them left in the storage is one nobody thinks to mention or delete.
+    stored_files.file_delete(archive.ref)
+    shown = file_model.expanded(place, written)
     if archive.made_room:
         shown["deleted_for_room"] = list(archive.made_room)
     notes = [note for note in (shown.get("note"), _about_a_link(path, saved).get("note")) if note]

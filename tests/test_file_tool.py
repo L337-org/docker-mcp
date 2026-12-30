@@ -87,13 +87,11 @@ def test_a_download_can_be_expanded_as_it_is_saved(web, call, tmp_path):
     found = call("container_write", "download", container="web", path="/etc", extract=True, dest_dir=dest)
     assert (found["path"], found["files"], found["status"]) == (str(tmp_path / "e" / "etc"), 2, "Kept.")
     assert (tmp_path / "e" / "etc" / "link").read_text().startswith("level")
-    # The archive is there too, to be read or uploaded.
-    assert found["archive"]["status"] == "Temporary." and found["archive"]["expires_at"]
-    assert call("file", "read", file=found["archive"]["file"], path="app.conf")["lines"] == [
-        "level = debug",
-        "port = 80",
-    ]
-    assert len(call("file", "list")["files"]) == 1
+    # What was asked for is all there is: no copy of it is left behind.
+    assert found["written"] == ["app.conf", "link"] and "archive" not in found
+    assert call("file", "list")["files"] == []
+    one = call("container_write", "download", container="web", path="/etc/app.conf", extract=True, dest_dir=dest)
+    assert one["path"] == str(tmp_path / "e" / "app.conf") and "written" not in one
 
 
 def test_one_that_cannot_be_expanded_as_it_is_saved_is_still_there_to_read(web, call, refused, tmp_path):
@@ -262,7 +260,8 @@ def test_an_archive_is_copied_in_by_its_reference_or_its_path(web, call, tmp_pat
         "status": "Copied and checked: every file there matches the archive.",
         "paths": ["/srv/etc"],
         "replaced": ["/srv/etc/app.conf", "/srv/etc/link"],
-        "size": f"{len(ETC.getvalue()) / 1024:g} KiB",
+        # Of the files, as `contents` has them, and not of the archive.
+        "size": "24 B",
         "files": 2,
     }
 
@@ -416,6 +415,7 @@ def test_an_archive_is_expanded_whether_or_not_its_container_is_there(call, tmp_
     ref = keep().ref
     found = call("file_write", "expand", file=ref, dest_dir=str(tmp_path / "all"))
     assert (tmp_path / "all" / "etc" / "app.conf").exists() and found["archive"]["file"] == ref
+    assert found["written"] == ["app.conf"] and len(call("file", "list")["files"]) == 1
     call("file_write", "expand", file=ref, dest_dir=str(tmp_path / "one"), path="/etc/app.conf")
     assert (tmp_path / "one" / "app.conf").read_text() == "level = debug\nport = 80\n"
 
@@ -427,6 +427,7 @@ def test_what_is_in_a_folder_is_expanded_without_it_where_there_is_nothing_else(
     assert saved["holds"] == ["bin/", "a.ini"]
     listed = {entry["path"] for entry in call("file", "contents", file=saved["file"])["entries"]}
     found = call("file_write", "expand", file=saved["file"], dest_dir=str(tmp_path / "old-api"))
+    assert found["written"] == ["bin/start", "a.ini"]
     # What `contents` lists is what is there.
     there = {path.relative_to(tmp_path / "old-api").as_posix() for path in (tmp_path / "old-api").rglob("*")}
     assert found["path"] == str(tmp_path / "old-api") and there == listed - {"."}

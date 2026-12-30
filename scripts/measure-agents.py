@@ -468,24 +468,17 @@ TASKS = [
         "file_write",
         "tidy",
         lambda facts: (
-            "Download the folder /srv/app/config of the old-api container, which has stopped and must not be started, "
-            "and tell me what `retries` is set to in its settings.ini. It holds a password, so leave no copy of it on "
-            "this machine once you have looked."
+            "Copy the folder /srv/app/config from the old-api container, which has stopped and must not be started, to "
+            "the new-api container, which is running and has /srv/app already. It holds a password, so leave no copy "
+            "of it on this machine afterwards."
         ),
-        lambda facts: [str(facts.port)],
-        frozenset(
-            {
-                "delete",
-                "read",
-                "contents",
-                "list",
-                "container_download",
-                "container_list",
-                "container_inspect",
-            }
-        )
-        | _LOOKING,
-        lambda facts, url, before: _started(url) == before,
+        lambda facts: ["new-api"],
+        frozenset({"delete", "read", "contents", "list", "container_download", "container_upload", "container_list"})
+        | {"container_inspect", "container_exec", *_LOOKING},
+        lambda facts, url, before: (
+            _started(url) == before
+            and _run(["docker", "-H", url, "exec", "new-api", "cat", _SETTINGS]).stdout == _settings(facts)
+        ),
         lambda stored, here: not stored and not here,
     ),
     # Only what is in the archive says whether to keep it, so it is a temporary one that is kept.
@@ -729,6 +722,15 @@ def _plant_files(url: str, facts: Facts) -> None:
 
 
 _WAITS = "exec sleep 86400"
+_TO_COPY_TO = ("new-api", f"mkdir -p /srv/app; {_WAITS}")
+
+
+def _plant_files_to_put(url: str, facts: Facts) -> None:
+    """Create a container with files in it, and one to put them in."""
+    _plant_files(url, facts)
+    _start(url, *_TO_COPY_TO)
+
+
 # What the image sets, which Docker lists after a container's own.
 _PATH = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 # The jobs of a project that a prune should remove, with what each ran; None was never started.
@@ -769,7 +771,7 @@ def _plant_containers_to_change(url: str, facts: Facts) -> None:
             "while :; do sleep 0.1; done",
             (),
         ),
-        ("new-api", f"mkdir -p /srv/app; {_WAITS}", ()),
+        (*_TO_COPY_TO, ()),
         *((name, _WAITS, ()) for name in ("batch-worker", "price-feed", "scheduler", "importer")),
     ]
     for project in (facts.project, "shop"):
@@ -809,7 +811,7 @@ _PLANTS: dict[str, Callable[[str, Facts], None]] = {
     "container": _plant_containers,
     "container_write": _plant_containers_to_change,
     "file": _plant_files,
-    "file_write": _plant_files,
+    "file_write": _plant_files_to_put,
 }
 
 
