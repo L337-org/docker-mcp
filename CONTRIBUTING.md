@@ -221,11 +221,12 @@ uv add --group dev <package>
 CI (`.github/workflows/premerge.yaml`) runs on every pull request and push to `main`, and must pass before merging:
 
 - `pytest` - two separate jobs: unit tests (`uv run pytest -v`, same as local) and integration tests (`uv run pytest -m integration -v`) against the real Docker Engine the `ubuntu-latest` runner ships with. You don't need a local daemon to contribute - `uv run pytest -v` alone (which excludes integration tests by default) is enough to check your change; the integration job will exercise it in CI.
-- The tool definitions - what the rating on Glama takes marks off for without a model; run `uv run scripts/measure-definitions.py --lint` locally. This one does not block a merge: it uses the newest release of Glama's method, so it can fail with nothing wrong in your change.
 - `ruff check` and `ruff format --check` - lint and formatting; run `uv run ruff check . && uv run ruff format .` locally to fix both before committing (the pre-commit hook from `uv run pre-commit install` runs `ruff check --fix` and `ruff format` automatically on each commit, so this is usually already handled for you).
 - `pyright` - type-check.
 - `pydoclint` - every docstring agrees with its signature; run `uv run pydoclint docker_mcp` locally.
 - CI installs with `uv sync --locked`, which **fails** if `uv.lock` disagrees with `pyproject.toml` rather than silently re-locking. If you change a dependency, run `uv lock` and commit the updated lockfile alongside `pyproject.toml`.
+
+Not required: `Check tool definitions` - what the rating on Glama takes marks off for without a model; run `uv run scripts/measure-definitions.py --lint` locally. It uses the newest release of Glama's method, so it can fail with nothing wrong in your change.
 
 `AGENTS.md` is the single instruction file, so there is no documentation pair to keep in step and
 no mirror check. A rule belongs in it, or in the `architecture/` file that owns the detail.

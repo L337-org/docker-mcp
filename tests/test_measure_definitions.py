@@ -218,8 +218,8 @@ def test_it_takes_more_than_80_per_cent_of_the_parameters_described(monkeypatch,
 def test_only_a_note_that_costs_marks_fails_the_lint_and_no_model_is_asked(monkeypatch, capsys, rule, fails) -> None:
     _linted(monkeypatch, rule)
     monkeypatch.setattr(sys.modules["tdqs"], "parse_tool_definitions", _parsed, raising=False)
-    monkeypatch.setattr(sys.modules["tdqs"], "SPEC_VERSION", "1.2", raising=False)
-    monkeypatch.setattr(script.metadata, "version", {"tdqs": "0.1.0"}.__getitem__)
+    monkeypatch.setattr(sys.modules["tdqs"], "SPEC_VERSION", "6.5-fake", raising=False)
+    monkeypatch.setattr(script.metadata, "version", {"tdqs": "9.8.7-fake"}.__getitem__)
     monkeypatch.setattr(script, "_definitions", lambda *_: [SimpleNamespace(name="a")])
     monkeypatch.setattr(script, "_measure", lambda *_: pytest.fail("a model was asked"))
     monkeypatch.setattr(sys, "argv", ["measure-definitions.py", "--lint"])
@@ -229,7 +229,7 @@ def test_only_a_note_that_costs_marks_fails_the_lint_and_no_model_is_asked(monke
     else:
         script.main()
     said = capsys.readouterr().out
-    assert said == f"tdqs 0.1.0, version 1.2 of the method\n1 tools, 1 notes\n- a: {rule}\n"
+    assert said == f"tdqs 9.8.7-fake, version 6.5-fake of the method\n1 tools, 1 notes\n- a: {rule}\n"
 
 
 def _score(tool, version, total, mark=5, why="fine", flags=()):
