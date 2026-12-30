@@ -343,7 +343,7 @@ def _logs(  # noqa: DOC101,DOC103,DOC201
     container: _Name,
     tail: Annotated[
         Annotated[int, Field(ge=1)] | Literal["all"] | None,
-        Field(description=f"Lines from the end; {_LOG_LINES}, or `all` with `match`"),
+        Field(description=f"Lines from the end, or `all`.  If left out, {_LOG_LINES}, or `all` with `match`"),
     ] = None,
     since: Annotated[str | float | None, Field(description="Such as `10m` ago, or an RFC 3339 or Unix time")] = None,
     until: Annotated[str | float | None, Field(description="In the same forms")] = None,
@@ -422,7 +422,7 @@ class FolderContents(Rows):  # noqa: DOC601,DOC603
 
 @action(rows="entries")
 def _contents(host: str | None, container: _Name, path: _InIt) -> FolderContents:  # noqa: DOC101,DOC103,DOC201
-    """what is in a folder of it, running or not, and in the folders in that: paths, sizes, permissions and links."""
+    """every file and folder under a path in it, running or not, with sizes, permissions and links."""
     return FolderContents(entries=file_model.entries(backend.container_contents(container, path, host=host)))
 
 
@@ -435,7 +435,7 @@ def _read(host: str | None, container: _Name, path: _InIt) -> FileText:  # noqa:
 
 @action(rows="changes")
 def _diff(host: str | None, container: _Name) -> Changes:  # noqa: DOC101,DOC103,DOC201
-    """files changed since it was created, outside its mounts, which it names."""
+    """files added, changed or deleted since it was created; not those in its mounts, which it names."""
     found = backend.container_diff(container, host=host)
     mounts = model.summary(found["document"]).get("mounts")
     return Changes(
@@ -1311,8 +1311,8 @@ def _download(  # noqa: DOC101,DOC103,DOC201,DOC501,DOC503
     extract: Annotated[bool, Field(description="Write its files in `dest_dir`, and save no archive")] = False,
 ) -> Saved | Expanded:
     """
-    saves a file or folder of it, running or not, and gives a `file` for `file` to list and read.  `/etc/nginx/.` is
-    what is in `nginx`, without `nginx`.
+    saves a file or folder of it, running or not, for the `file` tool to read.  `/etc/nginx/.` is what is in `nginx`,
+    without the folder.
     """
     if not extract:
         saved = backend.container_download(container, path, dest_dir, overwrite, host=host)
@@ -1364,8 +1364,8 @@ def _upload(  # noqa: DOC101,DOC103,DOC201
     file: Annotated[str, Field(description="A stored `file`, or the path of a tar archive on this server's machine")],
 ) -> Uploaded:
     """
-    puts an archive's files in the folder `path`, replacing any of the same name.  A download of `/etc/nginx` holds
-    `nginx/`, so goes back in `/etc`.  Checks what is then there, so there is no need to look.
+    puts an archive's files in the folder `path`, replacing any of the same name, and checks them.  A download of
+    `/etc/nginx` holds `nginx/`, so goes back in `/etc`.
     """
     done = backend.container_upload(container, path, file, host=host)
     differing, unchecked = done.get("differing") or [], done.get("unchecked")
@@ -1526,7 +1526,9 @@ def _prune(  # noqa: DOC101,DOC103,DOC201,DOC501,DOC503
     host: str | None,
     label: Label = None,
     project: Project = None,
-    until: Annotated[str | float | None, Field(description="Only those created before this")] = None,
+    until: Annotated[
+        str | float | None, Field(description="Only those created before this: `24h` ago, or an RFC 3339 or Unix time")
+    ] = None,
     filters: Filters = None,
     dry_run: Annotated[bool, Field(description="Only list them")] = False,
     plan: Annotated[str | None, Field(description="From a `dry_run`")] = None,
@@ -1573,10 +1575,9 @@ register(
         name="container_write",
         title="Change containers",
         about="Make, run, change and remove containers, and run commands in them.  To only read about them, or a "
-        "file in one, use `container`.  Each action gives the `status` it left the container in, so "
-        "there is no need to look again; one that starts it looks a second later.  `exec`, and `run` with `wait`, "
-        "give the command's output instead, as an error if its exit code is not 0.  `download` and `export` give a "
-        "`file` to pass on, never the contents.",
+        "file in one, use `container`.  Each result says how that left the container, a second after a start, so "
+        "there is no need to look again.  `exec`, and `run` with `wait`, give the command's output instead, as an "
+        "error if its exit code is not 0.  `download` and `export` give a `file` to pass on, never the contents.",
         actions={
             "run": _run,
             "create": _create,

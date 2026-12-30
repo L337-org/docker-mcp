@@ -14,7 +14,7 @@ from docker_mcp.objects import files as model
 from docker_mcp.objects.files import Elsewhere, Entry, Expanded, FileName, FileText, Saved, StoredFile
 from docker_mcp.server import register
 
-_Within = Annotated[str | None, Field(description="In the archive, or as the container has it")]
+_Within = Annotated[str | None, Field(description="As `contents` gives it, or as it was in the container")]
 
 
 class StoredFileRow(StoredFile):  # noqa: DOC601,DOC603
@@ -61,7 +61,7 @@ def _lifetime(stored: Stored) -> dict[str, Any]:
 
 @action(rows="files")
 def _list() -> StoredFiles:  # noqa: DOC201
-    """every archive that was saved, whichever session or server did."""
+    """every saved archive, including those from earlier sessions."""
     kept = backend.storage()
     found = backend.file_list()
     rows = []
@@ -107,12 +107,12 @@ register(
 def _expand(  # noqa: DOC101,DOC103,DOC201
     file: FileName,
     dest_dir: Elsewhere,
-    path: Annotated[str | None, Field(description="Only this in the archive, as `download` takes it")] = None,
+    path: Annotated[str | None, Field(description="Only this file or folder; all of it if left out")] = None,
 ) -> Expanded:
     """
-    puts what `contents` lists in the folder `dest_dir`, such as to mount or build from.  A download of `/etc/nginx`
-    becomes `nginx` there; one of `/etc/nginx/.`, or a whole container, has no folder of its own, so needs a new or
-    empty `dest_dir`.  Links lead to the same file there, or are left out if it is not in the archive.
+    writes its files in `dest_dir`, such as to mount or build from.  `/etc/nginx` becomes `nginx` there; `/etc/nginx/.`
+    or a whole container goes straight in, so needs a new or empty `dest_dir`.  Links to anything not in the archive
+    are left out.
     """
     stored, place, written = backend.file_expand(file, dest_dir, path)
     return backend.redacted(model.expanded(place, written, stored, backend.storage().expires_at(stored)), stored.origin)
@@ -126,7 +126,7 @@ def _keep(  # noqa: DOC101,DOC103,DOC201
         bool, Field(description="Replace a file of the same name, instead of adding a number")
     ] = False,
 ) -> Saved:
-    """moves a temporary archive itself to `dest_dir`, as a tar that never expires, with the same `file`."""
+    """moves a temporary archive to `dest_dir` as a tar, which never expires.  Its `file` stays the same."""
     kept = backend.file_keep(file, dest_dir, overwrite=overwrite)
     return backend.redacted(model.saved(kept, None), kept.origin)
 
@@ -143,8 +143,8 @@ register(
     Tool(
         name="file_write",
         title="Expand, keep or delete saved files",
-        about="Put an archive saved from a container, or the files in it, where Docker or the user can have them, or "
-        "delete a temporary one.  To look inside one, use `file`, which needs no expanding.",
+        about="Expand, keep or delete an archive saved from a container.  To look inside one, use `file`, without "
+        "expanding it.",
         actions={"expand": _expand, "keep": _keep, "delete": _delete},
         target="file",
     )
