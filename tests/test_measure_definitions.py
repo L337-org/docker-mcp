@@ -1,6 +1,7 @@
 """Unit tests for scripts/measure-definitions.py: how the model is asked, and what the report makes of the answers.
 
-`_Method` stands in for `tdqs`, whose marks come from a model.  The two together are checked by running the script.
+The script has `tdqs` in an environment of its own, so `_Method` stands in for it here.  The real one, and the
+model, are checked by running the script.
 """
 
 import importlib.util
@@ -143,7 +144,7 @@ class _Method:
 @pytest.fixture
 def method(monkeypatch):
     stand_in = _Method()
-    monkeypatch.setattr(script, "tdqs", stand_in)
+    monkeypatch.setitem(sys.modules, "tdqs", stand_in)
     return stand_in
 
 
@@ -185,6 +186,47 @@ def test_a_call_that_fails_is_reported_and_loses_only_its_own_run(method) -> Non
 
 
 # --- the report -------------------------------------------------------------------------------------
+
+
+def _parsed(tools):
+    return SimpleNamespace(tools=tools)
+
+
+def _linted(monkeypatch, *findings, described=90, parameters=10):
+    signals = SimpleNamespace(param_count=parameters, schema_description_coverage=described)
+    report = SimpleNamespace(
+        findings=[SimpleNamespace(rule=rule, tool="a", message=f"a: {rule}") for rule in findings],
+        tools=[SimpleNamespace(name="a", context_signals=signals)],
+    )
+    monkeypatch.setitem(sys.modules, "tdqs", SimpleNamespace(lint_server=lambda **_: report))
+
+
+def test_a_note_that_costs_no_marks_is_kept_apart(monkeypatch) -> None:
+    _linted(monkeypatch, "shadow-candidate", "no-output-schema")
+    assert script._notes([], []) == (["- a: no-output-schema"], ["- a: shadow-candidate"])
+    assert script._notes([], ["b"]) == ([], [])
+
+
+@pytest.mark.parametrize(("described", "parameters", "costs"), [(80, 10, True), (81, 11, False), (80, 0, False)])
+def test_it_takes_more_than_80_per_cent_of_the_parameters_described(monkeypatch, described, parameters, costs) -> None:
+    _linted(monkeypatch, described=described, parameters=parameters)
+    costly, _ = script._notes([], [])
+    assert bool(costly) is costs
+
+
+@pytest.mark.parametrize(("rule", "fails"), [("no-description", True), ("shadow-candidate", False)])
+def test_only_a_note_that_costs_marks_fails_the_lint_and_no_model_is_asked(monkeypatch, capsys, rule, fails) -> None:
+    _linted(monkeypatch, rule)
+    monkeypatch.setattr(sys.modules["tdqs"], "parse_tool_definitions", _parsed, raising=False)
+    monkeypatch.setattr(script, "_definitions", lambda *_: [SimpleNamespace(name="a")])
+    monkeypatch.setattr(script, "_measure", lambda *_: pytest.fail("a model was asked"))
+    monkeypatch.setattr(sys, "argv", ["measure-definitions.py", "--lint"])
+    if fails:
+        with pytest.raises(SystemExit, match="1 of these would lose marks"):
+            script.main()
+    else:
+        script.main()
+    assert f"1 tools, 1 notes\n- a: {rule}" in capsys.readouterr().out
 
 
 def _score(tool, version, total, mark=5, why="fine", flags=()):

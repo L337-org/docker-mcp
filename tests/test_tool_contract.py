@@ -17,7 +17,6 @@ from pathlib import Path
 from unittest.mock import patch
 
 import pytest
-import tdqs
 from docker.errors import DockerException
 from mcp import Client
 from mcp.server.mcpserver.exceptions import ToolError
@@ -593,14 +592,6 @@ def test_read_only_mode_offers_exactly_the_tools_that_change_nothing():
 def test_a_tools_name_says_whether_it_changes_things():
     for name, tool in OFFERED.items():
         assert name.endswith("_write") is (tool.effect is not Effect.READ_ONLY), name
-
-
-def test_no_definition_loses_marks_glama_takes_without_a_model(advertised):
-    """What `tdqs lint` finds, of any severity; `scripts/measure-definitions.py` gives the marks a model decides."""
-    sent = [advertised[name].model_dump(mode="json", by_alias=True, exclude_none=True) for name in OFFERED]
-    report = tdqs.lint_server(server_name="docker-mcp-server", tools=tdqs.parse_tool_definitions(sent).tools)
-    assert [tool.name for tool in report.tools] == list(OFFERED)
-    assert not [finding.message for finding in report.findings]
 
 
 def test_a_client_is_told_which_tools_only_read(advertised):

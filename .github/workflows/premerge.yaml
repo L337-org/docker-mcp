@@ -229,6 +229,11 @@ jobs:
       - name: Run pytest
         run: uv run pytest -v
 
+      - name: Check the tool definitions as the Glama rating does, without a model
+        # A step and not a job of its own, so that this job being required covers it.  The script brings
+        # `tdqs` in an environment of its own: in ours it would hold back the version of `mcp`.
+        run: uv run scripts/measure-definitions.py --lint
+
   ruff-run:
     # Runs ruff lint + format checks. `uv run` (not `uvx`) so the ruff version is the
     # dev-group pin resolved through uv.lock — the same version pre-commit hooks run

@@ -129,6 +129,8 @@ uv run scripts/measure-agents.py --tool container
 # Score tool definitions as Glama does for its rating, with its published method, before and after a change.
 # Reports only; uses model time on your Claude login. --tool narrows it.
 uv run scripts/measure-definitions.py --against release/3.0.0
+# Only what needs no model or login, and fails if a definition would lose marks. CI runs this.
+uv run scripts/measure-definitions.py --lint
 ```
 
 ## Architecture
