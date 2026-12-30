@@ -12,7 +12,7 @@ from docker_mcp._words import readable_size
 from docker_mcp.backend import files as backend
 from docker_mcp.backend._storage import Stored
 from docker_mcp.objects import files as model
-from docker_mcp.objects.files import DestPath, FileName, Saved, StoredFile
+from docker_mcp.objects.files import Elsewhere, Expanded, FileName, Saved, StoredFile
 from docker_mcp.server import register
 
 # The most of one line that is shown.  A file made by a program can be all one line, and a page holds little more.
@@ -31,7 +31,7 @@ class StoredFiles(Rows):  # noqa: DOC601,DOC603
     """The stored files."""
 
     files: Annotated[list[StoredFileRow], Field(description="The last used first")]
-    temporary: Annotated[str, Field(description="How much space the temporary ones take, of how much")]
+    temporary: Annotated[str, Field(description="How much space the temporary ones take, compressed, of how much")]
 
 
 class Entry(TypedDict):  # noqa: DOC601,DOC603
@@ -79,14 +79,14 @@ def _lifetime(stored: Stored) -> dict[str, Any]:
 
 @action(rows="files")
 def _list() -> StoredFiles:  # noqa: DOC201
-    """every file `download`, `export` and `expand` saved, whichever session or server did."""
+    """every archive that was saved, whichever session or server did."""
     kept = backend.storage()
     found = backend.file_list()
     rows = []
     for stored in found:
         row = backend.redacted(model.summary(stored, kept.expires_at(stored), kept.problem(stored)), stored.origin)
         rows.append(cast(StoredFileRow, {**row, **({"host": stored.origin.host} if _hosts.is_multi() else {})}))
-    used = sum(stored.size for stored in found if not stored.kept)
+    used = sum(stored.takes for stored in found if not stored.kept)
     return StoredFiles(files=rows, temporary=f"{readable_size(used)} of {readable_size(kept.limit)}")
 
 
@@ -137,29 +137,46 @@ register(
 
 
 @action()
-def _expand(file: FileName, dest_path: DestPath = None) -> Saved:  # noqa: DOC101,DOC103,DOC201
+def _expand(  # noqa: DOC101,DOC103,DOC201
+    file: FileName,
+    dest_path: Elsewhere,
+    path: Annotated[
+        str | None, Field(description="Only this file or folder in the archive, which `dest_path` then is")
+    ] = None,
+) -> Expanded:
     """
-    puts an archive's files in a new folder, such as to mount or build from.  Refused whole if anything in it could
-    reach outside the folder, as a link to an absolute path can.
+    puts an archive's files in the new folder `dest_path`, such as to mount or build from.  Links lead to the same
+    file there, or are left out if it is not in the archive.
     """
-    folder = backend.file_expand(file, dest_path)
-    return backend.redacted(model.saved(folder, backend.storage().expires_at(folder)), folder.origin)
+    stored, place, written = backend.file_expand(file, dest_path, path)
+    return backend.redacted(model.expanded(stored, backend.storage().expires_at(stored), place, written), stored.origin)
+
+
+@action()
+def _copy(  # noqa: DOC101,DOC103,DOC201
+    file: FileName,
+    dest_path: Elsewhere,
+    overwrite: Annotated[bool, Field(description="Replace a file at `dest_path`")] = False,
+) -> Saved:
+    """writes an archive itself to `dest_path`, as a tar that is kept, such as before a temporary one expires."""
+    kept = backend.file_copy(file, dest_path, overwrite=overwrite)
+    return backend.redacted(model.saved(kept, None), kept.origin)
 
 
 @action()
 def _delete(file: FileName) -> Deleted:  # noqa: DOC101,DOC103,DOC201
-    """deletes a temporary file that nothing is using.  A kept one is the user's own."""
+    """deletes a temporary file.  A kept one is the user's own."""
     stored = backend.file_delete(file)
-    return Deleted(deleted=stored.ref, freed=readable_size(stored.size))
+    return Deleted(deleted=stored.ref, freed=readable_size(stored.takes))
 
 
 register(
     Tool(
         name="file_write",
-        title="Expand or delete saved files",
-        about="Expand an archive saved from a container, or delete a temporary file.  To look inside one, use `file`, "
-        "which needs no expanding.",
-        actions={"expand": _expand, "delete": _delete},
+        title="Expand, copy or delete saved files",
+        about="Put an archive saved from a container, or the files in it, where Docker or the user can have them, or "
+        "delete a temporary one.  To look inside one, use `file`, which needs no expanding.",
+        actions={"expand": _expand, "copy": _copy, "delete": _delete},
         target="file",
     )
 )

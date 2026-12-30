@@ -74,6 +74,8 @@ If you call one of these tools with a path that isn't on a bind mount, the serve
 -v docker-mcp-files:/root/.local/state/docker-mcp-server
 ```
 
+Without one they also share the disk that Docker keeps images and containers on. `DOCKER_MCP_SERVER_FILES_LIMIT_GB` sets how much they may take: by default 10, or half of the free space if that is less.
+
 ## Configuration
 
 Set these in the client's `env` block. Three switches restrict which tools are registered at startup (a disabled tool never appears in the client's tool list):

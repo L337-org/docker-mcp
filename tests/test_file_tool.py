@@ -1,6 +1,6 @@
 """Moving files between containers and tools, as a client does it, on a Docker that answers from memory."""
 
-import tarfile
+import json
 from unittest.mock import MagicMock
 
 import pytest
@@ -53,7 +53,6 @@ def test_a_download_gives_a_reference_and_not_the_contents(web, call):
     found = call("container_write", "download", container="web", path="/etc")
     assert found.pop("file").startswith("f") and found.pop("expires_at")
     assert found == {
-        "kind": "archive",
         "source": "web:/etc",
         "files": 2,
         "size": f"{len(ETC.getvalue()) / 1024:g} KiB",
@@ -80,30 +79,37 @@ def test_a_file_given_a_place_is_kept_there(web, call, refused, tmp_path, action
 
 
 def test_a_download_can_be_expanded_as_it_is_saved(web, call, tmp_path):
-    found = call("container_write", "download", container="web", path="/etc", extract=True)
-    assert (found["kind"], found["status"], found["files"]) == ("folder", "Temporary.", 2)
-    assert (files.storage().find(found["file"]).path / "etc" / "app.conf").read_text().startswith("level")
-    # The archive is there too, which is what can be read or uploaded.
-    assert call("file", "read", file=found["archive"], path="app.conf")["lines"] == ["level = debug", "port = 80"]
-    kept = call(
-        "container_write", "download", container="web", path="/etc", extract=True, dest_path=str(tmp_path / "e")
-    )
-    assert (tmp_path / "e" / "etc" / "link").read_text().startswith("level") and kept["status"] == "Kept."
+    dest = str(tmp_path / "e")
+    found = call("container_write", "download", container="web", path="/etc", extract=True, dest_path=dest)
+    assert (found["path"], found["files"], found["status"]) == (dest, 2, "Kept.")
+    assert (tmp_path / "e" / "etc" / "link").read_text().startswith("level")
+    # The archive is there too, to be read or uploaded.
+    assert found["archive"]["status"] == "Temporary." and found["archive"]["expires_at"]
+    assert call("file", "read", file=found["archive"]["file"], path="app.conf")["lines"] == [
+        "level = debug",
+        "port = 80",
+    ]
+    assert len(call("file", "list")["files"]) == 1
 
 
 def test_one_that_cannot_be_expanded_as_it_is_saved_is_still_there_to_read(web, call, refused, tmp_path):
-    sends(web, tar(("etc", *DIR), ("etc/a", "x"), ("etc/out", SYM, "/usr/lib")))
+    sends(web, tar(("etc", *DIR), ("etc/a", "x"), ("../out", "x")))
     text = refused(
         "container_write", "download", container="web", path="/etc", extract=True, dest_path=str(tmp_path / "e")
     )
     [archive] = call("file", "list")["files"]
-    assert archive["file"] in text and "etc/out" in text and not (tmp_path / "e").exists()
+    assert archive["file"] in text and "../out" in text and not (tmp_path / "e").exists()
     assert call("file", "read", file=archive["file"], path="etc/a")["lines"] == ["x"]
 
 
 def test_a_folder_that_could_not_be_made_is_refused_before_anything_is_downloaded(web, refused, tmp_path):
     (tmp_path / "e").mkdir()
-    for more, why in (({"dest_path": str(tmp_path / "e")}, "there already"), ({"overwrite": True}, "only a file")):
+    there, new = str(tmp_path / "e"), str(tmp_path / "new")
+    for more, why in (
+        ({"dest_path": there}, "there already"),
+        ({}, "needs a `dest_path`"),
+        ({"dest_path": new, "overwrite": True}, "replaces none"),
+    ):
         assert why in refused("container_write", "download", container="web", path="/etc", extract=True, **more)
     web.get_archive.assert_not_called()
 
@@ -142,9 +148,8 @@ def test_a_download_that_docker_cuts_short_is_not_saved(web, call, refused):
 
 def test_what_is_deleted_to_make_room_is_said(web, call, monkeypatch):
     chosen = _storage.settings()
-    monkeypatch.setattr(_storage, "_settings", _storage.Settings(chosen.base, len(ETC.getvalue()) + 10, 24.0))
+    monkeypatch.setattr(_storage, "_settings", _storage.Settings(chosen.base, keep(ETC).takes + 10, 24.0))
     first = call("container_write", "download", container="web", path="/etc")
-    assert "deleted_for_room" not in first
     second = call("container_write", "download", container="web", path="/etc")
     assert second["deleted_for_room"] == [first["file"]]
 
@@ -233,12 +238,15 @@ def test_only_so_much_of_a_file_or_a_line_is_read_and_it_says_so(call, monkeypat
         ("file", "contents", {}),
         ("file", "read", {"path": "a"}),
         ("file_write", "expand", {}),
+        ("file_write", "copy", {}),
         ("file_write", "delete", {}),
     ],
 )
 def test_what_the_server_did_not_save_is_refused(refused, tmp_path, name, action, more):
     theirs = tmp_path / "theirs.tar"
     theirs.write_bytes(ETC.getvalue())
+    if action in ("expand", "copy"):
+        more = {"dest_path": str(tmp_path / "out")}
     for file in (str(theirs), "f00000000", "/etc/passwd"):
         assert "only what this server saved" in refused(name, action, file=file, **more)
     assert theirs.exists()
@@ -247,36 +255,65 @@ def test_what_the_server_did_not_save_is_refused(refused, tmp_path, name, action
 def test_a_kept_archive_that_has_changed_is_refused_and_its_listing_says_so(call, refused, tmp_path):
     ref = keep(dest_path=str(tmp_path / "out.tar")).ref
     (tmp_path / "out.tar").write_bytes(ETC.getvalue() + b"\0" * 512)
-    for name, action in (("file", "contents"), ("file", "read"), ("file_write", "expand")):
-        assert "has changed since" in refused(name, action, file=ref)
+    for action in ("contents", "read"):
+        assert "has changed since" in refused("file", action, file=ref)
+    for action in ("expand", "copy"):
+        assert "has changed since" in refused("file_write", action, file=ref, dest_path=str(tmp_path / "new"))
     assert call("file", "list")["files"][0]["status"].startswith("Kept, but ")
 
 
-# --- expanding and deleting -----------------------------------------------------------------------------------
+# --- putting it elsewhere, and deleting ------------------------------------------------------------------------
 
 
-def test_an_archive_is_expanded_whether_or_not_its_container_is_there(call):
+def test_an_archive_is_expanded_whether_or_not_its_container_is_there(call, tmp_path):
     ref = keep().ref
-    found = call("file_write", "expand", file=ref)
-    assert (files.storage().find(found["file"]).path / "etc" / "app.conf").exists()
-    assert found["path"] and found["source"] == "web:/etc"
+    found = call("file_write", "expand", file=ref, dest_path=str(tmp_path / "all"))
+    assert (tmp_path / "all" / "etc" / "app.conf").exists() and found["archive"]["file"] == ref
+    call("file_write", "expand", file=ref, dest_path=str(tmp_path / "one"), path="/etc/app.conf")
+    assert (tmp_path / "one").read_text() == "level = debug\nport = 80\n"
 
 
-@pytest.mark.parametrize("entry", [("../evil", "x"), ("out", SYM, "/etc"), ("device", tarfile.CHRTYPE, "")])
-def test_an_archive_with_an_unsafe_entry_leaves_nothing(refused, tmp_path, entry):
-    ref = keep(tar(("ok", "x"), entry)).ref
-    for more in ({}, {"dest_path": str(tmp_path / "e")}):
-        text = refused("file_write", "expand", file=ref, **more)
-        assert entry[0].rpartition("/")[2] in text and "not safe to expand" in text
-    assert [path.name for path in (files.storage().root / "files").iterdir()] == [f"{ref}.tar"]
-    assert not (tmp_path / "e").exists()
+def test_what_was_left_out_is_said_and_only_so_much_of_it(call, tmp_path):
+    ref = keep(tar(("etc", *DIR), *[(f"etc/{number}", SYM, "/usr/bin/x") for number in range(30)])).ref
+    found = call("file_write", "expand", file=ref, dest_path=str(tmp_path / "e"))
+    assert len(found["left_out"]) == 20 and found["left_out"][0] == "etc/0 -> /usr/bin/x"
+    assert found["note"] == "`left_out` has 20 of 30." and found["files"] == 0
 
 
-def test_an_archive_over_a_limit_leaves_nothing(refused, monkeypatch):
-    ref = keep(tar(("a", "x"), ("b", "x"))).ref
-    monkeypatch.setattr(_archives, "MOST_FILES", 1)
-    assert "more than 1 files" in refused("file_write", "expand", file=ref)
-    assert [path.name for path in (files.storage().root / "files").iterdir()] == [f"{ref}.tar"]
+def test_a_temporary_archive_is_copied_to_where_it_is_kept(call, refused, tmp_path):
+    ref, dest = keep(ETC).ref, tmp_path / "out.tar"
+    found = call("file_write", "copy", file=ref, dest_path=str(dest))
+    assert dest.read_bytes() == ETC.getvalue()
+    assert (found["path"], found["status"], found["source"]) == (str(dest), "Kept.", "web:/etc")
+    assert {row["file"] for row in call("file", "list")["files"]} == {ref, found["file"]} and found["file"] != ref
+    assert "there already" in refused("file_write", "copy", file=ref, dest_path=str(dest))
+    call("file_write", "copy", file=ref, dest_path=str(dest), overwrite=True)
+
+
+def test_nothing_says_where_the_storage_is_or_writes_in_it(call, refused, web, tmp_path):
+    root = str(files.storage().root)
+    saved = call("container_write", "download", container="web", path="/etc")
+    found = [saved, call("file", "list"), call("file", "contents", file=saved["file"])]
+    found.append(call("file_write", "expand", file=saved["file"], dest_path=str(tmp_path / "e")))
+    found.append(call("file_write", "delete", file=saved["file"]))
+    assert root not in json.dumps(found)
+    for action in ("expand", "copy"):
+        text = refused("file_write", action, file=keep().ref, dest_path=f"{root}/files/x")
+        assert "own folder, which only it uses" in text
+
+
+@pytest.mark.parametrize("spoil", ["a name that leads outside", "too many files", "no room"])
+def test_an_archive_that_cannot_be_expanded_leaves_nothing(refused, monkeypatch, tmp_path, spoil):
+    ref = keep(tar(("ok", "x"), ("../evil" if spoil.startswith("a name") else "b", "x"))).ref
+    if spoil == "too many files":
+        monkeypatch.setattr(_archives, "MOST_FILES", 1)
+    if spoil == "no room":
+        monkeypatch.setattr(_storage.shutil, "disk_usage", lambda path: MagicMock(free=1024**3))
+    text = refused("file_write", "expand", file=ref, dest_path=str(tmp_path / "e"))
+    why = {"a name that leads outside": "'../evil' would go outside", "too many files": "more than 1 files"}
+    assert why.get(spoil, "always left") in text
+    left = [path.name for path in tmp_path.iterdir()]
+    assert not [name for name in left if name.startswith((".e", "e", "evil"))]
 
 
 def test_a_temporary_file_is_deleted_and_a_kept_one_is_not(call, refused, tmp_path):
@@ -286,6 +323,17 @@ def test_a_temporary_file_is_deleted_and_a_kept_one_is_not(call, refused, tmp_pa
     assert call("file_write", "delete", file=temporary.ref)["deleted"] == temporary.ref
     assert "the user's to delete" in refused("file_write", "delete", file=kept.ref)
     assert [row["file"] for row in call("file", "list")["files"]] == [kept.ref] and kept.path.exists()
+
+
+def test_containers_of_one_name_on_two_hosts_are_not_mixed_up(call, configure_hosts):
+    configure_hosts("test=ssh://test, prod=ssh://prod")
+    for host in ("test", "prod"):
+        archive = tar(("grafana.ini", f"env = {host}"))
+        keep(archive, container="grafana", inside="/etc/grafana/grafana.ini", host=host, url=f"ssh://{host}")
+    rows = call("file", "list")["files"]
+    assert {row["source"] for row in rows} == {"grafana:/etc/grafana/grafana.ini"}
+    found = {row["host"]: call("file", "read", file=row["file"])["lines"] for row in rows}
+    assert found == {"test": ["env = test"], "prod": ["env = prod"]}
 
 
 def test_several_hosts_say_which_a_file_is_from(call, configure_hosts):

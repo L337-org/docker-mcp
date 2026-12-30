@@ -45,11 +45,11 @@ The practical mental model for finding your way around:
 │   │   ├── _record.py     # what this server did to each container, for a diagnosis to go by (private)
 │   │   ├── _results.py    # large results: output through a file, search filters, paging from memory (private)
 │   │   ├── _ssh_proxy.py  # paramiko SSH plumbing shared by the CLI-backed tools (private)
-│   │   ├── _storage.py    # the files the server keeps: where, how long for, and what is deleted to make room (private)
+│   │   ├── _storage.py    # the archives the server keeps: where, how long for, and what is deleted to make room (private)
 │   │   ├── _utils.py      # shared helpers (drop_none, join_bounded, MAX_PAYLOAD_BYTES) (private)
 │   │   ├── system.py      # DockerClient connection + lazy `_get_client()` helper
 │   │   ├── containers.py
-│   │   ├── files.py       # the stored files where they meet Docker: what uses a folder, and redaction
+│   │   ├── files.py       # the stored files where they meet Docker: putting them elsewhere, and redaction
 │   │   ├── images.py
 │   │   ├── networks.py
 │   │   ├── volumes.py

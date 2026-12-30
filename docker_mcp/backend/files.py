@@ -1,35 +1,31 @@
-"""The files this server saved: finding them, looking inside them, expanding and deleting them.
+"""The archives this server saved: finding them, looking inside them, and putting what is in them elsewhere.
 
-Where they are is `_storage.py`, and what is in an archive `_archives.py`.  Here they meet Docker: whether a container
-uses a folder, and the redaction of what is read, which is by the host each file came from.  None of these takes a
-host, so nothing after them redacts it.
+Where they are is `_storage.py`, and what is in one `_archives.py`.  Here they meet Docker: what is read is redacted,
+by the host each came from.  None of these takes a host, so nothing after them redacts it.
 """
 
 import logging
-import re
 import threading
 import time
-from collections.abc import Callable, Generator, Iterable, Sequence
+from collections.abc import Callable, Generator, Iterable, Iterator
 from contextlib import contextmanager
 from pathlib import Path
-from typing import IO
+from typing import IO, NamedTuple
 
 from docker_mcp import _hosts
-from docker_mcp._failures import ANTICIPATED, reason
-from docker_mcp._words import COMPOSE_LABEL
 from docker_mcp.backend import _archives, _storage
 from docker_mcp.backend._archives import MOST_TEXT as MOST_TEXT
-from docker_mcp.backend._storage import Holder, Origin, Storage, Stored
+from docker_mcp.backend._archives import Expanded
+from docker_mcp.backend._storage import Origin, Storage, Stored
 from docker_mcp.backend._utils import _host_backed, host_read_path, in_container, open_host_read_file
-from docker_mcp.backend.system import _get_client
 from docker_mcp.exceptions import DockerMcpError, RemoteFailureError, ToolInputError
 from docker_mcp.redaction import settings, wire
 from docker_mcp.redaction.disk import COMPRESSED
 
 logger = logging.getLogger(__name__)
 
-# How long to wait for the hosts to say whether a folder is in use, before it is taken to be.
-_ASK_SECONDS = 15
+# How much of an archive is copied at a time.
+_CHUNK = 1024 * 1024
 _SWEEP_SECONDS = 60 * 60
 
 
@@ -40,88 +36,7 @@ def storage() -> Storage:
         Storage: as the settings have it
     """
     chosen = _storage.settings()
-    return Storage(chosen.base, limit=chosen.limit, keep_seconds=chosen.hours * 3600, in_use=in_use)
-
-
-# --- whether a folder is in use --------------------------------------------------------------------------
-
-
-def _users_on(label: str) -> list[tuple[str, str]]:
-    """The containers on a host, each with every path on the host's side that it was given.
-
-    Args:
-        label: the host's label
-
-    Returns:
-        list: the name of each, and the paths in one text
-    """
-    found = []
-    for container in _get_client(label).containers.list(all=True, sparse=True):
-        entry = container.attrs
-        labels = entry.get("Labels") or {}
-        # Compose reads its project again each time it is used, whether or not anything is mounted from it.
-        project = [labels.get(f"{COMPOSE_LABEL}project.{part}") or "" for part in ("working_dir", "config_files")]
-        paths = [mount.get("Source") or "" for mount in entry.get("Mounts") or []]
-        found.append(((entry.get("Names") or [entry["Id"]])[0].lstrip("/"), "\n".join(paths + project)))
-    return found
-
-
-def in_use(folders: Sequence[Stored]) -> dict[str, Holder]:
-    """Which folders a container has mounted or a Compose project runs from, stopped ones too.
-
-    Asks every host at once, and does not wait long.  Where one cannot be asked, a folder may be in use there.
-
-    Args:
-        folders: the folders
-
-    Returns:
-        dict: those in use, or that may be, by reference
-    """
-    answers: dict[str, list[tuple[str, str]]] = {}
-    failures: dict[str, str] = {}
-
-    def ask(label: str) -> None:
-        try:
-            answers[label] = _users_on(label)
-        except ANTICIPATED as exc:
-            failures[label] = reason(exc)
-
-    # Not `together`, which waits for every call to end.
-    asking = {
-        label: threading.Thread(target=ask, args=(label,), daemon=True, name=f"in-use-{label}")
-        for label in (_hosts.labels() if folders else [])
-    }
-    for thread in asking.values():
-        thread.start()
-    give_up = time.monotonic() + _ASK_SECONDS
-    for thread in asking.values():
-        thread.join(max(give_up - time.monotonic(), 0))
-    answered = {label: found for label, found in list(answers.items()) if label in asking}
-    reached = {_hosts.resolve(label).url or "" for label in answered}
-    silent = [label for label in asking if label not in answered]
-    for label in silent:
-        logger.info(
-            "host %r could not say whether stored folders are in use: %s", label, failures.get(label, "no answer")
-        )
-    held: dict[str, Holder] = {}
-    for folder in folders:
-        # Its reference is in its path, however the host's own path to it begins.
-        mention = re.compile(rf"(?<![0-9A-Za-z]){re.escape(folder.ref)}(?![0-9A-Za-z])")
-        users = [
-            f"container {name!r}" + (f" on host {label!r}" if _hosts.is_multi() else "")
-            for label, found in answered.items()
-            for name, paths in found
-            if mention.search(paths)
-        ]
-        if users:
-            held[folder.ref] = Holder(
-                f"in use by {users[0]}" + (f" and {len(users) - 1} more" * (len(users) > 1)), True
-            )
-        elif silent:
-            held[folder.ref] = Holder(f"it may be in use on {', '.join(silent)}, which did not answer", False)
-        elif not set(folder.hosts) <= reached:
-            held[folder.ref] = Holder("it may be in use on a host that this server does not have", False)
-    return held
+    return Storage(chosen.base, limit=chosen.limit, keep_seconds=chosen.hours * 3600)
 
 
 # --- redaction -------------------------------------------------------------------------------------------
@@ -215,15 +130,31 @@ def save(
     return storage().save_archive(chunks, origin, _archives.count, dest_path, overwrite=overwrite)
 
 
+class Sending(NamedTuple):
+    """An archive to copy into a container.
+
+    Attributes:
+        archive: the archive, at its start.
+        called: what to call it in an error.
+        size: how many bytes it is.
+        files: how many files are in it, or None for a compressed one from elsewhere.
+    """
+
+    archive: IO[bytes]
+    called: str
+    size: int
+    files: int | None
+
+
 @contextmanager
-def to_send(file: str) -> Generator[tuple[IO[bytes], str, int | None]]:
+def to_send(file: str) -> Generator[Sending]:
     """An archive to copy into a container: one this server saved, or any on its machine.
 
     Args:
         file: a reference, or the path of a tar archive
 
     Yields:
-        tuple: the archive, what to call it in an error, and how many files it has, or None for a compressed one
+        Sending: the archive
 
     Raises:
         ToolInputError: there is no such file, or it is not a tar archive
@@ -231,15 +162,17 @@ def to_send(file: str) -> Generator[tuple[IO[bytes], str, int | None]]:
     if _storage.is_reference(file):
         kept = storage()
         with kept.opened(kept.find(file)) as (archive, stored):
-            yield archive, repr(file), stored.files
+            yield Sending(archive, repr(file), stored.size, stored.files)
         return
     path = host_read_path(file)
+    if path.resolve().is_relative_to(storage().root.resolve()):
+        raise ToolInputError(f"that is in the server's own folder, which only it uses. {_storage.HOW_TO_FIND}")
     if path.is_dir():
         raise ToolInputError(f"{str(path)!r} is a folder: make a tar archive of it, and give the path of that.")
     if path.exists() and not path.is_file():
         raise ToolInputError(f"{str(path)!r} is not a file.")
     with open_host_read_file(file) as archive:
-        yield archive, repr(str(path)), _count_to_send(archive, path)
+        yield Sending(archive, repr(str(path)), path.stat().st_size, _count_to_send(archive, path))
 
 
 def _count_to_send(archive: IO[bytes], path: Path) -> int | None:
@@ -315,22 +248,51 @@ def _within(lines: list[str], most: int) -> int:
     return len(lines)
 
 
-def file_expand(file: str, dest_path: str | None = None) -> Stored:
-    """Expand a stored archive into a folder.
+def file_expand(file: str, dest_path: str, path: str | None = None) -> tuple[Stored, Path, Expanded]:
+    """Write what is in a stored archive to a new folder outside the storage, for Docker or the user.
 
     Args:
         file: the archive's reference or path
-        dest_path: a folder to make and keep, or None for a temporary one
+        dest_path: where, which must not be there yet
+        path: the only file or folder in it to write, `dest_path` then being that; or None for all of it
 
     Returns:
-        Stored: the folder
+        tuple: the archive, where its files are, and what was written; not redacted
     """
-    return _with_archive(
-        file,
-        lambda kept, archive, stored: kept.save_folder(
-            stored, lambda into: _archives.expand(archive, into, kept.limit), dest_path
-        ),
-    )
+
+    def use(kept: Storage, archive: IO[bytes], stored: Stored) -> tuple[Stored, Path, Expanded]:
+        def make(into: Path) -> Expanded:
+            def room(size: int) -> None:
+                _storage.refuse_to_fill(into, size)
+
+            return _archives.expand(archive, stored.origin.inside, into, kept.limit, room, path)
+
+        return stored, *kept.place(dest_path, make)
+
+    return _with_archive(file, use)
+
+
+def file_copy(file: str, dest_path: str, *, overwrite: bool = False) -> Stored:
+    """Write a stored archive, as the tar it is, outside the storage.  The one it is copied from stays.
+
+    Args:
+        file: its reference or path
+        dest_path: where
+        overwrite: whether to replace a file that is there
+
+    Returns:
+        Stored: the copy, which is kept
+    """
+
+    def use(kept: Storage, archive: IO[bytes], stored: Stored) -> Stored:
+        return kept.save_archive(_chunks(archive), stored.origin, _archives.count, dest_path, overwrite=overwrite)
+
+    return _with_archive(file, use)
+
+
+def _chunks(archive: IO[bytes]) -> Iterator[bytes]:
+    while chunk := archive.read(_CHUNK):
+        yield chunk
 
 
 def file_delete(file: str) -> Stored:

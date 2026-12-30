@@ -1,22 +1,17 @@
-"""The files the server saved, where they meet Docker: what uses a folder, and the redaction of what is read."""
+"""The archives the server saved, where they meet Docker: what may be sent, and the redaction of what is read."""
 
 import gzip
-import json
 import os
-import threading
-import time
-from unittest.mock import MagicMock
 
 import pytest
 from docker.errors import DockerException
 
 from docker_mcp import _hosts
 from docker_mcp.backend import _storage, files
-from docker_mcp.backend._storage import Holder, Origin
+from docker_mcp.backend._storage import Origin
 from docker_mcp.exceptions import CapabilityError, RemoteFailureError, ToolInputError
 from docker_mcp.redaction import settings, wire
 from docker_mcp.redaction.redactor import Redactor
-from tests.conftest import docker_clients
 from tests.test_archives import DIR, tar
 
 # The reference of the archive that `stored_archive` keeps.
@@ -44,85 +39,6 @@ def keep_as_stored(monkeypatch, archive=None):
 def stored_archive(monkeypatch):
     """The archive that is always `STORED`."""
     return keep_as_stored(monkeypatch)
-
-
-def folder(dest_path=None, **origin):
-    """Expand an archive into a stored folder, as `expand` does."""
-    return files.file_expand(keep(**origin).ref, dest_path)
-
-
-# --- whether a folder is in use --------------------------------------------------------------------------
-
-
-def container(name="web", mounts=(), **labels):
-    labels = {f"com.docker.compose.project.{key}": value for key, value in labels.items()}
-    return MagicMock(attrs={"Id": "a" * 64, "Names": [f"/{name}"], "Mounts": mounts, "Labels": labels or None})
-
-
-@pytest.fixture
-def hosts(monkeypatch):
-    """What each host's Docker says is on it, by label: a list of containers, or how asking it fails."""
-    found = {}
-
-    def client(label=None):
-        listing = found[label or "default"]
-        docker_client = MagicMock()
-        docker_client.containers.list.side_effect = listing if callable(listing) else lambda **_: listing
-        return docker_client
-
-    with docker_clients(side_effect=client):
-        yield found
-
-
-@pytest.mark.parametrize(
-    "using",
-    [
-        {"mounts": [{"Source": "{path}"}]},
-        {"mounts": [{"Source": "{path}/etc/nginx"}]},
-        # As Docker Desktop has it.
-        {"mounts": [{"Source": "/host_mnt{path}/etc"}]},
-        {"working_dir": "{path}/etc"},
-        {"config_files": "/srv/compose.yaml,{path}/etc/compose.yaml"},
-    ],
-)
-def test_a_folder_mounted_or_run_from_is_in_use(hosts, using):
-    stored = folder()
-    using = json.loads(json.dumps(using).replace("{path}", stored.path.as_posix()))
-    hosts["default"] = [container("other"), container(**using)]
-    assert files.in_use([stored]) == {stored.ref: Holder("in use by container 'web'", True)}
-    with pytest.raises(ToolInputError, match="in use by container 'web'"):
-        files.file_delete(stored.ref)
-    hosts["default"] = [container("other", [{"Source": f"/srv/{stored.ref}0"}, {"Type": "volume"}])]
-    assert files.in_use([stored]) == {}
-    files.file_delete(stored.ref)
-    assert not stored.path.exists()
-
-
-def test_a_folder_may_be_in_use_on_a_host_that_does_not_answer(hosts, configure_hosts, monkeypatch):
-    configure_hosts("dev=ssh://dev, prod=ssh://prod")
-    monkeypatch.setattr(files, "_ASK_SECONDS", 0.2)
-    stored = folder(host="dev", url="ssh://dev")
-    never = threading.Event()
-    hosts.update(dev=[], prod=lambda **_: never.wait() and [])
-    began = time.monotonic()
-    [holder] = files.in_use([stored]).values()
-    assert time.monotonic() - began < 5
-    never.set()
-    assert holder == Holder("it may be in use on prod, which did not answer", False)
-    hosts["prod"] = MagicMock(side_effect=DockerException("refused"))
-    assert files.in_use([stored]) == {stored.ref: holder}
-    hosts["dev"] = [container(mounts=[{"Source": str(stored.path)}])]
-    assert files.in_use([stored])[stored.ref] == Holder("in use by container 'web' on host 'dev'", True)
-
-
-def test_a_folder_may_be_in_use_on_a_host_that_only_the_server_that_saved_it_had(hosts, configure_hosts):
-    configure_hosts("dev=ssh://dev, prod=ssh://prod")
-    stored = folder()
-    configure_hosts("dev=ssh://dev")
-    hosts["dev"] = []
-    assert files.in_use([stored]) == {
-        stored.ref: Holder("it may be in use on a host that this server does not have", False)
-    }
 
 
 # --- redaction -------------------------------------------------------------------------------------------
@@ -204,11 +120,20 @@ def test_a_tar_from_elsewhere_can_be_sent_and_anything_else_cannot(tmp_path):
     (tmp_path / "a.tgz").write_bytes(gzip.compress(data))
     (tmp_path / "a.txt").write_text("hello")
     for name, count in {"a.tar": 2, "a.tgz": None}.items():
-        with files.to_send(str(tmp_path / name)) as (archive, _, counted):
-            assert (archive.read(), counted) == ((tmp_path / name).read_bytes(), count)
+        with files.to_send(str(tmp_path / name)) as (archive, _, size, counted):
+            read = archive.read()
+            assert (read, size, counted) == ((tmp_path / name).read_bytes(), len(read), count)
     for name, why in {"a.txt": "not a whole tar", "": "is a folder", "gone.tar": "gone.tar"}.items():
         with pytest.raises(ToolInputError, match=why), files.to_send(str(tmp_path / name)):
             pass
+
+
+def test_a_file_in_the_storage_is_sent_by_its_reference_and_not_its_path():
+    saved = keep()
+    with files.to_send(saved.ref) as (archive, _, size, counted):
+        assert (len(archive.read()), counted) == (size, 1)
+    with pytest.raises(ToolInputError, match="own folder, which only it uses"), files.to_send(str(saved.path)):
+        pass
 
 
 @pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="POSIX pipes")

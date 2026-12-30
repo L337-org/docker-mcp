@@ -43,8 +43,8 @@ for _tunable in (
     "DOCKER_MCP_SERVER_REDACT_NAMES",
     # Read at import too, and the tools' descriptions say how long a file is kept.
     "DOCKER_MCP_SERVER_FILES_DIR",
-    "DOCKER_MCP_SERVER_FILES_LIMIT",
-    "DOCKER_MCP_SERVER_FILES_HOURS",
+    "DOCKER_MCP_SERVER_FILES_LIMIT_GB",
+    "DOCKER_MCP_SERVER_FILES_KEEP_HOURS",
 ):
     os.environ.pop(_tunable, None)
 

@@ -7,22 +7,28 @@ Docker.  What a user can do with them is in the README, under "Files the server 
 
 - **A tool never returns a file's contents to pass them on.** It saves the file and returns a reference: `f` and eight
   hex digits.  Only text read on purpose reaches the agent.
-- **The index is the only authority on what the server saved.**  A caller names a file by its reference or its exact path,
-  and anything not in the index is refused, whatever is on disk.  A name never reaches the file system as a path.
+- **The index is the only authority on what the server saved.**  A caller names a file by its reference or its exact
+  path, and anything not in the index is refused, whatever is on disk.  A name never reaches the file system as a path.
 - **Kept or temporary is decided once**, by whether `dest_path` was given.  A kept file is the user's: it never expires,
   does not count, and nothing here deletes it.
+- **The storage is the server's own, and holds only whole archives.**  Nothing gives a path into it, so no container
+  mounts from it and a file can be deleted without asking any host.  A tar is what keeps a container's files as they
+  were: links are records, owners are kept, and two names may differ only by case, whatever the disk under it does.
+  So nothing is expanded there.  What Docker or the user is to have goes through `Storage.place` or a kept archive.
+- **A temporary archive is compressed**, with zstd, and `Storage.opened` gives it back as the tar it was.  A kept one is
+  an ordinary tar, for whatever the user means to open it with.
 - **A kept archive is checked before it is used**: its size, times and inode, and if those differ its SHA-256.
-- **An archive is read and expanded as if its author were hostile.**  Expanding uses Python's `data` filter, into a folder
-  of its own that is renamed into place at the end, after its size and number of files have been judged.  It is refused
-  whole, naming the entry: a folder with something missing and nothing to say so is worse than none.
-- **A folder is deleted only when every host says that nothing uses it.**  A host that does not answer, or that only the
-  server that saved the folder had, may be using it, so it stays.  An archive is never mounted, so it is not asked about.
+- **An archive is read and expanded as if its author were hostile.**  Expanding goes through Python's `data` filter,
+  into a folder of its own that is renamed into place at the end, after its size and number of files have been judged.
+  Files are written before symlinks, so none is written through one.
+- **What cannot be written as it was is said, and the rest is written.**  A link whose target is in the archive is made
+  to lead there; one whose target is not is left out.  Such links are usual and not hostile: most of `/etc/alternatives`
+  leads to `/usr/bin`.  A name that leads outside the folder is not usual, and refuses the whole.
 - **What is shown of a file is redacted by the host it came from**, known by its address, since another server may call
   it something else.  What is on disk is not redacted, and redaction is not access control:
   [REDACTION.md](../REDACTION.md).
-
-- **The limit is on what is stored, and is judged once a file's size is known.**  While one is being saved or expanded the
-  disk can hold up to that much more.
+- **The limit is on what is stored, compressed**, and is judged once a file's size is known.  While one is being saved
+  the disk can hold up to that much more, so every write also stops before it leaves less than `LEAVE_FREE`.
 
 ## Several servers, and one that dies
 
@@ -32,8 +38,6 @@ Every server run by one user shares the folder, so each has to be right with ano
   shared memory that a network file system does not have.
 - Never open the index with anything but `sqlite3`.  On POSIX, closing any descriptor on a file drops every lock this
   process holds on it, SQLite's included.
-- No host is asked anything inside a transaction, since one can take seconds to answer.  What was decided is checked
-  again in the next transaction, as a file may have been used in between.
 - A file is written under a temporary name, and is in the index only once it is whole.  What a server that was killed
   left behind has no entry, and goes once it is older than any save may take.
 
@@ -44,17 +48,27 @@ Every server run by one user shares the folder, so each has to be right with ano
   gives `./...`, and a whole export has no first part at all.
 - Asking Docker for a path that is a link gives the link alone, with what it leads to beside it, so `download` asks
   again for that.
-- The `data` filter refuses a link to an absolute path, and nearly every image has some, so a whole export cannot be
-  expanded.  It can be read and uploaded.
-- A disk that ignores case, as on macOS, writes `README` and `readme` to one file without a word.
-- Docker Desktop reports a mount under `/host_mnt`, so a folder in use is recognised by its reference, which is in its
-  path, and not by the whole path.
+- `ZstdFile.fileno` is that of the compressed file, and `requests` takes a body's length from it before anything else
+  but `len`.  An upload would be declared at its compressed size, so `Unpacked` has a length and no file number.
+- Going back in a compressed archive means reading it again from the start.  So files are expanded in the order they are
+  in, and a file that hard links share is read once.
+- A disk that ignores case, as on macOS, writes `README` and `readme` to one file without a word.  Debian images have
+  several such pairs, and not all of them are the same file.
+
+## Why not
+
+- **Each distinct file stored once.**  Over whole exports of nine images it saved 32%, and 49% of three on one base,
+  where compressing them saved 63% and 63%.  It would also mean taking every archive apart, putting it together again
+  for each upload, and several servers agreeing which files are still wanted.
+- **Expanded folders in the storage.**  A container could then mount one, so none could be deleted until every host had
+  said that nothing used it, and one whose host was gone could never be.
 
 ## Adding a tool that saves a file
 
 1. Save through `files.save` for an archive.  It takes the chunks as Docker sends them.
 2. Return `Saved`, made with `saved` in `docker_mcp/objects/files.py`, and redact it by where it came from.
-3. Take `dest_path: DestPath = None`.  Its description is what tells a client how long a temporary file lasts.
+3. Take `dest_path: DestPath = None`.  Its description is what tells a client how long a temporary file lasts.  One that
+   writes only outside the storage takes `dest_path: Elsewhere`, and has to be given it.
    `tests/test_tool_contract.py` fails for an action that has one of these and not the other.
 4. Add the operation to `FILE_TOOLS` in `docker_mcp/redaction/wire.py` and to the list in `REDACTION.md`; a test holds
    them to each other.

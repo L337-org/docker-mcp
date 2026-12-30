@@ -2,8 +2,9 @@
 
 import gzip
 import io
+import os
+import sys
 import tarfile
-from pathlib import Path
 
 import pytest
 
@@ -28,6 +29,7 @@ def tar(*entries: tuple) -> io.BytesIO:
     return buffer
 
 
+links = pytest.mark.skipif(sys.platform == "win32", reason="making a symlink takes a privilege there")
 DIR, SYM, HARD = (tarfile.DIRTYPE, ""), tarfile.SYMTYPE, tarfile.LNKTYPE
 
 # As Docker sends `/etc/nginx`.
@@ -222,125 +224,259 @@ def test_no_more_than_the_limit_is_read_with_a_little_to_spare(monkeypatch):
 
 # --- expanding ----------------------------------------------------------------------------------------------
 
-SAFE = [entry for entry in NGINX if entry[0] not in ("nginx/conf", "nginx/modules", "nginx/up", "nginx/loop")]
+
+@pytest.fixture
+def expand(tmp_path):
+    """Expand an archive into a folder that is not there yet, and give what was written, by path, and what was said."""
+
+    def made(archive, downloaded=None, path=None, most=1000, room=lambda size: None):
+        into = tmp_path / "out" / "into"
+        into.parent.mkdir(exist_ok=True)
+        found = _archives.expand(archive, downloaded, into, most, room, path)
+        return into, found
+
+    return made
 
 
-def test_an_archive_is_expanded(tmp_path):
-    assert _archives.expand(tar(*SAFE), tmp_path, 1000) == (29, 4)
-    assert (tmp_path / "nginx" / "conf.d" / "default.conf").read_text() == "listen 80;"
-    assert (tmp_path / "nginx" / "link").read_text() == "worker_processes 1;"
+@pytest.fixture
+def case(monkeypatch):
+    """Have the disk ignore case, or not, whichever this one does."""
+    return lambda ignored: monkeypatch.setattr(_archives, "_ignores_case", lambda folder: ignored)
 
 
-@pytest.mark.parametrize(
-    "entry",
-    [
-        ("../evil", "x"),
-        ("a/../../evil", "x"),
-        ("link", SYM, "/etc/passwd"),
-        ("link", SYM, "../../outside"),
-        ("link", HARD, "../outside"),
-        ("link", HARD, "/etc/passwd"),
-        ("device", tarfile.CHRTYPE, ""),
-        ("device", tarfile.BLKTYPE, ""),
-        ("pipe", tarfile.FIFOTYPE, ""),
-    ],
-)
-def test_an_entry_that_is_not_safe_is_refused_by_name(tmp_path, entry):
-    into = tmp_path / "into"
-    into.mkdir()
-    with pytest.raises(ToolInputError, match=f"{Path(entry[0]).name}.*not safe to expand"):
-        _archives.expand(tar(("first", "x"), entry), into, 1000)
-    assert [path.name for path in tmp_path.iterdir()] == ["into"]
+def written(into):
+    """Every path in a folder: a file's text, where a link leads, or None for a folder."""
+    return {
+        path.relative_to(into).as_posix(): os.readlink(path)
+        if path.is_symlink()
+        else None
+        if path.is_dir()
+        else path.read_text()
+        for path in into.rglob("*")
+    }
 
 
-def test_a_file_cannot_be_written_through_a_link_in_the_archive(tmp_path):
-    into = tmp_path / "into"
-    into.mkdir()
-    with pytest.raises(ToolInputError, match="not safe to expand"):
-        _archives.expand(tar(("a", SYM, ".."), ("a/evil", "x")), into, 1000)
-    assert not (tmp_path / "evil").exists()
+@links
+def test_an_archive_is_expanded_with_links_that_lead_nowhere_else(expand):
+    into, found = expand(tar(*NGINX), "/etc/nginx")
+    assert written(into) == {
+        "nginx": None,
+        "nginx/conf.d": None,
+        "nginx/conf.d/default.conf": "listen 80;",
+        "nginx/nginx.conf": "worker_processes 1;",
+        "nginx/hard": "worker_processes 1;",
+        "nginx/link": "nginx.conf",
+        "nginx/conf": "conf.d",
+        "nginx/loop": "loop",
+    }
+    assert found.left_out == ["nginx/modules -> /usr/lib/nginx/modules", "nginx/up -> ../../usr/share"]
+    assert (found.size, found.files, found.renamed) == (29, 6, [])
 
 
-def test_a_name_from_the_root_stays_in_the_folder(tmp_path):
-    _archives.expand(tar(("/abs", "x")), tmp_path, 1000)
-    assert (tmp_path / "abs").read_text() == "x"
+@links
+def test_the_links_of_a_whole_file_system_all_lead_where_they_did(expand):
+    into, found = expand(tar(*WHOLE, ("etc/mtab", SYM, "/proc/mounts"), ("etc/sh", SYM, "/bin/sh")))
+    assert found.left_out == []
+    there = written(into)
+    assert (there["bin"], there["etc/far"], there["etc/mtab"]) == ("usr/bin", "os-release", "../proc/mounts")
+    assert there["etc/sh"] == "../bin/sh" and (into / "etc" / "sh").read_text() == "#!"
 
 
-def test_a_hard_link_to_nothing_is_refused(tmp_path):
-    with pytest.raises(ToolInputError, match="link in it is to nothing"):
-        _archives.expand(tar(("a", HARD, "gone")), tmp_path, 1000)
+@links
+@pytest.mark.parametrize("path", ["nginx/conf.d", "/etc/nginx/conf.d", "nginx/conf"])
+def test_one_folder_of_it_can_be_expanded(expand, path):
+    more = (
+        ("nginx/conf.d/up", SYM, "../nginx.conf"),
+        ("nginx/conf.d/abs", SYM, "/etc/nginx/conf.d/default.conf"),
+        ("nginx/conf.d/hard", HARD, "nginx/nginx.conf"),
+        ("nginx/conf.d/again", HARD, "nginx/nginx.conf"),
+        ("nginx/conf.d/self", SYM, "."),
+    )
+    into, found = expand(tar(*NGINX, *more), "/etc/nginx", path)
+    assert written(into) == {
+        "default.conf": "listen 80;",
+        "abs": "default.conf",
+        "hard": "worker_processes 1;",
+        "again": "worker_processes 1;",
+        "self": ".",
+    }
+    # What it shared with is not there, so there is one more file, and not two.
+    assert found.left_out == ["up -> ../nginx.conf"] and found.size == 10 + 19
+    assert (into / "hard").stat().st_ino == (into / "again").stat().st_ino
 
 
-def test_one_too_large_or_with_too_many_files_is_refused_before_anything_is_written(tmp_path, monkeypatch):
+@pytest.mark.parametrize("path", ["nginx/nginx.conf", "nginx/link", "nginx/hard", "nginx.conf"])
+def test_one_file_of_it_can_be_expanded(expand, path):
+    into, found = expand(tar(*NGINX), "/etc/nginx", path)
+    assert into.read_text() == "worker_processes 1;" and (found.files, found.size) == (1, 19)
+
+
+def test_a_part_that_is_not_there_or_is_no_file_is_refused(expand):
+    archive = (*NGINX, ("nginx/p", tarfile.FIFOTYPE, ""))
+    for path, why in {"nginx/none": "not in the archive", "nginx/modules": "is a link to", "nginx/p": "a pipe"}.items():
+        with pytest.raises(ToolInputError, match=why):
+            expand(tar(*archive), "/etc/nginx", path)
+
+
+@pytest.mark.parametrize("name", ["../evil", "a/../../evil", ".."])
+def test_a_name_that_leads_outside_is_refused(expand, tmp_path, name):
+    with pytest.raises(ToolInputError, match="outside the folder, so nothing was expanded"):
+        expand(tar(("first", "x"), (name, "x")))
+    assert list((tmp_path / "out").iterdir()) == []
+
+
+@links
+def test_a_link_that_leads_outside_is_left_out(expand, tmp_path):
+    entries = [("ok", "x"), ("a", SYM, "/etc/passwd"), ("b", SYM, "../../outside"), ("c", SYM, "..")]
+    into, found = expand(tar(*[(f"d/{name}", *rest) for name, *rest in entries]), "/srv/d")
+    assert written(into) == {"d": None, "d/ok": "x"}
+    assert found.left_out == ["d/a -> /etc/passwd", "d/b -> ../../outside", "d/c -> .."]
+
+
+@links
+def test_a_link_that_leads_outside_only_through_another_is_left_out(expand):
+    # Each is in the folder by its name, and the second is not once the first is followed.
+    entries = (("d/deep/er", *DIR), ("d/x", SYM, "deep/er"), ("d/y", SYM, "x/../../../../out"))
+    into, found = expand(tar(*entries), "/srv/d")
+    assert not any(path.is_symlink() and not path.resolve().is_relative_to(into) for path in into.rglob("*"))
+    assert found.files == len([path for path in into.rglob("*") if path.is_symlink()])
+
+
+@pytest.mark.parametrize("kind", [tarfile.CHRTYPE, tarfile.BLKTYPE, tarfile.FIFOTYPE])
+def test_what_is_neither_a_file_nor_a_link_is_left_out(expand, kind):
+    into, found = expand(tar(("ok", "x"), ("odd", kind, "")))
+    assert written(into) == {"ok": "x"} and found.left_out[0].startswith("odd, a ")
+
+
+@pytest.mark.parametrize("entry", [("a", SYM, ".."), ("a", "x")])
+def test_a_file_in_what_is_not_a_folder_is_refused(expand, tmp_path, entry):
+    for name in ("a/evil", "a/b/evil"):
+        with pytest.raises(ToolInputError, match="is in 'a', which is not a folder"):
+            expand(tar(entry, (name, "x")))
+    assert [path.name for path in tmp_path.rglob("*")] == ["out"]
+
+
+def test_a_name_from_the_root_stays_in_the_folder(expand):
+    assert written(expand(tar(("/abs", "x")))[0]) == {"abs": "x"}
+
+
+@pytest.mark.parametrize("entries", [[("a", HARD, "gone")], [("a", HARD, "b"), ("b", HARD, "a")]])
+def test_a_hard_link_to_nothing_is_refused(expand, entries):
+    with pytest.raises(ToolInputError, match="hard link to what is not in the archive"):
+        expand(tar(*entries))
+
+
+def test_one_too_large_or_with_too_many_files_is_refused_before_anything_is_written(expand, tmp_path, monkeypatch):
+    two = (("a", "x" * 14), ("b", "x" * 14))
     with pytest.raises(ToolInputError, match="28 B, more than the 27 B"):
-        _archives.expand(tar(("a", "x" * 14), ("b", "x" * 14)), tmp_path, 27)
+        expand(tar(*two), most=27)
+
+    def full(size):
+        raise ToolInputError(f"no room for {size}")
+
+    with pytest.raises(ToolInputError, match="no room for 28"):
+        expand(tar(*two), room=full)
+    with pytest.raises(ToolInputError, match="no room for 14"):
+        expand(tar(*two), path="a", room=full)
     monkeypatch.setattr(_archives, "MOST_FILES", 1)
     with pytest.raises(ToolRefusalError, match="more than 1 files"):
-        _archives.expand(tar(("a", "x"), ("b", "x")), tmp_path, 1000)
-    assert list(tmp_path.iterdir()) == []
+        expand(tar(*two))
+    assert list((tmp_path / "out").iterdir()) == []
 
 
-def test_permissions_that_would_let_others_in_or_run_as_another_user_are_dropped(tmp_path):
-    archive = tar(("a", "x"))
-    info = tarfile.TarInfo("b")
-    info.mode = 0o6777
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX permissions")
+def test_permissions_that_would_let_others_in_or_run_as_another_user_are_dropped(expand):
     raw = io.BytesIO()
     with tarfile.open(fileobj=raw, mode="w") as out:
-        out.addfile(info)
-    _archives.expand(archive, tmp_path, 1000)
+        for name, mode in {"b": 0o6777, "shut": 0}.items():
+            info = tarfile.TarInfo(name)
+            info.mode = mode
+            out.addfile(info)
     raw.seek(0)
-    _archives.expand(raw, tmp_path, 1000)
-    assert (tmp_path / "b").stat().st_mode & 0o7022 == 0
+    into, _ = expand(raw)
+    assert (into / "b").stat().st_mode & 0o7022 == 0 and (into / "shut").stat().st_mode & 0o600 == 0o600
 
 
-def test_two_names_the_disk_takes_for_one_are_refused(tmp_path):
-    archive = tar(("README", "one"), ("readme", "two"))
-    (tmp_path / "Probe").touch()
-    ignores_case = (tmp_path / "pROBE").exists()
-    into = tmp_path / "into"
-    into.mkdir()
-    if ignores_case:
-        with pytest.raises(ToolInputError, match="'README' and 'readme' are one file"):
-            _archives.expand(archive, into, 1000)
-    else:
-        assert _archives.expand(archive, into, 1000) == (6, 2)
-
-
-def test_a_sparse_file_counts_as_the_size_it_expands_to(tmp_path):
+def test_a_sparse_file_counts_as_the_size_it_expands_to(expand):
     # A few bytes in the archive, and a gigabyte on the disk of whoever trusts them.
     info = tarfile.TarInfo("GNUSparseFile.0/big")
-    data = b"0\n"  # a map of no data at all
+    data = b"0\n".ljust(512, b"\0")  # a map of no data at all
     info.pax_headers = {
         "GNU.sparse.major": "1",
         "GNU.sparse.minor": "0",
         "GNU.sparse.name": "big",
         "GNU.sparse.realsize": str(1024**3),
     }
-    data = data.ljust(512, b"\0")
     info.size = len(data)
     raw = io.BytesIO()
     with tarfile.open(fileobj=raw, mode="w", format=tarfile.PAX_FORMAT) as out:
         out.addfile(info, io.BytesIO(data))
     raw.seek(0)
     with pytest.raises(ToolInputError, match="1 GiB, more than"):
-        _archives.expand(raw, tmp_path, 1024**2)
-    assert list(tmp_path.iterdir()) == []
+        expand(raw, most=1024**2)
 
 
-def test_files_that_cannot_be_written_or_run_again_can_still_be_deleted(tmp_path):
-    import shutil
+# --- names a disk takes for each other --------------------------------------------------------------------
 
-    shut = tarfile.TarInfo("shut")
-    shut.type, shut.mode = tarfile.DIRTYPE, 0
-    inside = tarfile.TarInfo("shut/a")
-    inside.mode = 0
-    raw = io.BytesIO()
-    with tarfile.open(fileobj=raw, mode="w") as out:
-        out.addfile(shut)
-        out.addfile(inside)
-    raw.seek(0)
-    into = tmp_path / "into"
-    into.mkdir()
-    _archives.expand(raw, into, 1000)
-    shutil.rmtree(into)
-    assert not into.exists()
+
+def test_names_that_differ_only_by_case_are_kept_apart_on_a_disk_that_ignores_it(expand, case):
+    case(True)
+    entries = (("d", *DIR), ("d/README", "one"), ("d/readme", "two"), ("d/Readme", "three"))
+    into, found = expand(tar(*entries), "/d")
+    assert written(into) == {
+        "d": None,
+        "d/README": "one",
+        "d/readme.docker-mcp-server-2": "two",
+        "d/Readme.docker-mcp-server-3": "three",
+    }
+    assert found.renamed == [
+        "d/readme is d/readme.docker-mcp-server-2",
+        "d/Readme is d/Readme.docker-mcp-server-3",
+    ]
+
+
+def test_names_are_left_alone_on_a_disk_that_does_not_ignore_case(expand, case, tmp_path):
+    if _archives._ignores_case(tmp_path):
+        pytest.skip("this disk ignores case")
+    into, found = expand(tar(("README", "one"), ("readme", "two")))
+    assert written(into) == {"README": "one", "readme": "two"} and found.renamed == []
+
+
+@links
+@pytest.mark.parametrize(
+    "second",
+    [("a", "same"), ("a", SYM, "A"), ("a", SYM, "/A"), ("a", HARD, "A")],
+)
+def test_of_two_that_are_the_same_one_is_written(expand, case, second):
+    case(True)
+    into, found = expand(tar(("A", "same"), second, ("to", SYM, "a"), ("hard", HARD, "a")))
+    assert written(into).items() >= {"A": "same", "to": "A"}.items() and (into / "hard").read_text() == "same"
+    assert len(written(into)) == 3
+    assert found.renamed == ["a is the same as A, and only that was written"]
+
+
+@links
+def test_what_is_in_or_leads_to_something_renamed_is_there(expand, case):
+    case(True)
+    entries = (
+        *(("Pod", *DIR), ("Pod/x", "1"), ("pod", *DIR), ("pod/x", "2"), ("pod/up", SYM, "../Pod/x")),
+        *(("rel", SYM, "pod/x"), ("abs", SYM, "/pod/x"), ("gone", SYM, "pod/none"), ("hard", HARD, "pod/x")),
+        ("deep/pod/y", "3"),
+    )
+    into, _ = expand(tar(*entries))
+    found = {path: (into / path).read_text() for path in ("Pod/x", "rel", "abs", "hard", "deep/pod/y")}
+    assert found == {"Pod/x": "1", "rel": "2", "abs": "2", "hard": "2", "deep/pod/y": "3"}
+    assert (into / "pod.docker-mcp-server-2" / "up").read_text() == "1"
+    assert os.readlink(into / "gone") == "pod.docker-mcp-server-2/none"
+
+
+def test_a_name_that_is_already_what_another_would_be_given_is_kept_apart_too(expand, case):
+    case(True)
+    into, _ = expand(tar(("A", "1"), ("a", "2"), ("a.docker-mcp-server-2", "3")))
+    assert sorted(path.read_text() for path in into.iterdir()) == ["1", "2", "3"]
+
+
+def test_what_this_disk_does_is_found_out(tmp_path):
+    (tmp_path / "Probe").touch()
+    assert _archives._ignores_case(tmp_path) is (tmp_path / "pROBE").exists()
+    assert [path.name for path in tmp_path.iterdir()] == ["Probe"]

@@ -189,7 +189,7 @@ def _domain_enabled(domain: str, disabled: frozenset[str]) -> bool:
 # and the read-only switches never leave the router advertising a domain the client can't actually call.
 _DOMAIN_BLURBS: dict[str, str] = {
     "containers": "what is running, logs, resource use, why one is failing; run, change and remove them",
-    "files": "saved archives: list, read, expand",
+    "files": "saved archives: list, read, expand, copy",
     "images": "pull/push/build/tag/save/load/import, prune",
     "networks": "connect/disconnect",
     "volumes": "create/remove",

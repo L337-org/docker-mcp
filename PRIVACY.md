@@ -27,10 +27,11 @@ Its network activity is limited to the endpoints **you** direct it at:
 
 **What it keeps on disk.** Files the agent downloads or exports from a container are saved on the
 machine running the server, in a folder only its own user can read, with a record of which container and
-host each came from. They are deleted 24 hours after they were last used, unless the agent was asked to
-keep one at a path you chose. They are saved as they were in the container, whatever
-they hold, and are not encrypted. The [README](https://github.com/L337-org/docker-mcp#files-the-server-keeps) says where they are
-and how to change that.
+host each came from. They are deleted once they have not been used for a set time, 24 hours unless you
+change it, or sooner to make room. Those you ask for at a path you chose are kept there. All are saved
+as they were in the container, whatever they hold. The server does not encrypt locally stored files. The
+[README](https://github.com/L337-org/docker-mcp#files-the-server-keeps) says where they are and how to
+change that.
 
 No credentials, image contents, command output, or daemon data pass through any author-operated
 service. There is no author-operated service.

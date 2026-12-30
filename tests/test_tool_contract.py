@@ -13,6 +13,7 @@ import re
 import subprocess
 import sys
 import typing
+import uuid
 from pathlib import Path
 from unittest.mock import patch
 
@@ -76,7 +77,8 @@ EXAMPLES: dict[str, dict[str, dict]] = {
         "read": {"file": STORED, "path": "etc/app.conf"},
     },
     "file_write": {
-        "expand": {"file": STORED},
+        "expand": {"file": STORED, "dest_path": "{new}"},
+        "copy": {"file": STORED, "dest_path": "{new}"},
         "delete": {"file": STORED},
     },
 }
@@ -87,10 +89,23 @@ CALLS += [("container", "stats", {})]
 CALLS += [
     ("container_write", "run", {"image": "app:1", "wait": True}),
     ("container_write", "prune", {"dry_run": True}),
-    ("container_write", "download", {"container": "web", "path": "/etc", "extract": True}),
+    ("container_write", "download", {"container": "web", "path": "/etc", "extract": True, "dest_path": "{new}"}),
 ]
 # Those that ask a host for something.
 ASKING = [call for call in CALLS if "host" in OFFERED[call[0]].actions[call[1]].takes]
+
+
+def with_new_places(arguments, folder):
+    """A call's arguments with a path that is not there yet for each `{new}`, as nothing is written over."""
+    return {
+        name: str(folder / f"new-{uuid.uuid4().hex[:8]}") if value == "{new}" else value
+        for name, value in arguments.items()
+    }
+
+
+@pytest.fixture
+def ask(ask, tmp_path):
+    return lambda tool, **arguments: ask(tool, **with_new_places(arguments, tmp_path))
 
 
 @pytest.fixture
@@ -268,15 +283,19 @@ def test_a_tool_that_acts_on_something_says_how_to_find_it(ask):
 
 
 def test_whatever_can_save_a_temporary_file_says_when_it_expires(advertised):
-    from docker_mcp.objects.files import DestPath, Saved
+    from docker_mcp.objects.files import DestPath, Elsewhere, Saved
 
     saving = set()
     for name, tool in OFFERED.items():
         for action_name, action in tool.actions.items():
-            saves = action.result is Saved
-            assert saves is ("dest_path" in action.takes), f"{name} {action_name}"
-            if saves:
-                assert action.takes["dest_path"].annotation is DestPath
+            if "dest_path" not in action.takes:
+                assert Saved not in _results(action), f"{name} {action_name}"
+                continue
+            # Without one it is temporary; where one has to be given, it never is.
+            temporary = action.takes["dest_path"].default is None
+            assert action.takes["dest_path"].annotation is (DestPath if temporary else Elsewhere)
+            if temporary:
+                assert Saved in _results(action)
                 saving.add(name)
     assert saving
     for name in saving:
@@ -286,9 +305,13 @@ def test_whatever_can_save_a_temporary_file_says_when_it_expires(advertised):
         )
 
 
+def _results(action):
+    return typing.get_args(action.result) or (action.result,)
+
+
 def _shapes(action):
     """The keys of each shape an action's result can have; one that takes a name or none has two."""
-    return [typing.get_type_hints(shape) for shape in typing.get_args(action.result) or (action.result,)]
+    return [typing.get_type_hints(shape) for shape in _results(action)]
 
 
 def test_what_several_hosts_join_can_be_joined():
@@ -486,7 +509,8 @@ def _what_is_in_a_stored_archive(docker_client, monkeypatch):
     sent = {"container": "web", "inside": "/etc", "file": "app.conf", "text": "level = debug", "link": "app.conf"}
 
     def saved(kept, _=None):
-        archive = tar(("etc", *DIR), (f"etc/{sent['file']}", sent["text"]), ("etc/link", SYM, sent["link"]))
+        links = (("etc/link", SYM, sent["link"]), ("etc/out", SYM, f"/usr/{sent['link']}"))
+        archive = tar(("etc", *DIR), (f"etc/{sent['file']}", sent["text"]), *links)
         return keep(archive, kept, container=sent["container"], inside=sent["inside"])
 
     monkeypatch.setattr(_storage.Storage, "find", saved)
@@ -509,6 +533,7 @@ def test_a_secret_is_replaced_as_it_arrives_wherever_docker_sends_it(
     daemon,  # noqa: F811
     redacted,
     monkeypatch,
+    tmp_path,
     tool,
     action,
     arguments,
@@ -530,20 +555,20 @@ def test_a_secret_is_replaced_as_it_arrives_wherever_docker_sends_it(
         for planted in (head + tail, "x" * 490 + head + tail):
             holder[key] = planted
             for call in calls:
-                text = _answer(tool, action=action, **call)
+                text = _answer(tool, action=action, **with_new_places(call, tmp_path))
                 assert "pl4nted" not in text and "k9Vw3" not in text, (key, call)
                 shown += "[REDACTED:" in text
         holder[key] = kept
-    # A deletion says only the reference, which is the server's own.
-    assert shown or (tool, action) == ("file_write", "delete"), (
-        "nothing planted reached a result, so this showed nothing"
-    )
+    # A deletion says only the reference, which is the server's own, and what is expanded from a download only where.
+    silent = (tool, action) == ("file_write", "delete") or "extract" in arguments
+    assert shown or silent, "nothing planted reached a result, so this showed nothing"
 
 
 @pytest.mark.parametrize(("tool", "action", "arguments"), CALLS)
 def test_whatever_docker_leaves_empty_the_result_has_its_shape(
     daemon,  # noqa: F811
     monkeypatch,
+    tmp_path,
     tool,
     action,
     arguments,
@@ -553,7 +578,9 @@ def test_whatever_docker_leaves_empty_the_result_has_its_shape(
         if str(key).casefold() == "id" or key == "Name":
             continue  # which Docker always gives
         kept, holder[key] = holder[key], ""
-        assert "does not have the shape" not in _answer(tool, action=action, **arguments), key
+        assert "does not have the shape" not in _answer(tool, action=action, **with_new_places(arguments, tmp_path)), (
+            key
+        )
         holder[key] = kept
 
 

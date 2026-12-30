@@ -1,18 +1,23 @@
 """Looking inside a tar archive, and expanding one.
 
 An archive holds whatever was in a container, so nothing in one is trusted: not a name, a link or a size.
+
+Expanded, its files are for Docker or the user, on a disk that may not hold what the archive does.  So a link is made
+to lead to the same file among those expanded, or is left out if there is none, and a name that the disk takes for
+another's is changed.  Whoever asked is told of both.
 """
 
+import hashlib
 import posixpath
 import stat
 import tarfile
 import tempfile
 import unicodedata
-from collections.abc import Generator, Iterable, Iterator
+from collections.abc import Callable, Generator, Iterator
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
-from typing import IO
+from typing import IO, cast
 
 from docker_mcp._actions import closest
 from docker_mcp._words import readable_size
@@ -32,8 +37,10 @@ _MOST_LINKS = 40
 _COMPARED = 2_000
 
 _WITHOUT = (
-    "Its files can still be read with `file`, and it can be uploaded as it is; or download only the folder needed."
+    "Its files can still be read with `file`, and it can be uploaded as it is; or give the `path` of the folder needed."
 )
+# In the name of a file that could not have its own, so that it is known for what it is.
+_RENAMED = "docker-mcp-server"
 
 _KINDS = {
     tarfile.DIRTYPE: "folder",
@@ -111,6 +118,10 @@ def _from_the_root(path: str) -> str:
     return posixpath.normpath(f"/{path.lstrip('/')}")
 
 
+def _is_in(path: str, folder: str) -> bool:
+    return folder in (".", path) or path.startswith(f"{folder}/")
+
+
 def count(archive: IO[bytes]) -> int:
     """How many files are in an archive, not counting folders.  Reads it to its end.
 
@@ -147,7 +158,10 @@ class _Inside:
         self.entries = {_name(member.name): member for member in _each(tar)}
         path = _from_the_root(downloaded or "")
         # Docker names what is in a folder from the folder's own name on, unless its contents were asked for.
-        self._top = path if path == "/" or "." in self.entries else posixpath.dirname(path)
+        whole = path == "/" or "." in self.entries
+        self._top = path if whole else posixpath.dirname(path)
+        # What everything in it is under, which is the last part of the path.
+        self._root = "." if whole else posixpath.basename(path)
 
     def _relative(self, path: str) -> str | None:
         """A path in the container as one in the archive.
@@ -161,6 +175,37 @@ class _Inside:
         path = _from_the_root(path)
         inside = path == self._top or path.startswith(self._top.rstrip("/") + "/")
         return path.removeprefix(self._top).lstrip("/") or "." if inside else None
+
+    def target(self, path: str) -> str | None:
+        """Where a symlink leads, without following any other on the way.
+
+        Args:
+            path: the link's path in the archive
+
+        Returns:
+            str or None: the path that would have in the archive, or None if it is of what was not downloaded
+        """
+        found = self._relative(posixpath.join(self._top, posixpath.dirname(path), self.entries[path].linkname))
+        return found if found is not None and _is_in(found, self._root) else None
+
+    def shared(self, path: str) -> tuple[str, tarfile.TarInfo]:
+        """What a hard link shares its contents with.
+
+        Args:
+            path: the link's path in the archive
+
+        Returns:
+            tuple: the path and the entry of the first of them, which is not a hard link
+
+        Raises:
+            ToolInputError: there is none
+        """
+        links, end = 0, path
+        while (entry := self.entries.get(end)) is not None and entry.islnk() and links <= _MOST_LINKS:
+            end, links = _name(entry.linkname), links + 1
+        if entry is None or entry.islnk():
+            raise ToolInputError(f"{path!r} is a hard link to what is not in the archive, so nothing was expanded.")
+        return end, entry
 
     def path(self, given: str) -> str:
         """The path in the archive of what a caller named.
@@ -271,7 +316,7 @@ def contents(  # noqa: DOC502 - raised by `_Inside`
                 link=entry.linkname,
             )
             for path, entry in inside.entries.items()
-            if top in (".", path) or path.startswith(f"{top}/")
+            if _is_in(path, top)
         ]
 
 
@@ -310,57 +355,242 @@ def text(archive: IO[bytes], downloaded: str | None, path: str | None) -> Text:
     return Text(found, entry.size, read[:MOST_TEXT].decode("utf-8", errors="replace") + spare, len(spare))
 
 
-def _one_for_another(names: Iterable[str], into: Path) -> tuple[str, str] | None:
-    """Two names the file system takes for one, so that one would overwrite the other.
+@dataclass(frozen=True)
+class Expanded:
+    """What was written of an archive.
 
-    Args:
-        names: the paths in the archive
-        into: a folder on that file system, empty
-
-    Returns:
-        tuple or None: the two
+    Attributes:
+        size: how many bytes its files take.
+        files: how many there are, not counting folders.
+        left_out: what was not written, and why.
+        renamed: what has another name than in the archive, and what that is.
     """
-    with tempfile.NamedTemporaryFile(prefix="a", dir=into) as probe:
-        if not Path(probe.name).with_name(Path(probe.name).name.upper()).exists():
+
+    size: int
+    files: int
+    left_out: list[str] = field(default_factory=list)
+    renamed: list[str] = field(default_factory=list)
+
+
+def _ignores_case(folder: Path) -> bool:
+    with tempfile.NamedTemporaryFile(prefix="a", dir=folder) as probe:
+        return Path(probe.name).with_name(Path(probe.name).name.upper()).exists()
+
+
+def _alike(path: str) -> str:
+    # What a disk that ignores case, as macOS and Windows have, takes a path for.
+    return unicodedata.normalize("NFD", path).casefold()
+
+
+class _Part:
+    """The part of an archive that is to be expanded, each entry under its path from the top of that part."""
+
+    def __init__(self, tar: tarfile.TarFile, inside: _Inside, top: str) -> None:
+        """Choose it.
+
+        Args:
+            tar: the archive
+            inside: its entries
+            top: the folder to expand, or `.` for all of it
+
+        Raises:
+            ToolInputError: something in it would be written elsewhere
+        """
+        self._tar, self._inside, self._top = tar, inside, top
+        self._entries = {
+            self._from_top(path): entry for path, entry in inside.entries.items() if path != top and _is_in(path, top)
+        }
+        self._names: dict[str, str] = {}
+        self.expanded = Expanded(0, 0)
+        for path in self._entries:
+            if path == ".." or path.startswith("../"):
+                raise ToolInputError(f"{path!r} would go outside the folder, so nothing was expanded. {_WITHOUT}")
+            folder, entry = posixpath.dirname(path), None
+            while folder and (entry := self._entries.get(folder)) is None:
+                folder = posixpath.dirname(folder)
+            if folder and entry is not None and not entry.isdir():
+                raise ToolInputError(
+                    f"{path!r} is in {folder!r}, which is not a folder, so nothing was expanded. {_WITHOUT}"
+                )
+
+    def _from_top(self, path: str) -> str:
+        return path if self._top == "." else path.removeprefix(self._top).lstrip("/") or "."
+
+    def _in_archive(self, path: str) -> str:
+        return path if self._top == "." else f"{self._top}/{path}"
+
+    # --- names ----------------------------------------------------------------------------------------
+
+    def name_apart(self) -> None:
+        """Give each entry a name that a disk which ignores case does not take for another's."""
+        taken: dict[str, str] = {}
+        for path in sorted(self._entries, key=lambda path: path.count("/")):
+            parts = path.split("/")
+            for end in range(1, len(parts) + 1):
+                if (part := "/".join(parts[:end])) not in self._names:
+                    self._name_apart(part, taken)
+
+    def _name_apart(self, path: str, taken: dict[str, str]) -> None:
+        folder, base = posixpath.split(path)
+        name = first = posixpath.join(self._names.get(folder, ""), base)
+        tries = 1
+        while (other := taken.get(_alike(name))) is not None:
+            if self._same(path, other):
+                self._names[path] = self._names[other]
+                self.expanded.renamed.append(f"{path} is the same as {other}, and only that was written")
+                del self._entries[path]
+                return
+            tries += 1
+            name = f"{first}.{_RENAMED}-{tries}"
+        taken[_alike(name)], self._names[path] = path, name
+        if name != first:
+            self.expanded.renamed.append(f"{path} is {name}")
+
+    def _same(self, one: str, other: str) -> bool:
+        first, second = self._entries.get(one), self._entries.get(other)
+        if first is None or second is None or first.isdir() or second.isdir():
+            return False
+        for link, end in ((one, other), (other, one)):
+            if self._entries[link].issym() and self._inside.target(self._in_archive(link)) == self._in_archive(end):
+                return True
+        if first.issym() or second.issym():
+            return first.type == second.type and first.linkname == second.linkname
+        (_, first), (_, second) = (self._inside.shared(self._in_archive(path)) for path in (one, other))
+        if not first.isreg() or not second.isreg() or first.size != second.size:
+            return False
+        return first is second or self._digest(first) == self._digest(second)
+
+    def _digest(self, entry: tarfile.TarInfo) -> bytes:
+        found, source = hashlib.sha256(), cast(IO[bytes], self._tar.extractfile(entry))
+        while chunk := source.read(1024 * 1024):
+            found.update(chunk)
+        return found.digest()
+
+    def _name_of(self, path: str) -> str:
+        # Something it has no entry for is in the folder it is in, whatever that is called now.
+        folder, rest = path, ""
+        while folder and folder not in self._names:
+            folder, base = posixpath.split(folder)
+            rest = posixpath.join(base, rest) if rest else base
+        return posixpath.join(self._names.get(folder, ""), rest) if rest else self._names[folder]
+
+    # --- what to write --------------------------------------------------------------------------------
+
+    def members(self) -> list[tarfile.TarInfo]:
+        """What to write, in the order to write it.
+
+        Returns:
+            list: folders, then files in the order of the archive, then links to them, so nothing is written through one
+        """
+        folders, files, hard, soft = [], [], [], []
+        copied: dict[str, str] = {}
+        for path, entry in self._entries.items():
+            name = self._names.get(path, path)
+            if entry.isdir():
+                folders.append(entry.replace(name=name, deep=False))
+                continue
+            if entry.islnk():
+                shares, entry = self._inside.shared(self._in_archive(path))
+                if entry.isreg():
+                    within = self._from_top(shares) if _is_in(shares, self._top) else None
+                    # One that shares with a file not expanded is a file itself, and any more share with that.
+                    if (first := self._name_of(within) if within else copied.setdefault(shares, name)) != name:
+                        hard.append(tarfile.TarInfo(name))
+                        hard[-1].type, hard[-1].linkname = tarfile.LNKTYPE, first
+                        continue
+            if entry.isreg():
+                files.append(entry.replace(name=name, deep=False))
+            elif entry.issym():
+                if (link := self._link(path, name, entry.linkname)) is None:
+                    self.leave_out(f"{path} -> {entry.linkname}")
+                else:
+                    soft.append(entry.replace(name=name, linkname=link, deep=False))
+            else:
+                self.leave_out(f"{path}, a {_KINDS.get(entry.type, 'special file')}")
+        return [*folders, *sorted(files, key=lambda entry: entry.offset_data), *hard, *soft]
+
+    def leave_out(self, what: str) -> None:
+        """Note something that is not written.
+
+        Args:
+            what: its path, and why
+        """
+        self.expanded.left_out.append(what)
+
+    def _link(self, path: str, name: str, given: str) -> str | None:
+        target = self._inside.target(self._in_archive(path))
+        if target is None or not _is_in(target, self._top):
             return None
-    seen: dict[str, str] = {}
-    for name in names:
-        if (other := seen.setdefault(unicodedata.normalize("NFD", name).casefold(), name)) != name:
-            return other, name
-    return None
+        target = self._from_top(target)
+        renamed = "." if target == "." else self._name_of(target)
+        plain = posixpath.normpath(posixpath.join(posixpath.dirname(path), given))
+        if (plain, renamed, name) == (target, target, path):
+            return given
+        return posixpath.relpath(f"/{renamed}", f"/{posixpath.dirname(name)}")
 
 
-def expand(archive: IO[bytes], into: Path, most: int) -> tuple[int, int]:
-    """Put an archive's files in a folder.  Whoever calls it removes what is there if it fails.
+def expand(
+    archive: IO[bytes], downloaded: str | None, into: Path, most: int, room: Callable[[int], None], path: str | None
+) -> Expanded:
+    """Write an archive's files.  Whoever calls it removes what is there if it fails.
 
     Args:
         archive: the archive
-        into: the folder, empty
-        most: the most bytes its files may take together
+        downloaded: the path in the container it is of, or None for the whole file system
+        into: where to write them, which is not there yet
+        most: the most bytes they may take
+        room: given how many they do take, and raises if there is no room for that
+        path: the only file or folder of it to write, `into` being that; or None to make a folder of all of it
 
     Returns:
-        tuple: how many bytes they take, and how many files there are
+        Expanded: what was written, and what was not
 
     Raises:
-        ToolInputError: one of its entries could reach outside the folder or is not a file, or it is too large
+        ToolInputError: something in it would be written elsewhere, or it is too large
     """
     with _reading(archive) as tar:
-        entries = list(_each(tar))
-        size = sum(entry.size for entry in entries if entry.isreg())
-        if size > most:
-            raise ToolInputError(
-                f"its files take {readable_size(size)}, more than the {readable_size(most)} that one may expand to, "
-                f"so nothing was expanded. {_WITHOUT}"
-            )
-        if two := _one_for_another((_name(entry.name) for entry in entries), into):
-            raise ToolInputError(
-                f"{two[0]!r} and {two[1]!r} are one file to this server's disk, which ignores case, so nothing was "
-                f"expanded. {_WITHOUT}"
-            )
+        inside = _Inside(tar, downloaded)
+        top = inside.followed(inside.path(path)) if path else "."
+        entry = inside.entries.get(top)
+        if entry is not None and not entry.isdir():
+            if not entry.isreg():
+                raise ToolInputError(f"{path!r} is a {_KINDS.get(entry.type, 'special file')}, which is not expanded.")
+            _judge(entry.size, most, room)
+            tar.extract(entry.replace(name=into.name, deep=False), into.parent, filter="data")
+            return Expanded(entry.size, 1)
+        part = _Part(tar, inside, top)
+        members = part.members()
+        _judge(sum(member.size for member in members if member.isreg()), most, room)
+        into.mkdir()
+        if _ignores_case(into):
+            part = _Part(tar, inside, top)
+            part.name_apart()
+            members = part.members()
+        found, skipped = part.expanded, list[tarfile.TarInfo]()
+
+        def checked(member: tarfile.TarInfo, folder: str) -> tarfile.TarInfo | None:
+            try:
+                return tarfile.data_filter(member, folder)
+            except tarfile.AbsoluteLinkError, tarfile.LinkOutsideDestinationError:
+                if not member.issym():
+                    raise
+                # Through another link, which is known only once that is written.
+                skipped.append(member)
+                part.leave_out(f"{member.name} -> {member.linkname}")
+                return None
+
         try:
-            tar.extractall(into, filter="data")
+            tar.extractall(into, members=members, filter=checked)  # noqa: S202 - `data_filter`, as `checked` has it
         except tarfile.FilterError as exc:
             raise ToolInputError(f"{exc}, which is not safe to expand, so nothing was. {_WITHOUT}") from exc
-        except KeyError as exc:
-            raise ToolInputError(f"a link in it is to nothing, so nothing was expanded: {exc}. {_WITHOUT}") from exc
-    return size, sum(not entry.isdir() for entry in entries)
+    files = sum(not member.isdir() for member in members) - len(skipped)
+    return Expanded(sum(member.size for member in members if member.isreg()), files, found.left_out, found.renamed)
+
+
+def _judge(size: int, most: int, room: Callable[[int], None]) -> None:
+    if size > most:
+        raise ToolInputError(
+            f"its files take {readable_size(size)}, more than the {readable_size(most)} that one may expand to, "
+            f"so nothing was expanded. {_WITHOUT}"
+        )
+    room(size)

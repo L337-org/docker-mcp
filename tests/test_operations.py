@@ -23,7 +23,6 @@ _NOT_OPERATIONS = {
     "docs.enabled_sections": "says which sections to offer",
     "docs.fetch_section": "fetches a documentation page, and reaches no daemon",
     "docs.section_url": "a lookup `fetch_section` uses",
-    "files.in_use": "asks the hosts whether a folder is in use, before it is deleted",
     "files.keep_sweeping": "run once, by `main()`",
     "files.redacted": "redacts what a tool says of a stored file",
     "files.save": "how the operations that save a file do it",

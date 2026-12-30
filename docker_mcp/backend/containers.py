@@ -7,7 +7,6 @@ Their lifecycle, and reaching inside a running one for logs, execution, stats an
 
 import contextlib
 import math
-import os
 import re
 import threading
 import time
@@ -1118,12 +1117,10 @@ def container_upload(  # noqa: DOC503 - another `NotFound` is raised again as it
         ToolInputError: there is no such archive, or no such folder in the container
     """
     container = _get_client(host).containers.get(id_or_name)
-    with files.to_send(file) as (archive, called, count):
-        refuse_markers("container_upload", archive, called, host)
-        size = archive.seek(0, os.SEEK_END)
-        archive.seek(0)
+    with files.to_send(file) as sending:
+        refuse_markers("container_upload", sending.archive, sending.called, host)
         try:
-            container.put_archive(path, archive)
+            container.put_archive(path, sending.archive)
         except docker.errors.NotFound as exc:
             if _NO_SUCH_PATH not in str(exc):
                 raise
@@ -1131,5 +1128,5 @@ def container_upload(  # noqa: DOC503 - another `NotFound` is raised again as it
                 f"{path!r} is not in the container, and must be a folder there already: `exec` can make it. Nothing "
                 "was copied."
             ) from exc
-    found: Uploaded = {"name": redact_arrival(cast(str, container.name), host), "size": size}
-    return found if count is None else {**found, "files": count}
+    found: Uploaded = {"name": redact_arrival(cast(str, container.name), host), "size": sending.size}
+    return found if sending.files is None else {**found, "files": sending.files}

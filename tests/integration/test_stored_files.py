@@ -1,11 +1,14 @@
 """Files moved between real containers and the server's own storage, through the tools."""
 
 import hashlib
+import os
+import shutil
+import tarfile
 import uuid
+from pathlib import Path
 
 import pytest
 
-from docker_mcp.backend import files
 from docker_mcp.backend.containers import container_list, container_remove
 from docker_mcp.server import _tool_registry
 
@@ -22,6 +25,15 @@ def named(host):
     yield lambda part: f"{run}-{part}"
     for left in container_list({"name": run}, host=host):
         container_remove(left["Id"], force=True, host=host)
+
+
+@pytest.fixture
+def shared_folder():
+    """A folder Docker Desktop shares with its containers, as the system's own for temporary files may not be."""
+    folder = Path(__file__).parent / f".shared-{uuid.uuid4().hex[:8]}"
+    folder.mkdir()
+    yield folder
+    shutil.rmtree(folder)
 
 
 @pytest.fixture
@@ -78,7 +90,7 @@ def test_a_folder_goes_from_one_container_to_another_unread(call, named, source)
     assert call("file", "read", file=again["file"])["lines"] == ["level = debug", "port = 80"]
 
 
-def test_an_archive_is_looked_into_after_its_container_has_gone(call, source):
+def test_an_archive_is_looked_into_after_its_container_has_gone(call, source, tmp_path):
     ref = call("container_write", "download", container=source, path="/srv/app")["file"]
     call("container_write", "remove", container=source)
     entries = {entry["path"]: entry for entry in call("file", "contents", file=ref)["entries"]}
@@ -88,8 +100,11 @@ def test_an_archive_is_looked_into_after_its_container_has_gone(call, source):
     for path in ("app/current", "/srv/app/conf/app.conf"):
         assert call("file", "read", file=ref, path=path, match="port")["lines"] == ["port = 80"]
     assert call("file", "read", file=ref, path="app/tool")["note"] == "It is not text."
-    folder = call("file_write", "expand", file=ref)
-    assert (files.storage().find(folder["file"]).path / "app" / "current").read_text().startswith("level")
+    call("file_write", "expand", file=ref, dest_path=str(tmp_path / "e"))
+    assert (tmp_path / "e" / "app" / "current").read_text().startswith("level")
+    call("file_write", "expand", file=ref, dest_path=str(tmp_path / "one"), path="/srv/app/current")
+    assert (tmp_path / "one").read_text().startswith("level")
+    call("file_write", "delete", file=ref)
 
 
 def test_a_container_is_exported_and_read(call, source):
@@ -123,21 +138,41 @@ def test_what_is_not_there_is_said_to_be(refused, source):
     )
 
 
-def test_a_mounted_folder_is_not_deleted(call, refused, named, source):
-    folder = call("container_write", "download", container=source, path="/srv/app", extract=True)
-    user = named("user")
-    call("container_write", "create", image=_IMAGE, name=user, volumes=[f"{folder['path']}/app:/app"])
-    assert f"in use by container '{user}'" in refused("file_write", "delete", file=folder["file"])
-    call("container_write", "remove", container=user)
-    assert call("file_write", "delete", file=folder["file"])["deleted"] == folder["file"]
+def test_an_expanded_folder_can_be_mounted(host, call, named, source, shared_folder):
+    if host:
+        pytest.skip("a Docker elsewhere cannot see a folder on this machine")
+    call("container_write", "download", container=source, path="/srv/app", extract=True, dest_path=f"{shared_folder}/e")
+    # As somebody else, whom a private folder would shut out.
+    given = {"command": ["ls", "/app"], "user": "1000", "volumes": [f"{shared_folder}/e/app:/app:ro"]}
+    ran = call("container_write", "run", image=_IMAGE, name=named("user"), wait=True, **given)
+    assert ran["lines"] == ["conf", "current", "tool"]
 
 
-def test_a_large_file_is_the_same_when_it_comes_back(call, named, source):
+def test_a_whole_container_is_expanded_and_copied(call, source, tmp_path):
+    ref = call("container_write", "export", container=source)["file"]
+    found = call("file_write", "expand", file=ref, dest_path=str(tmp_path / "all"))
+    # What busybox is called by, each a link to an absolute path, and all of them in the folder.
+    assert os.readlink(tmp_path / "all" / "bin" / "ls") == "busybox" and "left_out" not in found
+    outside = [path for path in (tmp_path / "all").rglob("*") if not path.resolve().is_relative_to(tmp_path.resolve())]
+    assert outside == []
+    copy = call("file_write", "copy", file=ref, dest_path=str(tmp_path / "all.tar"))
+    assert copy["status"] == "Kept."
+    with tarfile.open(tmp_path / "all.tar", "r:") as archive:
+        settings = archive.extractfile("srv/app/conf/app.conf")
+        assert settings is not None and settings.read() == b"level = debug\nport = 80\n"
+
+
+def test_a_large_file_is_the_same_when_it_comes_back(call, named, tmp_path):
     script = "head -c 60000000 /dev/urandom > /srv/big && sha256sum /srv/big"
     name = named("big")
     [line] = call("container_write", "run", image=_IMAGE, command=["sh", "-c", script], name=name, wait=True)["lines"]
-    saved = call("container_write", "download", container=name, path="/srv/big", extract=True)
-    with (files.storage().find(saved["file"]).path / "big").open("rb") as big:
+    saved = call("container_write", "download", container=name, path="/srv/big")
+    # Sent back from the compressed copy, whose size on the disk is not what Docker is to be told.
+    call("container_write", "create", image=_IMAGE, name=named("back"))
+    call("container_write", "upload", container=named("back"), path="/srv", file=saved["file"])
+    again = call("container_write", "download", container=named("back"), path="/srv/big")
+    call("file_write", "expand", file=again["file"], dest_path=str(tmp_path / "big"), path="big")
+    with (tmp_path / "big").open("rb") as big:
         assert hashlib.file_digest(big, "sha256").hexdigest() == line.split()[0]
 
 

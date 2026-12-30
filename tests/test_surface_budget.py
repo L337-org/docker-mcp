@@ -30,18 +30,18 @@ from tests.conftest import docker_clients
 from tests.test_archives import DIR, tar
 from tests.test_container_tool import Docker, made
 from tests.test_files import keep_as_stored
-from tests.test_tool_contract import CALLS, EXAMPLES
+from tests.test_tool_contract import CALLS, EXAMPLES, with_new_places
 
 # Each tool, prompt or resource added raises its ceiling to what it measures plus about two per cent: enough that
 # ordinary rewording does not trip the gate, little enough that real growth does.
 MAX_SINGLE_TOOL_WIRE_BYTES = 16_360
-MAX_TOOL_WIRE_BYTES = 40_690
+MAX_TOOL_WIRE_BYTES = 43_290
 MAX_PROMPT_WIRE_BYTES = 0
 MAX_RESOURCE_WIRE_BYTES = 0  # resources and templates together
 # The default rendering only: the host caveat adds to it, and `tests/test_server.py` checks the longest
 # rendering against `INSTRUCTIONS_CHAR_LIMIT`, so this ceiling only has to stop the default creeping up.
 MAX_INSTRUCTIONS_BYTES = 725
-MAX_TOTAL_WIRE_BYTES = 41_410
+MAX_TOTAL_WIRE_BYTES = 44_010
 # What each action's default result may take on the sample objects below, held to the same two per cent.
 MAX_DEFAULT_RESULT_BYTES = {
     "container list": 5_039,
@@ -68,15 +68,16 @@ MAX_DEFAULT_RESULT_BYTES = {
     "container_write remove": 135,
     "container_write prune": 1_299,
     "container_write prune with dry_run": 2_870,
-    "container_write download": 157,
-    "container_write download with extract": 360,
+    "container_write download": 139,
+    "container_write download with extract, dest_path": 340,
     "container_write upload": 70,
-    "container_write export": 151,
-    # Those with a folder give its path, which is as long as the test's own directory.
-    "file list": 505,
+    "container_write export": 134,
+    # Those that write one give its path, which is as long as the test's own directory.
+    "file list": 445,
     "file contents": 4_794,
     "file read": 3_200,
-    "file_write expand": 330,
+    "file_write expand": 310,
+    "file_write copy": 260,
     "file_write delete": 42,
 }
 
@@ -214,7 +215,7 @@ def _busy_container(number: int):
     return container
 
 
-def test_default_results_stay_within_budget(ask, monkeypatch) -> None:
+def test_default_results_stay_within_budget(ask, monkeypatch, tmp_path) -> None:
     """What a call costs an agent that asked for nothing in particular, on twenty containers like the one above.
 
     A definition is paid for once a session and a result on every call, so the results are the larger cost.
@@ -232,7 +233,7 @@ def test_default_results_stay_within_budget(ask, monkeypatch) -> None:
         sizes = {}
         for tool, action, arguments in CALLS:
             named = {key: "shop-service1-1" if value == "web" else value for key, value in arguments.items()}
-            result = ask(tool, action=action, **named)
+            result = ask(tool, action=action, **with_new_places(named, tmp_path))
             assert not result.is_error, result.content[0].text
             call = f"{tool} {action}"
             if call in sizes:

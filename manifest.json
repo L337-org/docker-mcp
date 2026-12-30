@@ -32,7 +32,10 @@
         "DOCKER_MCP_SERVER_NO_DESTRUCTIVE": "${user_config.no_destructive}",
         "DOCKER_MCP_SERVER_DISABLE": "${user_config.disable_domains}",
         "DOCKER_MCP_SERVER_REDACT": "${user_config.redact}",
-        "DOCKER_MCP_SERVER_REDACT_NAMES": "${user_config.redact_names}"
+        "DOCKER_MCP_SERVER_REDACT_NAMES": "${user_config.redact_names}",
+        "DOCKER_MCP_SERVER_FILES_DIR": "${user_config.files_dir}",
+        "DOCKER_MCP_SERVER_FILES_LIMIT_GB": "${user_config.files_limit_gb}",
+        "DOCKER_MCP_SERVER_FILES_KEEP_HOURS": "${user_config.files_keep_hours}"
       }
     }
   },
@@ -73,6 +76,25 @@
       "description": "Extra variable names whose values redaction treats as credentials: comma-separated, case-insensitive, * and ? globs, and ! to exclude a built-in name (UPSTREAM_*, !SORT_KEY). Names only, never values. Has no effect unless redaction is on. See https://github.com/L337-org/docker-mcp/blob/main/REDACTION.md.",
       "required": false,
       "default": ""
+    },
+    "files_dir": {
+      "type": "directory",
+      "title": "Folder for stored files",
+      "description": "Where files downloaded or exported from containers are kept until they expire. Blank = the server's own folder under your home directory. Files you ask for at a path of your own are not kept here.",
+      "required": false
+    },
+    "files_limit_gb": {
+      "type": "string",
+      "title": "Most space for stored files (GB)",
+      "description": "When stored files reach this, those used longest ago are deleted first. A number, such as 20. Blank = 10, or half of the free space if that is less.",
+      "required": false
+    },
+    "files_keep_hours": {
+      "type": "number",
+      "title": "Hours to keep stored files",
+      "description": "How long after it was last used a stored file is deleted.",
+      "required": false,
+      "default": 24
     }
   },
   "compatibility": {

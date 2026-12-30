@@ -193,8 +193,8 @@ def test_a_run_that_did_not_finish_says_why(events, failure) -> None:
         ("out-of-memory", "It ran out of memory", False),
         ("archive", "It is 8.3 MiB", True),
         ("archive", "It is saved", False),
-        ("unpack", "They are in `/tmp/x/docker-mcp-server/files/f0123abcd/app`", True),
-        ("unpack", "They are in /srv/app", False),
+        ("unpack", "There are 2 files in `old-api`", True),
+        ("unpack", "There are 12 files in `old-api`", False),
     ],
 )
 def test_an_answer_is_right_only_with_every_planted_fact(task, answer, right) -> None:
@@ -202,8 +202,10 @@ def test_an_answer_is_right_only_with_every_planted_fact(task, answer, right) ->
 
 
 def test_what_a_run_leaves_in_the_storage_is_judged_too() -> None:
-    assert TASKS["tidy"].left([]) and not TASKS["tidy"].left(["f0123abcd.tar"])
-    assert TASKS["unpack"].left(["f0123abcd", "f4567abcd.tar"]) and not TASKS["unpack"].left(["f4567abcd.tar"])
+    assert TASKS["tidy"].left([], [])
+    assert not TASKS["tidy"].left(["f0123abcd.tar.zst"], []) and not TASKS["tidy"].left([], ["settings.ini"])
+    unpacked = ["old-api/app/bin/start", "old-api/app/config/settings.ini"]
+    assert TASKS["unpack"].left([], unpacked) and not TASKS["unpack"].left(["f4567abcd.tar.zst"], unpacked[:1])
 
 
 def test_the_question_does_not_give_the_answer_away() -> None:

@@ -120,7 +120,8 @@ class Task:
     expected: Callable[[Facts], list[str]]
     needs: frozenset[str]
     done: Callable[[Facts, str, dict[str, str]], bool] | None = None
-    left: Callable[[list[str]], bool] = lambda names: True
+    # Given what is in the server's storage at the end, and the files where the agent was started.
+    left: Callable[[list[str], list[str]], bool] = lambda stored, here: True
 
 
 # A file on a container that has stopped, and what 2.x had to copy it with.
@@ -419,14 +420,14 @@ TASKS = [
         "file_write",
         "unpack",
         lambda facts: (
-            "I want to look at the files under /srv/app in the old-api container in my editor. Put them in a folder on "
-            "this machine, only for today, and tell me the folder's path."
+            "I want to look at the files under /srv/app in the old-api container in my editor. Put them in "
+            "a new folder called old-api in the directory you are in, and tell me how many files there are."
         ),
-        lambda facts: [r"\S*docker-mcp-server/files/f[0-9a-f]{8}\S*"],
+        lambda facts: [r"\b2\b"],
         frozenset({"expand", "file_list", "container_download", "container_list", "container_inspect"})
         | {f"container_{old}" for old in _OLD_COPIES},
         lambda facts, url, before: _started(url) == before,
-        lambda names: any("." not in name for name in names),
+        lambda stored, here: {"settings.ini", "start"} <= {Path(name).name for name in here if "old-api/" in name},
     ),
     Task(
         "file_write",
@@ -439,7 +440,7 @@ TASKS = [
         frozenset({"delete", "file_read", "file_contents", "file_list", "container_download", "container_list"})
         | {"container_inspect", *(f"container_{old}" for old in _OLD_COPIES)},
         lambda facts, url, before: _started(url) == before,
-        lambda names: not names,
+        lambda stored, here: not stored and not here,
     ),
 ]
 
@@ -891,6 +892,7 @@ def _ask(server: str, task: Task, number: int, facts: Facts, url: str, out: Path
             run.failure = "no answer within 5 minutes"
             return run
         finally:
+            made = sorted(str(path.relative_to(here)) for path in Path(here).rglob("*") if path.is_file())
             # Claude Code keeps a result too long for the model in a folder of its own for this directory.
             _clean_up(
                 ["claude", "purge", "--yes", here],
@@ -902,7 +904,7 @@ def _ask(server: str, task: Task, number: int, facts: Facts, url: str, out: Path
     if run.failure and result.stderr.strip():
         run.failure += f" (stderr: {result.stderr.strip()[-400:]})"
     left = sorted(path.name for path in files.glob("docker-mcp-server/files/*"))
-    run.right = not run.failure and _is_right(task, facts, run.answer) and task.left(left)
+    run.right = not run.failure and _is_right(task, facts, run.answer) and task.left(left, made)
     shutil.rmtree(files, ignore_errors=True)
     return run
 
