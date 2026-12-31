@@ -89,6 +89,14 @@ def _pin_registry_to_local_daemon(monkeypatch):
     monkeypatch.setattr(_hosts, "_registry", {"default": _hosts.Host("default", "unix:///var/run/docker.sock")})
 
 
+@pytest.fixture(autouse=True)
+def _no_jobs_of_another_test():
+    """Begin each test with no operation running or kept, as a server just started has none."""
+    from docker_mcp._jobs import JOBS
+
+    JOBS._jobs.clear()
+
+
 @pytest.fixture(scope="session")
 def _files_dir(tmp_path_factory) -> Path:
     return tmp_path_factory.mktemp("stored-files")

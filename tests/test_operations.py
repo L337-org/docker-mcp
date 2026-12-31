@@ -27,12 +27,14 @@ _NOT_OPERATIONS = {
     "files.lines_of": "redacts the text of a file for the operations that read one",
     "files.redacted": "redacts what a tool says of a stored file",
     "files.save": "how the operations that save a file do it",
+    "files.save_log": "keeps what a result leaves out of a command's output",
     "files.startup_warnings": "run once, by `main()`",
     "files.storage": "where the stored files are",
     "files.to_send": "opens an archive for the operation that sends it",
-    "system.enabled_wait_kinds": "says which waits to offer",
     "system.guard_not_self": "a check other operations make",
     "system.startup_preflight": "run once, by `main()`",
+    "waits.enabled_waits": "says which waits to offer",
+    "waits.wait_until": "part of what `wait` of the `job` tool does",
 }
 
 

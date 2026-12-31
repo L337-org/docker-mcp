@@ -10,13 +10,14 @@ import datetime
 import email.utils
 import ipaddress
 import re
+import threading
 import time
 from typing import Any, NoReturn
 from urllib.parse import urlparse
 
 import httpx
 
-from docker_mcp.backend._utils import package_version, read_env
+from docker_mcp.backend._utils import package_version, pause, read_env
 from docker_mcp.exceptions import RemoteFailureError, ToolInputError, ToolRefusalError
 
 _DEFAULT_TIMEOUT = 30.0
@@ -375,8 +376,9 @@ def _get_with_retry_policy(
     headers: dict[str, str],
     params: dict[str, str] | None = None,
     auth: tuple[str, str] | None = None,
+    method: str = "GET",
 ) -> httpx.Response:
-    """GET that applies the project's transient-failure retry policy.
+    """A request that applies the project's transient-failure retry policy.
 
     Retries in a single loop so a 5xx blip after a 429 retry (or vice versa) is still absorbed
     rather than bubbling up. The body is streamed and read bounded by `_MAX_RESPONSE_BYTES`
@@ -396,6 +398,7 @@ def _get_with_retry_policy(
         headers: the request headers
         params: the query parameters, or None
         auth: basic-auth credentials, or None
+        method: GET, or HEAD for the headers alone
 
     Returns:
         httpx.Response: the response, fully read and within the cap
@@ -403,7 +406,7 @@ def _get_with_retry_policy(
     transient_attempts = 0
     retried_429 = False
     while True:
-        with client.stream("GET", url, headers=headers, params=params, auth=auth) as resp:
+        with client.stream(method, url, headers=headers, params=params, auth=auth) as resp:
             if resp.status_code in _TRANSIENT_STATUS and transient_attempts < _TRANSIENT_MAX_RETRIES:
                 transient_attempts += 1
                 retry_after = _parse_retry_after(resp.headers.get("Retry-After"))
@@ -432,8 +435,9 @@ def _registry_get(
     password: str | None,
     accept: str | None = None,
     timeout: float,
+    method: str = "GET",
 ) -> httpx.Response:
-    """GET https://<registry>/<path>.
+    """Ask for https://<registry>/<path>.
 
     Transparently handles a Bearer 401 challenge, 429 rate limits, and transient 5xx retries (see
     `_get_with_retry_policy`).
@@ -445,6 +449,7 @@ def _registry_get(
         password: the credential password, or None
         accept: an Accept header value, or None
         timeout: the per-request timeout in seconds
+        method: GET, or HEAD for the headers alone
 
     Returns:
         httpx.Response: the response, with any Bearer challenge already answered
@@ -454,14 +459,14 @@ def _registry_get(
     if accept:
         headers["Accept"] = accept
     with httpx.Client(timeout=timeout, follow_redirects=True) as client:
-        resp = _get_with_retry_policy(client, url, headers=headers)
+        resp = _get_with_retry_policy(client, url, headers=headers, method=method)
         if resp.status_code == 401:
             challenge = _parse_bearer_challenge(resp.headers.get("WWW-Authenticate", ""))
             if not challenge:
                 resp.raise_for_status()
             token = _get_bearer_token(client, challenge, username=username, password=password, registry=registry)
             headers["Authorization"] = f"Bearer {token}"
-            resp = _get_with_retry_policy(client, url, headers=headers)
+            resp = _get_with_retry_policy(client, url, headers=headers, method=method)
         resp.raise_for_status()
         return resp
 
@@ -622,29 +627,44 @@ def registry_tags(  # noqa: DOC501,DOC503
     return {"name": repo, "registry": registry, "tags": tags, "truncated": truncated}
 
 
+def _tag_exists(repository: str, tag: str, username: str | None, password: str | None) -> bool:
+    # By its own name, as a list of a large repository's tags stops short of some.  And its headers alone, as Docker
+    # Hub counts reading a manifest as a pull, and asking for its headers as none.
+    registry, repo = _parse_image_ref(repository)
+    try:
+        _registry_get(
+            registry,
+            f"/v2/{repo}/manifests/{tag}",
+            username=username,
+            password=password,
+            accept=_MANIFEST_ACCEPT,
+            timeout=_DEFAULT_TIMEOUT,
+            method="HEAD",
+        )
+    except httpx.HTTPStatusError as exc:
+        if exc.response.status_code != 404:
+            raise
+        return False
+    return True
+
+
 def _wait_registry_tag(
     repository: str,
     tag: str,
     timeout_seconds: float,
     poll_interval: float,
-    username: str | None = None,
-    password: str | None = None,
-    limit: int = 1000,
+    stop: threading.Event | None = None,
 ) -> dict:
-    """Wait for a tag to appear in a repository; `system_wait(kind="registry_tag")` calls this.
+    """Wait for a tag to appear in a repository, on Docker Hub or any OCI registry, over HTTPS with no daemon.
 
-    Never raises on timeout. Polls `registry_tags`, so it reaches Docker Hub and any OCI registry over
-    HTTPS with no daemon involved. `registry_tags` reads at most 50 pages or `limit` tags, so a tag that
-    would only appear beyond that window is never found.
+    Never raises on timeout.  Any credentials are those of the server's environment.
 
     Args:
         repository: the repository, e.g. "alpine" or "ghcr.io/org/repo"
         tag: the exact tag to wait for
         timeout_seconds: seconds to wait before returning with timed_out=true
         poll_interval: seconds between re-checks, capped by the time left
-        username: registry username, overriding DOCKER_MCP_SERVER_REGISTRY_USERNAME
-        password: registry password or token, overriding DOCKER_MCP_SERVER_REGISTRY_PASSWORD
-        limit: the most tags to read per poll, forwarded to `registry_tags`
+        stop: set to end the wait early
 
     Returns:
         dict: {"repository", "tag", "met", "timed_out", "waited_seconds"}
@@ -656,29 +676,22 @@ def _wait_registry_tag(
         raise ToolInputError(f"timeout_seconds must be >= 0, got {timeout_seconds}.")
     if poll_interval <= 0:
         raise ToolInputError(f"poll_interval must be > 0, got {poll_interval}.")
+    username, password = _env_credentials(None, None)
     start = time.monotonic()
     deadline = start + timeout_seconds
     while True:
-        result = registry_tags(repository, username=username, password=password, limit=limit)
-        if tag in result["tags"]:
-            return {
-                "repository": repository,
-                "tag": tag,
-                "met": True,
-                "timed_out": False,
-                "waited_seconds": round(time.monotonic() - start, 2),
-            }
+        met = _tag_exists(repository, tag, username, password)
         remaining = deadline - time.monotonic()
-        if remaining <= 0:
+        if met or remaining <= 0:
             return {
                 "repository": repository,
                 "tag": tag,
-                "met": False,
-                "timed_out": True,
+                "met": met,
+                "timed_out": not met,
                 "waited_seconds": round(time.monotonic() - start, 2),
             }
         # Bound the sleep by the time left so a large poll_interval can't push past the timeout.
-        time.sleep(min(poll_interval, remaining))
+        pause(min(poll_interval, remaining), stop)
 
 
 def registry_manifest(

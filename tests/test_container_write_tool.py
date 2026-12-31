@@ -10,7 +10,7 @@ import requests
 import urllib3
 from docker.errors import APIError, NotFound
 
-from docker_mcp import _plans
+from docker_mcp import _call, _plans
 from docker_mcp._words import age, moment
 from docker_mcp.exceptions import RedactionResetError
 from docker_mcp.tools import containers as tool
@@ -453,8 +453,6 @@ def test_a_new_container_is_shown_as_docker_has_it(web, write, action):
         ({"ports": ["8000-8010:80"]}, "`ports.0` must be one port"),
         ({"restart_policy": "sometimes"}, "`restart_policy`"),
         ({"name": "a", "extra_kwargs": {"name": "b"}}, "`name` given twice"),
-        ({"timeout_seconds": 5}, "`timeout_seconds` is how long to `wait`"),
-        ({"wait": True, "timeout_seconds": 51}, "less than or equal to 50"),
         ({"wait": True, "auto_remove": True, "restart_policy": "always"}, "`auto_remove` does not go with"),
         (
             {"wait": True, "auto_remove": True, "extra_kwargs": {"restart_policy": {"Name": "always"}}},
@@ -572,7 +570,7 @@ def test_what_docker_warned_of_is_in_a_failure_too(warned, web, ends, refused):
     ends(3)
     failed = refused("run", image="app", wait=True)
     assert "exit code 3" in failed
-    assert failed.endswith("Docker warned as it was made: limit discarded")
+    assert failed.endswith("Docker warned as it was made: limit discarded Its output:\nout\nstderr: err")
     web.start.side_effect = error(400, "no such binary")
     for wait in (True, False):
         failed = refused("run", image="app", wait=wait)
@@ -594,12 +592,9 @@ def test_one_that_can_be_neither_started_nor_removed_is_named(web, refused):
 
 @pytest.fixture
 def ends(web):
-    """Have `web` end with an exit code, or not at all."""
+    """Have `web` end with an exit code."""
 
     def end(code, **state):
-        if code is None:
-            web.wait.side_effect = requests.exceptions.ReadTimeout()
-            return
         web.wait.return_value = {"StatusCode": code}
         web.attrs["State"] = {"Status": "exited", "ExitCode": code, **state}
 
@@ -638,19 +633,6 @@ def test_a_run_that_fails_is_an_error_with_its_output(ends, refused, arguments, 
     assert text.endswith("Its output:\nout\nstderr: err")
     for part in ("exit code 3", kept, "ran out of memory", "Docker says: killed"):
         assert part in text
-
-
-def test_a_run_past_the_time_limit_is_left_running_and_said_to_be(web, ends, write):
-    ends(None)
-    found = write("run", image="app:1", wait=True, auto_remove=True, timeout_seconds=7)
-    assert web.wait.call_args.kwargs["timeout"] == 7
-    assert (found["state"], found["lines"]) == ("running", ["out", "stderr: err"])
-    assert not {"exit_code", "removed"} & found.keys()
-    assert found["still_running"].startswith("after 7 seconds: `container` logs has the rest")
-    # `auto_remove` was asked for, and nothing will do it now.
-    assert found["still_running"].endswith("so remove it once it has ended")
-    assert "remove it once" not in write("run", image="app:1", wait=True)["still_running"]
-    web.remove.assert_not_called()
 
 
 def test_output_that_cannot_be_read_does_not_lose_the_exit_code_or_the_container(web, ends, write, refused):
@@ -728,35 +710,46 @@ def test_exec_output_can_be_searched_and_paged_without_running_it_again(daemon, 
 
 
 def test_a_command_that_fails_is_an_error_with_the_end_of_its_output(daemon, refused, monkeypatch):  # noqa: F811
-    daemon.api.exec_inspect.return_value = {"ExitCode": 7}
+    daemon.api.exec_inspect.return_value = {"Running": False, "ExitCode": 7}
     text = refused("exec", container="web", command="ls")
     assert "exec of 'web' failed: exit code 7; the container is running. Its output:\nready\nstderr: careful" in text
     # Nothing went wrong in running it, so no advice is given that would be a guess.
     assert "ry again" not in text
     daemon.wrote = [("stdout", f"line {number}") for number in range(500)]
     text = refused("exec", container="web", command="ls")
-    assert "The last 200 of its 500 lines of output:\nline 300\n" in text
+    assert re.search(r"The last 200 of its 500 lines of output \(all of it is in `file` 'f\w+'\):\nline 300\n", text)
     assert text.endswith("line 499")
-    monkeypatch.setattr(tool, "_ERROR_CHARS", 20)
-    assert refused("exec", container="web", command="ls").endswith(
-        "The last 2 of its 500 lines of output:\nline 498\nline 499"
-    )
+    monkeypatch.setattr(_call, "_ERROR_CHARS", 20)
+    text = refused("exec", container="web", command="ls")
+    assert re.search(r"The last 2 of its 500 lines of output \(.*\):\nline 498\nline 499$", text)
     daemon.wrote = [("stdout", "x" * 30)]
-    assert refused("exec", container="web", command="ls").endswith(f"Its output:\n{'x' * 20}... (10 more characters)")
+    assert refused("exec", container="web", command="ls").endswith(f"):\n{'x' * 20}... (10 more characters)")
     daemon.wrote = []
     assert refused("exec", container="web", command="ls").endswith("It wrote nothing.")
 
 
-def test_a_command_still_running_is_an_answer_that_says_so(daemon, write, monkeypatch):  # noqa: F811
-    daemon.api.exec_inspect.return_value = {"ExitCode": None}
+def test_output_past_the_cap_is_dropped_and_said_to_be(daemon, write, refused, monkeypatch):  # noqa: F811
     monkeypatch.setattr("docker_mcp.backend.containers.MAX_PAYLOAD_BYTES", 3)
     found = write("exec", container="web", command="yes")
+    # Each stream has its own, so that one cannot crowd out the other.
     assert found["lines"] == ["rea", "stderr: car"]
-    assert found["still_running"].startswith("when its output was cut: Docker cannot stop it")
-    assert "cut" in found
-    monkeypatch.undo()
-    found = write("exec", container="web", command="sleep", timeout_seconds=7)
-    assert found["still_running"].startswith("after 7 seconds: Docker cannot stop it")
+    assert (found["exit_code"], found["cut"]) == (0, "anything after the first 0 MiB")
+    daemon.api.exec_inspect.return_value = {"Running": False, "ExitCode": 7}
+    failed = refused("exec", container="web", command="yes")
+    assert "the container is running. Some of its output is missing: anything after the first" in failed
+
+
+def test_a_command_whose_container_was_removed_has_no_exit_code_and_is_an_error(daemon, refused):  # noqa: F811
+    daemon.api.exec_inspect.side_effect = docker.errors.NotFound("no such exec instance")
+    text = refused("exec", container="web", command="ls")
+    assert "the container was removed while the command ran, so it has no exit code. Its output:\nready" in text
+
+
+def test_a_command_that_cannot_be_followed_is_not_said_to_have_failed(daemon, refused):  # noqa: F811
+    daemon.api.exec_inspect.side_effect = requests.exceptions.ConnectionError("lost")
+    text = refused("exec", container="web", command="ls")
+    assert "the command was started in 'web', but following it failed" in text
+    assert "It may still be running" in text
 
 
 # --- what it is --------------------------------------------------------------------------------------

@@ -20,6 +20,7 @@
 # concept of relaying (see `_remote_compose_cp`).
 
 import os
+import threading
 import time
 from pathlib import Path
 from typing import Literal
@@ -39,6 +40,7 @@ from docker_mcp.backend._cli import (
     should_remote_exec,
     values_by_name,
 )
+from docker_mcp.backend._utils import pause
 from docker_mcp.backend.system import _get_client
 from docker_mcp.exceptions import ToolInputError
 
@@ -151,7 +153,7 @@ def compose_up(  # noqa: DOC101,DOC103
     Bring up a Docker Compose project, detached.
 
     Always runs detached (`-d`), so it returns once the containers are started. To wait for them, call
-    `system_wait(kind="compose", target=<project name>, until="healthy")` (or `until="running"`);
+    `job_wait(project=<project name>, condition="healthy")` (or `condition="running"`);
     `compose_ps` shows their state without waiting.
     Does not raise on a non-zero CLI exit - inspect `returncode`/`stderr`.
 
@@ -546,7 +548,7 @@ def compose_run(  # noqa: DOC101,DOC103
 
     Always detached (`-d`) and `-T` (no TTY under MCP): it returns once the container starts, with the
     container's id as `stdout`, newline-terminated (strip it). For its result,
-    `system_wait(kind="container", target=<that id>, until="not-running")` gives the exit code,
+    `job_wait(container=<that id>, condition="exited")` gives the exit code,
     `container_logs` the output, and `container_remove` the cleanup; the container is kept until then,
     because removing it on exit would delete its logs. Unlike `compose_exec`, this starts a NEW
     container for the service rather than running inside the existing one.
@@ -569,7 +571,7 @@ def compose_run(  # noqa: DOC101,DOC103
     """
     cli_env = cli_variables(vars)
     # Detached and kept: a foreground run blocks for as long as the command runs, and `--rm` would delete
-    # the logs and exit code before `system_wait` and `container_logs` could read them.
+    # the logs and exit code before `job_wait` and `container_logs` could read them.
     args = [*_global_args(files, project_name, None), "run", "-T", "-d"]
     if no_deps:
         args.append("--no-deps")
@@ -742,12 +744,11 @@ _COMPOSE_DEPENDS_ON_LABEL = "com.docker.compose.depends_on"
 _STOPPED = ("exited", "dead")
 
 
-def _compose_containers(project: str, services: list[str] | None, host: str | None) -> tuple[list[dict], set[str]]:
+def _compose_containers(project: str, host: str | None) -> tuple[list[dict], set[str]]:
     """Read the state of a compose project's service containers through the Engine API.
 
     Args:
         project: the compose project name, as `compose_list` reports it
-        services: only these services' containers, or None for all of them
         host: the host label to target, or None for the default
 
     Returns:
@@ -765,20 +766,17 @@ def _compose_containers(project: str, services: list[str] | None, host: str | No
         labels = container.labels or {}
         if labels.get(_COMPOSE_ONEOFF_LABEL) == "True":
             continue
-        # Read before the `services` filter: the dependency is declared on the dependent's container.
+        # It is declared on the dependent's container.
         for dependency in filter(None, (labels.get(_COMPOSE_DEPENDS_ON_LABEL) or "").split(",")):
             name, _, rest = dependency.partition(":")
             if rest.split(":", 1)[0] == "service_completed_successfully":
                 completing.add(name)
-        service = labels.get(_COMPOSE_SERVICE_LABEL)
-        if services and service not in services:
-            continue
         state = container.attrs.get("State") or {}
         status = state.get("Status")
         rows.append(
             {
                 "name": container.name,
-                "service": service,
+                "service": labels.get(_COMPOSE_SERVICE_LABEL),
                 "status": status,
                 "health": (state.get("Health") or {}).get("Status"),
                 "exit_code": state.get("ExitCode") if status in _STOPPED else None,
@@ -824,10 +822,10 @@ def _wait_compose(
     until: str,
     timeout_seconds: float,
     poll_interval: float,
-    services: list[str] | None = None,
     host: str | None = None,
+    stop: threading.Event | None = None,
 ) -> dict:
-    """Wait for a compose project's containers; `system_wait(kind="compose")` is the tool that calls this.
+    """Wait for a compose project's containers.
 
     Never raises on timeout. Reads the containers by their compose labels through the Engine API, so
     no compose plugin is needed, and leaves out `compose run` one-off containers. "running" and
@@ -842,8 +840,8 @@ def _wait_compose(
         until: "running", "healthy" or "exited"
         timeout_seconds: seconds to wait before returning with timed_out=true
         poll_interval: seconds between re-checks, capped by the time left
-        services: only these services' containers, or None for every service in the project
         host: the host label to target, or None for the default
+        stop: set to end the wait early
 
     Returns:
         dict: {"project", "until", "met", "timed_out", "containers", "waited_seconds"}, where
@@ -859,7 +857,7 @@ def _wait_compose(
     start = time.monotonic()
     deadline = start + timeout_seconds
     while True:
-        rows, completing = _compose_containers(project, services, host)
+        rows, completing = _compose_containers(project, host)
         verdict = _compose_condition(until, rows, completing)
         remaining = deadline - time.monotonic()
         if verdict is not None or remaining <= 0:
@@ -872,7 +870,7 @@ def _wait_compose(
                 "waited_seconds": round(time.monotonic() - start, 2),
             }
         # Bound the sleep by the time left so a large poll_interval can't push past the timeout.
-        time.sleep(min(poll_interval, remaining))
+        pause(min(poll_interval, remaining), stop)
 
 
 def compose_top(  # noqa: DOC101,DOC103

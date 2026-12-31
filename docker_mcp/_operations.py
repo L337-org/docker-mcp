@@ -35,7 +35,6 @@ OPERATIONS: dict[str, Effect] = {
     "system_info": Effect.READ_ONLY,
     "system_df": Effect.READ_ONLY,
     "system_events": Effect.READ_ONLY,
-    "system_wait": Effect.READ_ONLY,
     "system_login": Effect.MUTATING,
     "system_logout": Effect.MUTATING,
     "system_close": Effect.MUTATING,
@@ -67,6 +66,10 @@ OPERATIONS: dict[str, Effect] = {
     "container_download": Effect.MUTATING,  # writes a file on the server host, as does an export
     "container_upload": Effect.MUTATING,
     "container_export": Effect.MUTATING,
+    # operations still running, and waiting for them or for a condition
+    "job_list": Effect.READ_ONLY,
+    "job_wait": Effect.READ_ONLY,
+    "job_cancel": Effect.MUTATING,
     # the files this server saved
     "file_list": Effect.READ_ONLY,
     "file_contents": Effect.READ_ONLY,

@@ -26,13 +26,9 @@ from docker_mcp.backend.registry import (
 from docker_mcp.exceptions import RemoteFailureError, ToolInputError, ToolRefusalError
 
 
-def wait_registry_tag(
-    repository, tag, username=None, password=None, limit=1000, timeout_seconds=600.0, poll_interval=5.0
-):
-    """The registry helper with the defaults `system_wait` supplies, so these cases read as they did."""
-    return _wait_registry_tag(
-        repository, tag, timeout_seconds, poll_interval, username=username, password=password, limit=limit
-    )
+def wait_registry_tag(repository, tag, timeout_seconds=600.0, poll_interval=5.0):
+    """The registry helper with defaults, so that a case says only what it is about."""
+    return _wait_registry_tag(repository, tag, timeout_seconds, poll_interval)
 
 
 # ---------- _parse_image_ref ----------
@@ -1089,49 +1085,46 @@ def test_registry_response_size_is_capped(monkeypatch):
 # ---------- wait_registry_tag ----------
 
 
-def test_wait_registry_tag_already_present_returns_immediately():
+def _registry_with(*answers):
+    """A registry that gives these statuses in turn, the last for good, and the requests it was sent."""
+    asked, left = [], list(answers)
+
     def handler(request: httpx.Request) -> httpx.Response:
-        return httpx.Response(200, json={"tags": ["1.0", "1.1", "latest"]})
+        asked.append(request)
+        return httpx.Response(left.pop(0) if len(left) > 1 else left[0])
 
-    with _mock_client(handler), patch("docker_mcp.backend.registry.time.sleep") as sleep:
+    return handler, asked
+
+
+def test_wait_registry_tag_already_present_returns_immediately():
+    handler, asked = _registry_with(200)
+    with _mock_client(handler), patch("docker_mcp.backend._utils.time.sleep") as sleep:
         result = wait_registry_tag("alpine", "latest", timeout_seconds=5)
-    assert result["met"] is True
-    assert result["timed_out"] is False
+    assert (result["met"], result["timed_out"]) == (True, False)
     sleep.assert_not_called()
-
-
-def test_wait_registry_tag_forwards_limit_to_registry_tags():
-    with patch("docker_mcp.backend.registry.registry_tags") as mock_tags:
-        mock_tags.return_value = {"tags": ["1.0"]}
-        wait_registry_tag("alpine", "9.9", limit=5, timeout_seconds=0.0)
-    mock_tags.assert_called_once_with("alpine", username=None, password=None, limit=5)
+    # The tag itself, as a list of many tags stops short of some.  And Docker Hub counts a GET as a pull.
+    [request] = asked
+    assert (request.method, request.url.path) == ("HEAD", "/v2/library/alpine/manifests/latest")
 
 
 def test_wait_registry_tag_polls_until_tag_appears():
-    responses = iter(
-        [
-            httpx.Response(200, json={"tags": ["1.0"]}),
-            httpx.Response(200, json={"tags": ["1.0", "1.1"]}),
-        ]
-    )
-
-    def handler(request: httpx.Request) -> httpx.Response:
-        return next(responses)
-
-    with _mock_client(handler), patch("docker_mcp.backend.registry.time.sleep") as sleep:
-        result = wait_registry_tag("alpine", "1.1", timeout_seconds=5, poll_interval=0.01)
-    assert result["met"] is True
-    sleep.assert_called_once()
+    handler, asked = _registry_with(404, 404, 200)
+    with _mock_client(handler):
+        assert wait_registry_tag("alpine", "1.1", timeout_seconds=5, poll_interval=0.01)["met"] is True
+    assert len(asked) == 3
 
 
 def test_wait_registry_tag_times_out():
-    def handler(request: httpx.Request) -> httpx.Response:
-        return httpx.Response(200, json={"tags": ["1.0"]})
-
+    handler, _ = _registry_with(404)
     with _mock_client(handler):
         result = wait_registry_tag("alpine", "9.9", timeout_seconds=0.0)
-    assert result["met"] is False
-    assert result["timed_out"] is True
+    assert (result["met"], result["timed_out"]) == (False, True)
+
+
+def test_wait_registry_tag_does_not_take_a_refusal_for_a_tag_that_is_not_there():
+    handler, _ = _registry_with(403)
+    with _mock_client(handler), pytest.raises(httpx.HTTPStatusError, match="403"):
+        wait_registry_tag("alpine", "1.1", timeout_seconds=5)
 
 
 def test_wait_registry_tag_rejects_negative_timeout():

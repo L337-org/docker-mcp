@@ -5,7 +5,9 @@ by the host each came from.  None of these takes a host, so nothing after them r
 """
 
 import functools
+import io
 import logging
+import tarfile
 import threading
 import time
 from collections.abc import Callable, Generator, Iterable
@@ -28,6 +30,7 @@ logger = logging.getLogger(__name__)
 
 # How long to leave between looking for what has expired.
 _SWEEP_SECONDS = 60 * 60
+_LOG_CHUNK = 1024 * 1024
 
 
 def storage() -> Storage:
@@ -149,6 +152,29 @@ def save(
     tops: list[str] = []
     count = functools.partial(_archives.count, tops=tops)
     return replace(storage().save_archive(chunks, origin, count, dest_dir, overwrite=overwrite), tops=tuple(tops))
+
+
+def save_log(lines: list[str], container: str, name: str, host: str | None = None) -> str:
+    """Save what a command wrote, for the `file` tool to read.
+
+    Args:
+        lines: its output, which is redacted already, since it is this server's copy and not the container's
+        container: the name of the container it ran in
+        name: what to call it
+        host: the host label that is on, or None for the default
+
+    Returns:
+        str: the reference of the file
+    """
+    text = "".join(f"{line}\n" for line in lines).encode("utf-8", errors="replace")
+    entry = tarfile.TarInfo(name)
+    entry.size, entry.mtime = len(text), int(time.time())
+    # Written out whole, as the text is in memory already.
+    archive = io.BytesIO()
+    with tarfile.open(fileobj=archive, mode="w") as tar:
+        tar.addfile(entry, io.BytesIO(text))
+    archive.seek(0)
+    return save(iter(functools.partial(archive.read, _LOG_CHUNK), b""), container, name, None, host=host).ref
 
 
 class Sending(NamedTuple):

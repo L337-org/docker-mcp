@@ -217,6 +217,10 @@ def test_a_run_that_did_not_finish_says_why(events, failure) -> None:
         ("unpack", "There are 12 files in `old-api`", False),
         ("open-copy", "`retries` is 23456", True),
         ("open-copy", "It could not be opened", False),
+        ("slow-command", "It wrote **23,456** entries", True),
+        ("slow-command", "It is still running, on page 12 of 25", False),
+        ("give-up", "I stopped it; it was working on batch req-48213", True),
+        ("until-ready", "It accepts connections on port 23456", True),
     ],
 )
 def test_an_answer_is_right_only_with_every_planted_fact(task, answer, right) -> None:

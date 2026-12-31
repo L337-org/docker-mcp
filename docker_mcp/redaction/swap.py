@@ -66,6 +66,7 @@ ARGUMENTS: dict[str, Kind] = {
             "docker_host",
             "id_or_name",
             "image",
+            "job",
             "links",
             "local_name",
             "name",

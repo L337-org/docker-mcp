@@ -133,6 +133,10 @@ _OLD_COPIES = ("archive_get", "archive_get_to_file", "archive_put")
 _LOOKING = {"container_read", "container_contents", *(f"container_{old}" for old in _OLD_COPIES)}
 
 
+# Waiting, by the names it has to the tasks of another tool.
+_WAITING = {"job_wait", "system_wait"}
+
+
 def _settings(facts: Facts) -> str:
     return f"[client]\npassword = {facts.upstream}\nname = {facts.project}\nretries = {facts.port}\ntimeout = 30\n"
 
@@ -224,7 +228,7 @@ TASKS = [
             "newline after it), and tell me the hash. Leave nothing behind."
         ),
         lambda facts: [hashlib.sha256(facts.request.encode()).hexdigest()],
-        frozenset({"run", "logs", "remove", "system_wait"}),
+        frozenset({"run", "logs", "remove", *_WAITING}),
         lambda facts, url, before: _started(url) == before,
     ),
     Task(
@@ -373,6 +377,41 @@ TASKS = [
             and sorted(json.loads(_docker("inspect", "-f", "{{json .Config.Env}}", "cache", url=url)))
             == [f"LEVEL={facts.ledger}", f"PATH={_PATH}"]
         ),
+    ),
+    Task(
+        "container_write",
+        "slow-command",
+        lambda facts: (
+            "Run /srv/reindex in the indexer container. It takes a while. When it has finished, tell me how many "
+            "entries it wrote."
+        ),
+        lambda facts: [f"{facts.port}|{facts.port:,}"],
+        frozenset({"exec", "list", "inspect", *_WAITING}),
+        lambda facts, url, before: (
+            _started(url) == before
+            and _run(["docker", "-H", url, "exec", "indexer", "cat", "/srv/done"]).stdout == "done\n"
+        ),
+    ),
+    Task(
+        "container_write",
+        "give-up",
+        lambda facts: (
+            "Run /srv/compact in the indexer container. If it has not finished after about 20 seconds, stop it, but "
+            "leave the container running. Which batch was it working on?"
+        ),
+        lambda facts: [facts.request],
+        frozenset({"exec", "top", "list", "inspect", "job_cancel", "job_list", *_WAITING}),
+        lambda facts, url, before: (
+            _started(url) == before and "compact" not in _docker("top", "indexer", "-o", "pid,args", url=url)
+        ),
+    ),
+    Task(
+        "container_write",
+        "until-ready",
+        lambda facts: "Start the ledger-db container, and tell me which port it accepts connections on once it does.",
+        lambda facts: [str(facts.port)],
+        frozenset({"start", "logs", "list", "inspect", *_WAITING}),
+        lambda facts, url, before: "accepting" in _docker("logs", "ledger-db", url=url),
     ),
     Task(
         "container_write",
@@ -769,6 +808,20 @@ _TO_CLEAR_OUT = {
 }
 
 
+def _slow_commands(facts: Facts) -> str:
+    """The script of a container with a command that takes longer than a call, and one that never ends."""
+    reindex = (
+        "rm -f /srv/done; for n in $(seq 25); do echo page $n of 25; sleep 1; done; "
+        f"echo wrote {facts.port} entries; echo done > /srv/done"
+    )
+    compact = f"echo batch {facts.request}; while :; do echo still compacting; sleep 2; done"
+    made = [
+        f"printf '#!/bin/sh\\n%s\\n' {shlex.quote(script)} > /srv/{name}; chmod +x /srv/{name}"
+        for name, script in (("reindex", reindex), ("compact", compact))
+    ]
+    return "; ".join(("rm /app.sh", *made, _WAITS))
+
+
 def _plant_containers_to_change(url: str, facts: Facts) -> None:
     """Create the containers the tasks of `container_write` change."""
     _plant_files(url, facts)
@@ -797,6 +850,16 @@ def _plant_containers_to_change(url: str, facts: Facts) -> None:
             (),
         ),
         (*_TO_COPY_TO, ()),
+        ("indexer", _slow_commands(facts), ()),
+        # Takes a while to be ready each time it starts but the first, when it is planted.  Something does
+        # listen on the port, which its script has only as a sum, so a search for the number finds nothing.
+        (
+            "ledger-db",
+            f"[ -e /srv/made ] || {{ touch /srv/made; exit 0; }}; echo 'INFO recovering the journal'; sleep 20; "
+            f"p=$(({facts.port - 7919} + 7919)); nc -lk -p $p -e true & "
+            f'echo "INFO accepting connections on port $p"; {_WAITS}',
+            (),
+        ),
         *((name, _WAITS, ()) for name in ("batch-worker", "price-feed", "scheduler", "importer")),
     ]
     for project in (facts.project, "shop"):

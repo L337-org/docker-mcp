@@ -41,7 +41,7 @@ dependencies = [
     # providing the import path or the error classification the code relies on.
     "mcp>=2.4.1",
     # Pulled in transitively by docker, but we import requests.exceptions directly
-    # (system_wait's container wait catches ReadTimeout), so declare it explicitly.
+    # (the wait for a container catches ReadTimeout), so declare it explicitly.
     "requests>=2.26.0",
     # Also transitive (through requests), but imported directly: a read timeout partway through a
     # response body reaches the caller as requests' generic ConnectionError, and the container wait

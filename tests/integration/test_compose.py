@@ -20,7 +20,7 @@ from docker_mcp.backend.compose import (
     compose_up,
 )
 from docker_mcp.backend.containers import container_logs, container_remove
-from docker_mcp.backend.system import system_wait
+from docker_mcp.backend.waits import wait_until
 from tests.integration.conftest import fail_unless_environmental
 
 # A tiny compose project: one alpine container that sleeps. Avoids pulling a large image
@@ -154,18 +154,16 @@ def test_compose_images_top_pause_unpause(compose_project):
     assert unpaused["returncode"] == 0, unpaused["stderr"]
 
 
-def test_system_wait_compose_running(compose_project):
+def test_waiting_for_compose_running(compose_project):
     _pull_or_skip(compose_project)
     up = compose_up(project_dir=compose_project["dir"], project_name=compose_project["name"], timeout_seconds=120.0)
     assert up["returncode"] == 0, up["stderr"]
-    result = system_wait(
-        kind="compose", target=compose_project["name"], until="running", timeout_seconds=60, poll_interval=1.0
-    )
-    assert (result["met"], result["timed_out"]) == (True, False)
-    assert [c["service"] for c in result["detail"]["containers"]] == ["sleeper"]
+    result = wait_until("project", compose_project["name"], "running", 60)
+    assert (result.met, result.timed_out) == (True, False)
+    assert [c["service"] for c in result.found["containers"]] == ["sleeper"]
 
 
-def test_system_wait_compose_exited_reports_the_exit_code(compose_project):
+def test_waiting_for_compose_exited_reports_the_exit_code(compose_project):
     # A one-shot service instead of the sleeper: it exits with a known code, which the wait must report.
     Path(compose_project["file"]).write_text(
         'services:\n  job:\n    image: alpine:3\n    command: ["sh", "-c", "exit 3"]\n', encoding="utf-8"
@@ -173,14 +171,12 @@ def test_system_wait_compose_exited_reports_the_exit_code(compose_project):
     _pull_or_skip(compose_project)
     up = compose_up(project_dir=compose_project["dir"], project_name=compose_project["name"], timeout_seconds=120.0)
     assert up["returncode"] == 0, up["stderr"]
-    result = system_wait(
-        kind="compose", target=compose_project["name"], until="exited", timeout_seconds=60, poll_interval=1.0
-    )
-    assert (result["met"], result["timed_out"]) == (True, False)
-    assert [(c["service"], c["exit_code"]) for c in result["detail"]["containers"]] == [("job", 3)]
+    result = wait_until("project", compose_project["name"], "exited", 60)
+    assert (result.met, result.timed_out) == (True, False)
+    assert [(c["service"], c["exit_code"]) for c in result.found["containers"]] == [("job", 3)]
 
 
-def test_system_wait_compose_running_accepts_a_completed_dependency(compose_project):
+def test_waiting_for_compose_running_accepts_a_completed_dependency(compose_project):
     # Holds the `com.docker.compose.depends_on` label format the wait parses to what compose really stamps:
     # `docker compose up --wait` accepts a job another service waits on to complete once it exits 0.
     Path(compose_project["file"]).write_text(
@@ -193,18 +189,16 @@ def test_system_wait_compose_running_accepts_a_completed_dependency(compose_proj
     _pull_or_skip(compose_project)
     up = compose_up(project_dir=compose_project["dir"], project_name=compose_project["name"], timeout_seconds=120.0)
     assert up["returncode"] == 0, up["stderr"]
-    result = system_wait(
-        kind="compose", target=compose_project["name"], until="running", timeout_seconds=60, poll_interval=1.0
-    )
-    assert (result["met"], result["timed_out"]) == (True, False)
-    assert {(c["service"], c["status"], c["exit_code"]) for c in result["detail"]["containers"]} == {
+    result = wait_until("project", compose_project["name"], "running", 60)
+    assert (result.met, result.timed_out) == (True, False)
+    assert {(c["service"], c["status"], c["exit_code"]) for c in result.found["containers"]} == {
         ("migrate", "exited", 0),
         ("web", "running", None),
     }
 
 
 def test_a_one_shot_compose_run_gives_its_exit_code_and_output_afterwards(compose_project):
-    # compose_run never blocks: its stdout is the new container's id, which system_wait and
+    # compose_run never blocks: its stdout is the new container's id, which a wait and
     # container_logs take; the container is kept so its logs survive the exit.
     _pull_or_skip(compose_project)
     run = compose_run(
@@ -216,8 +210,8 @@ def test_a_one_shot_compose_run_gives_its_exit_code_and_output_afterwards(compos
     assert run["returncode"] == 0, run["stderr"]
     container = run["stdout"].strip()
     try:
-        done = system_wait(kind="container", target=container, until="not-running", timeout_seconds=60)
-        assert (done["met"], done["detail"]["status_code"]) == (True, 4)
+        done = wait_until("container", container, "exited", 60)
+        assert (done.met, done.found["status_code"]) == (True, 4)
         assert [line["text"] for line in container_logs(container)["lines"]] == ["compose-one-shot"]
     finally:
         container_remove(container, force=True)

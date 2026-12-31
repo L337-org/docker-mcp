@@ -2,6 +2,8 @@
 
 import os
 import tempfile
+import threading
+import time
 from collections.abc import Callable, Iterable
 from functools import lru_cache
 from importlib.metadata import version as _pkg_version
@@ -11,7 +13,7 @@ from typing import IO, Any
 from docker_mcp._env import env_flag, read_env  # noqa: F401
 
 # Alias-aware env lookups, re-exported so tool modules can keep importing them from _utils.
-from docker_mcp.exceptions import ToolInputError
+from docker_mcp.exceptions import OperationCancelledError, ToolInputError
 
 # Default cap (32 MiB) for tools that buffer a daemon-side byte stream *in band* and return it
 # through the MCP protocol (where it is base64-encoded into the agent's context). Anything larger
@@ -283,6 +285,22 @@ def classify_host_kernel() -> str:
     if "linuxkit" in release:
         return "docker-desktop"
     return "linux"
+
+
+def pause(seconds: float, stop: threading.Event | None = None) -> None:
+    """Pass the time between two looks at what is being waited for.
+
+    Args:
+        seconds: how long
+        stop: set by whoever no longer wants the wait, which then ends at once
+
+    Raises:
+        OperationCancelledError: it was set
+    """
+    if stop is None:
+        time.sleep(seconds)
+    elif stop.wait(seconds):
+        raise OperationCancelledError("only the waiting has ended.")
 
 
 def close_stream_quietly(stream: Any) -> None:

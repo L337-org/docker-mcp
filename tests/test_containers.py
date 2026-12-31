@@ -6,8 +6,7 @@ import docker.errors
 import pytest
 import requests.exceptions
 import urllib3.exceptions
-from docker.errors import APIError
-from mcp.server.mcpserver.exceptions import ToolError
+from docker.errors import APIError, NotFound
 
 from docker_mcp.backend.containers import (
     _wait_container,
@@ -26,13 +25,13 @@ from docker_mcp.backend.containers import (
     container_update,
     container_wait,
 )
-from docker_mcp.exceptions import RemoteFailureError, StateUnreadError, ToolInputError
+from docker_mcp.exceptions import OperationCancelledError, RemoteFailureError, StateUnreadError, ToolInputError
 
 
 def wait_container(
     id_or_name, until="not-running", timeout_seconds=600.0, poll_interval=2.0, pattern=None, regex=False
 ):
-    """The container helper with the defaults `system_wait` supplies, so these cases read as they did."""
+    """The container helper with defaults, so that a case says only what it is about."""
     return _wait_container(id_or_name, until, timeout_seconds, poll_interval, pattern=pattern, regex=regex)
 
 
@@ -309,7 +308,7 @@ def _exec(container, stream, exit_code: int | None = 0, **kwargs):
     api = container.client.api
     api.exec_create.return_value = {"Id": "exec123456789"}
     api.exec_start.return_value = stream
-    api.exec_inspect.return_value = {"ExitCode": exit_code}
+    api.exec_inspect.return_value = {"Running": False, "ExitCode": exit_code}
     started = time.monotonic()
     result = container_exec("web", ["sh", "-c", "echo ok"], **kwargs)
     return [(line["stream"], line["text"]) for line in result["lines"]], result, time.monotonic() - started
@@ -325,14 +324,14 @@ def test_a_command_gives_its_exit_code_and_both_streams_in_order(container):
     stream = _ExecStream([(b"o", None), (b"k\n", b"warn\n"), (b"done\n", None)])
     wrote, result, _ = _exec(container, stream, 3, user="app", working_dir="/srv", environment={"A": "b"})
     assert wrote == [(OUT, "ok"), (ERR, "warn"), (OUT, "done")]
-    assert (result["id"], result["name"], result["exit_code"], result["cut"]) == ("abc", "web", 3, False)
+    assert (result["id"], result["name"], result["exit_code"], result["cut"]) == ("abc", "web", 3, None)
     api = container.client.api
     assert api.exec_create.call_args.args == ("abc", ["sh", "-c", "echo ok"])
     assert api.exec_create.call_args.kwargs == {
         "tty": False,
         "privileged": False,
         "user": "app",
-        "environment": {"A": "b"},
+        "environment": ["A=b"],
         "workdir": "/srv",
     }
     assert api.exec_start.call_args.kwargs == {"tty": False, "stream": True, "demux": True}
@@ -350,36 +349,31 @@ def test_a_command_gives_its_exit_code_and_both_streams_in_order(container):
 def test_each_stream_is_kept_up_to_a_size_of_its_own(container, room, chunks, wrote, cut):
     room(8)
     found, result, _ = _exec(container, _ExecStream(chunks))
-    assert (found, result["cut"], result["exit_code"]) == (wrote, cut, 0)
+    assert (found, bool(result["cut"]), result["exit_code"]) == (wrote, cut, 0)
 
 
-@pytest.mark.parametrize(
-    ("chunks", "tty"),
-    [
-        ([(b"123456", None), (None, b"abcdef")], False),
-        # A terminal has only the one stream, so there is no other to wait for.
-        ([(b"123456", None)], True),
-    ],
-)
-def test_the_call_returns_once_nothing_more_would_be_kept(container, room, chunks, tty):
-    # The output never ends by itself, like that of `yes`.
+def test_what_is_past_that_size_is_still_read_so_that_the_command_can_go_on(container, room):
+    # One that nobody reads from stops in its tracks, and would never end.
     room(4)
-    stream = _ExecStream(chunks, block=True)
-    _, result, took = _exec(container, stream, None, tty=tty, timeout_seconds=5)
-    assert took < 2
-    # Its command may be running still, when Docker has no exit code for it yet.
-    assert (result["cut"], result["exit_code"]) == (True, None)
-    assert stream.closed.is_set()
+    left = iter([(b"y" * 64, None)] * 100)
+    _, result, _ = _exec(container, _ExecStream(left))
+    assert next(left, None) is None
+    assert result["exit_code"] == 0
 
 
-def test_a_command_still_running_at_the_time_limit_is_left_with_what_it_wrote(container):
+@pytest.fixture
+def _no_patience(monkeypatch):
+    monkeypatch.setattr("docker_mcp.backend.containers._LOOK_SECONDS", 0.1)
+    monkeypatch.setattr("docker_mcp.backend.containers._LAST_OUTPUT_SECONDS", 0.2)
+
+
+@pytest.mark.usefixtures("_no_patience")
+def test_a_command_has_ended_though_something_it_started_holds_its_output_open(container):
     stream = _ExecStream([(b"partial\n", None)], block=True)
-    wrote, result, took = _exec(container, stream, timeout_seconds=0.2)
+    wrote, result, took = _exec(container, stream, 0)
     assert took < 5
-    assert (wrote, result["exit_code"], result["cut"]) == ([(OUT, "partial")], None, False)
-    # Closing the stream is what ends the read; the command itself runs on, so no exit code is asked for.
+    assert (wrote, result["exit_code"], result["cut"]) == ([(OUT, "partial")], 0, None)
     assert stream.closed.is_set()
-    container.client.api.exec_inspect.assert_not_called()
 
 
 class _UnclosableFlood:
@@ -398,62 +392,66 @@ class _UnclosableFlood:
         pass
 
 
-def test_a_stream_that_cannot_be_closed_is_not_read_once_the_call_has_returned(container, room):
-    # Stdout is full but stderr is still being kept, so the read goes on until the time limit. On ssh:// the
-    # stream cannot be closed, and the reader thread must not go on draining the flood after the call returns.
-    room(16)
+@pytest.mark.usefixtures("_no_patience")
+def test_a_stream_that_cannot_be_closed_is_not_read_once_the_call_has_returned(container):
+    # On ssh:// it cannot be, and the reader thread must not go on draining the flood after the call returns.
     stream = _UnclosableFlood()
-    _, result, _ = _exec(container, stream, None, timeout_seconds=0.2)
-    assert (result["cut"], result["exit_code"]) == (True, None)
+    _exec(container, stream)
     time.sleep(0.05)
     reads_after_return = stream.reads
     time.sleep(0.3)
     assert stream.reads <= reads_after_return + 1
 
 
-def test_output_that_cannot_be_read_is_a_failure(container):
-    with pytest.raises(APIError, match="stream broke"):
-        _exec(container, _ExecStream([(b"x", None)], error=APIError("stream broke")))
+def test_output_that_ends_before_its_command_does_was_cut_off(container):
+    # docker-py takes a connection that was lost for the end of the output, and says nothing of it.
+    api = container.client.api
+    api.exec_create.return_value, api.exec_start.return_value = {"Id": "e"}, _ExecStream([(b"begun\n", None)])
+    running = {"Running": True, "ExitCode": None}
+    api.exec_inspect.side_effect = [running, running, {"Running": False, "ExitCode": 5}]
+    result = container_exec("web", ["work"])
+    assert (result["exit_code"], result["cut"]) == (5, "anything after the connection to Docker was lost")
+    # One that had only just ended lost nothing.
+    api.exec_start.return_value = _ExecStream([(b"begun\n", None)])
+    api.exec_inspect.side_effect = [running, {"Running": False, "ExitCode": 5}]
+    assert container_exec("web", ["work"])["cut"] is None
 
 
-# Thread.join raises on these too, but only once the command has started.
-@pytest.mark.parametrize("seconds", [0, -1, float("nan"), float("inf"), 1e10])
-def test_a_time_that_cannot_be_waited_is_refused_before_anything_runs(container, seconds):
-    with pytest.raises(ToolInputError, match="`timeout_seconds` must be a number above 0"):
-        container_exec("web", ["true"], timeout_seconds=seconds)
-    container.client.api.exec_create.assert_not_called()
+def test_output_that_stops_short_is_not_given_as_all_of_it(container):
+    wrote, result, _ = _exec(container, _ExecStream([(b"begun\n", None)], error=APIError("stream broke")), 3)
+    # How the command ended is known all the same, as that is asked for apart.
+    assert (wrote, result["exit_code"]) == ([(OUT, "begun")], 3)
+    assert "anything after reading it failed: stream broke" in (result["cut"] or "")
 
 
 # ---------- waiting ----------
 
 
-@pytest.mark.parametrize("met", [True, False])
-def test_waiting_for_a_container_to_stop_says_whether_it_did(container, met):
-    container.wait.side_effect = None if met else requests.exceptions.ReadTimeout()
-    container.wait.return_value = {"StatusCode": 3}
-    assert container_wait("web", 7) is met
-    container.wait.assert_called_once_with(timeout=7, condition="not-running")
+def test_a_container_is_waited_for_until_it_stops_however_long_that_takes(container):
+    container.wait.side_effect = [requests.exceptions.ReadTimeout()] * 3 + [{"StatusCode": 3}]
+    container_wait("web", threading.Event())
+    # A few seconds at a time, so that being told to stop is soon seen.
+    assert [call.kwargs for call in container.wait.call_args_list] == [{"timeout": 5, "condition": "not-running"}] * 4
 
 
-def test_wait_container_uses_finite_default_timeout():
-    container = MagicMock()
+def test_waiting_ends_when_it_is_told_to(container):
+    container.wait.side_effect = requests.exceptions.ReadTimeout()
+    stop = threading.Event()
+    stop.set()
+    with pytest.raises(OperationCancelledError, match="only the waiting has ended"):
+        container_wait("web", stop)
+    container.wait.assert_called_once()
+
+
+def test_one_removed_between_two_looks_has_stopped(container):
+    container.wait.side_effect = [requests.exceptions.ReadTimeout(), NotFound("no such container")]
+    result = wait_container("web")
+    assert (result["met"], result["status"], result["status_code"]) == (True, "removed", None)
+
+
+def test_wait_container_rounds_fractional_timeout_up(container):
     container.wait.return_value = {"StatusCode": 0}
-    with _patch() as mock_client:
-        mock_client.return_value.containers.get.return_value = container
-        result = wait_container("web")
-    assert result["met"] is True
-    assert result["timed_out"] is False
-    assert result["status_code"] == 0
-    # Default timeout is finite so the tool can't block the server indefinitely.
-    container.wait.assert_called_once_with(timeout=600, condition="not-running")
-
-
-def test_wait_container_rounds_fractional_timeout_up():
-    container = MagicMock()
-    container.wait.return_value = {"StatusCode": 0}
-    with _patch() as mock_client:
-        mock_client.return_value.containers.get.return_value = container
-        wait_container("web", timeout_seconds=0.5)
+    wait_container("web", timeout_seconds=0.5)
     # int() would truncate 0.5 to an immediate 0s daemon timeout; the tool rounds up instead.
     container.wait.assert_called_once_with(timeout=1, condition="not-running")
 
@@ -463,12 +461,22 @@ def test_wait_container_rejects_negative_timeout():
         wait_container("web", timeout_seconds=-1)
 
 
+def _late(failure):
+    """The daemon's wait when its time runs out."""
+
+    def wait(**_):
+        time.sleep(0.03)
+        raise failure
+
+    return wait
+
+
 def test_wait_container_returns_timed_out_instead_of_raising():
     container = MagicMock()
-    container.wait.side_effect = requests.exceptions.ReadTimeout("timed out")
+    container.wait.side_effect = _late(requests.exceptions.ReadTimeout("timed out"))
     with _patch() as mock_client:
         mock_client.return_value.containers.get.return_value = container
-        result = wait_container("web")
+        result = wait_container("web", timeout_seconds=0.05)
     assert result["met"] is False
     assert result["timed_out"] is True
     assert result["status_code"] is None
@@ -478,12 +486,14 @@ def test_wait_container_treats_a_mid_body_read_timeout_as_a_timeout():
     # The Engine answers the wait with headers at once and the body only when the condition holds, so the
     # bound expires mid-body, which requests raises exactly like this (requests/models.py, iter_content).
     container = MagicMock()
-    container.wait.side_effect = requests.exceptions.ConnectionError(
-        urllib3.exceptions.ReadTimeoutError(MagicMock(), "/containers/web/wait", "Read timed out.")
+    container.wait.side_effect = _late(
+        requests.exceptions.ConnectionError(
+            urllib3.exceptions.ReadTimeoutError(MagicMock(), "/containers/web/wait", "Read timed out.")
+        )
     )
     with _patch() as mock_client:
         mock_client.return_value.containers.get.return_value = container
-        result = wait_container("web")
+        result = wait_container("web", timeout_seconds=0.05)
     assert (result["met"], result["timed_out"]) == (False, True)
 
 
@@ -500,7 +510,6 @@ def test_wait_container_still_raises_a_real_connection_failure():
     [
         ("not-running", False, (True, False, 3)),
         ("not-running", True, (False, True, None)),
-        ("next-exit", False, (False, True, None)),
         ("removed", False, (False, True, None)),
     ],
 )
@@ -520,10 +529,10 @@ def test_wait_container_surfaces_daemon_error_message():
     container.wait.return_value = {"StatusCode": 137, "Error": {"Message": "oom"}}
     with _patch() as mock_client:
         mock_client.return_value.containers.get.return_value = container
-        result = wait_container("web", until="next-exit")
+        result = wait_container("web", until="not-running")
     assert result["status_code"] == 137
     assert result["error"] == "oom"
-    container.wait.assert_called_once_with(timeout=600, condition="next-exit")
+    container.wait.assert_called_once_with(timeout=5, condition="not-running")
 
 
 # ---------- wait_container(until="healthy") ----------
@@ -626,9 +635,17 @@ def test_wait_container_healthy_rejects_nonpositive_poll_interval():
 
 
 def _log_container(*log_outputs: bytes) -> MagicMock:
-    """A mock container whose logs() output advances through `log_outputs` on each call."""
-    container = MagicMock()
-    container.logs.side_effect = list(log_outputs)
+    """A running container whose log is each of `log_outputs` in turn as it is read again, and then stays."""
+    container = MagicMock(id="abc", attrs=_document(), reads=0)
+    container.name = "web"
+
+    def logs(**asked):
+        if not asked["stdout"]:
+            return iter([])
+        container.reads += 1
+        return iter([log_outputs[min(container.reads, len(log_outputs)) - 1]])
+
+    container.logs.side_effect = logs
     return container
 
 
@@ -648,7 +665,7 @@ def test_wait_container_log_match_polls_until_line_appears():
         mock_client.return_value.containers.get.return_value = container
         result = wait_container("web", until="log-match", pattern="READY", timeout_seconds=5, poll_interval=0.01)
     assert result["met"] is True
-    assert container.logs.call_count == 2
+    assert container.reads == 2
     sleep.assert_called_once()
 
 
@@ -706,6 +723,14 @@ def test_wait_container_log_match_returns_promptly_when_container_exits_unmatche
     assert elapsed < 2.0, f"should return promptly on exit, not poll toward the 60s timeout ({elapsed:.2f}s)"
 
 
+def test_a_line_logged_just_before_a_container_ended_is_not_missed():
+    container = _log_container(b"still waiting\n", b"still waiting\nREADY\n")
+    container.attrs = {"State": {"Status": "exited"}}
+    with _patch() as mock_client:
+        mock_client.return_value.containers.get.return_value = container
+        assert wait_container("web", until="log-match", pattern="READY")["matched_line"] == "READY"
+
+
 def test_wait_container_log_match_requires_pattern():
     with pytest.raises(ToolInputError, match="pattern"):
         wait_container("web", until="log-match")
@@ -714,15 +739,3 @@ def test_wait_container_log_match_requires_pattern():
 def test_wait_container_log_match_rejects_nonpositive_poll_interval():
     with pytest.raises(ToolInputError, match="poll_interval"):
         wait_container("web", until="log-match", pattern="x", poll_interval=0)
-
-
-def test_a_bad_timeout_says_what_is_wrong_on_the_wire(on_the_wire):
-    """`timeout_seconds` is validated unconditionally, before the daemon is touched, so this is a
-    pure caller mistake and the model needs the bound in order to correct it. (`poll_interval` is
-    checked only for the `healthy`/`log-match` modes, which is why this uses the timeout instead.)"""
-    from mcp.server.mcpserver.exceptions import UnexpectedToolError
-
-    with pytest.raises(ToolError) as excinfo:
-        on_the_wire("system_wait", {"kind": "container", "target": "x", "until": "not-running", "timeout_seconds": -1})
-    assert not isinstance(excinfo.value, UnexpectedToolError)
-    assert "timeout_seconds must be >= 0" in str(excinfo.value)

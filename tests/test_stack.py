@@ -460,7 +460,7 @@ def test_a_stack_deploy_with_no_compose_file_says_so_on_the_wire(on_the_wire):
     assert "at least one entry in compose_files" in str(excinfo.value)
 
 
-# ---------- the stack wait (system_wait(kind="stack")) ----------
+# ---------- the stack wait (`wait` of `job`) ----------
 
 
 _TEMPLATE = {"ContainerSpec": {"Image": "alpine:3", "Args": ["sleep", "301"]}, "ForceUpdate": 0, "Runtime": "container"}

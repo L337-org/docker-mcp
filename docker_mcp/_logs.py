@@ -101,6 +101,26 @@ def shortened(text: str, most: int) -> str:
     return text if more <= 0 else f"{text[:most]}... ({more} more characters)"
 
 
+def last_lines(lines: list[str], most: int, chars: int) -> list[str]:
+    """The end of a command's output, for an error to carry.
+
+    Args:
+        lines: all of it
+        most: how many lines to give
+        chars: how many characters to give
+
+    Returns:
+        list: as many of the last lines as fit, or the end of the last where that alone does not
+    """
+    kept, room = [], chars
+    for line in reversed(lines[-most:]):
+        if len(line) > room:
+            break
+        kept.insert(0, line)
+        room -= len(line) + 1
+    return kept or [shortened(line, chars) for line in lines[-1:]]
+
+
 def looks_like_an_error(text: str) -> bool:
     """Whether a log line reads like an error.
 

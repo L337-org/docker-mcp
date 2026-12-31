@@ -1,3 +1,4 @@
+import asyncio
 import base64
 import inspect
 import secrets
@@ -423,7 +424,7 @@ def test_the_registered_compose_exec_refuses_a_marker_in_its_command(redactor):
 
     registered = mcp._tool_manager._tools["compose_exec"]
     with pytest.raises(ToolError, match="on its command line"):
-        registered.fn(action="call", service="db", command=["psql", "-p", _marker(redactor)], host="prod")
+        asyncio.run(registered.fn(action="call", service="db", command=["psql", "-p", _marker(redactor)], host="prod"))
 
 
 def test_a_marker_in_a_context_tool_is_refused_for_having_no_host_not_pointed_at_env_or_vars(redactor):

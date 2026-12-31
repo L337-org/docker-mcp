@@ -14,10 +14,10 @@ import sys
 import threading
 import time
 import urllib.parse
-from collections.abc import Collection, Generator, Sequence
+from collections.abc import Generator, Sequence
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any
 
 import docker
 import docker.api.client as docker_api_client
@@ -25,7 +25,6 @@ import requests.exceptions
 from docker.errors import DockerException
 from docker.models.containers import Container
 from docker.transport.sshconn import SSHHTTPAdapter
-from docker.utils import parse_repository_tag
 
 from docker_mcp._env import scrub_unresolved_env
 from docker_mcp._hosts import (
@@ -741,7 +740,7 @@ def system_events(  # noqa: DOC101,DOC103
     care about (e.g. `{"type": "container", "event": "health_status"}`) and a generous
     `timeout_seconds`. This blocks until that one event arrives (or the timeout elapses, returning an
     empty list) instead of re-polling a snapshot on a timer. To wait for a state rather than an event
-    (a container exited or healthy, a service converged), use `system_wait`, which checks the state itself
+    (a container exited or healthy, a service converged), use `job_wait`, which checks the state itself
     and so also sees one reached before the call.
 
     Args:
@@ -776,228 +775,6 @@ def system_events(  # noqa: DOC101,DOC103
         timer.cancel()
         close_stream_quietly(stream)
     return collected
-
-
-# --- system_wait: one wait for everything worth waiting for ---------------------------------------
-#
-# Each kind is answered by a helper in the module of the domain it belongs to, imported when called:
-# those modules import `_get_client` from here, so importing them at the top would be circular. `WaitKind`
-# and `WaitUntil` spell out what `_WAIT_KINDS` holds, since a type cannot be built from it; a test keeps them
-# equal. The domain beside each kind is for `enabled_wait_kinds`.
-WaitKind = Literal["container", "service", "node", "stack", "compose", "registry_tag"]
-WaitUntil = Literal[
-    "not-running",
-    "next-exit",
-    "removed",
-    "healthy",
-    "log-match",
-    "running",
-    "update-converged",
-    "ready",
-    "down",
-    "disconnected",
-    "unknown",
-    "converged",
-    "exited",
-    "present",
-]
-_WAIT_KINDS: dict[str, tuple[str, tuple[str, ...]]] = {
-    "container": ("containers", ("not-running", "next-exit", "removed", "healthy", "log-match")),
-    "service": ("services", ("running", "update-converged")),
-    "node": ("nodes", ("ready", "down", "disconnected", "unknown")),
-    "stack": ("stack", ("converged", "removed")),
-    "compose": ("compose", ("running", "healthy", "exited")),
-    "registry_tag": ("registry", ("present",)),
-}
-
-
-def enabled_wait_kinds(disabled: Collection[str]) -> dict[str, tuple[str, ...]]:
-    """The waits to offer when some domains are disabled.
-
-    A tool that offers these waits offers only these, so a disabled domain's are absent rather than refused.
-
-    Args:
-        disabled: the disabled domains
-
-    Returns:
-        dict: each kind whose domain is enabled, and the conditions it can wait for
-    """
-    return {kind: untils for kind, (domain, untils) in _WAIT_KINDS.items() if domain not in disabled}
-
-
-# The registry is polled over HTTPS and may rate-limit; everything else is a local daemon read.
-_WAIT_DEFAULT_POLL = {"registry_tag": 5.0}
-# A socket timeout ends up in a `timeval`, whose seconds are a 32-bit `long` on Windows (Winsock), so this is
-# the largest wait every platform can pass to the daemon: about 68 years.
-_MAX_WAIT_SECONDS = 2**31 - 1
-# What each kind's helper names its target, so the result can carry it once as `target`.
-_WAIT_TARGET_KEYS = frozenset({"container", "service", "node", "stack", "project", "repository", "tag"})
-
-
-def _wait_registry_target(target: str) -> tuple[str, str]:
-    """Split a registry_tag wait's target into repository and tag.
-
-    Args:
-        target: "repository:tag", e.g. "ghcr.io/org/app:1.2" or "localhost:5000/app:dev"
-
-    Returns:
-        tuple: the repository and the tag
-
-    Raises:
-        ToolInputError: the target names a digest or no tag
-    """
-    repository, tag = parse_repository_tag(target)
-    if "@" in target or not tag:
-        raise ToolInputError(
-            f"system_wait(kind='registry_tag') needs target as 'repository:tag', got {target!r}: "
-            "a digest is already immutable, so there is nothing to wait for, and with no tag there is "
-            "nothing to look for"
-        )
-    return repository, tag
-
-
-def _wait_check_options(kind: str, until: str, given: dict[str, bool]) -> None:
-    """Refuse an `until` or a kind-specific option that does not belong to `kind`.
-
-    Args:
-        kind: the kind asked for
-        until: the condition asked for
-        given: which kind-specific options the caller set, by name
-
-    Raises:
-        ToolInputError: `kind` is not one of the kinds, `until` is not one of its conditions, or an option
-            given belongs to another kind or condition
-    """
-    if kind not in _WAIT_KINDS:
-        raise ToolInputError(f"system_wait cannot wait on kind={kind!r}; kinds: {list(_WAIT_KINDS)}")
-    untils = _WAIT_KINDS[kind][1]
-    if until not in untils:
-        raise ToolInputError(f"system_wait(kind={kind!r}) waits until one of {list(untils)}, not {until!r}")
-    belongs = {
-        "pattern": kind == "container" and until == "log-match",
-        "regex": kind == "container" and until == "log-match",
-        "replicas": kind == "service" and until == "running",
-        "services": kind == "compose",
-        "username": kind == "registry_tag",
-        "password": kind == "registry_tag",
-        "limit": kind == "registry_tag",
-        # registry_tag talks HTTPS to the registry; no daemon is involved, so a host would mean nothing.
-        "host": kind != "registry_tag",
-    }
-    stray = [option for option, set_ in given.items() if set_ and not belongs[option]]
-    if stray:
-        raise ToolInputError(f"system_wait(kind={kind!r}, until={until!r}) does not take {stray}")
-
-
-def system_wait(  # noqa: DOC101,DOC103,DOC501,DOC503
-    kind: WaitKind,
-    target: str,
-    until: WaitUntil,
-    timeout_seconds: float = 600.0,
-    poll_interval: float | None = None,
-    replicas: int | None = None,
-    pattern: str | None = None,
-    regex: bool = False,
-    services: list[str] | None = None,
-    username: str | None = None,
-    password: str | None = None,
-    limit: int = 1000,
-    host: str | None = None,
-) -> dict:
-    """
-    Wait until a container/compose project exits or is healthy, a service/stack converges, a node/registry tag is ready.
-
-    The one wait tool: action tools return once their work is started (bar `container_exec` and a
-    `container_run` told to wait), and this waits for the result. For
-    a status read without waiting use `container_inspect`, `service_ps` or `compose_ps`; to follow changes
-    as they happen, `system_events`. Never raises on timeout. `met: false` without `timed_out` means the
-    condition can no longer be met (the target stopped, has nothing to wait for, or is gone): `detail`
-    says why.
-
-    `kind`: `target` - `until` values:
-    - container: id or name - not-running (exit code in `detail.status_code`), next-exit, removed,
-      healthy (no HEALTHCHECK: not met), log-match (finds `pattern` in recent logs)
-    - service: swarm manager only; id or name - running (all desired tasks, or `replicas`), update-converged
-    - node: swarm manager only; id or hostname - ready, down, disconnected, unknown
-    - stack: swarm manager only; stack name - converged (every service's tasks running, updates finished), removed
-    - compose: project name from `compose_list` - running, healthy (no HEALTHCHECK: running is enough;
-      a job others wait on may have exited 0), exited (exit codes in `detail`); `services` narrows it
-    - registry_tag: "repository:tag" - present (polls the registry over HTTPS every 5 s by default; no
-      daemon, no `host`)
-
-    Args:
-        poll_interval: Seconds between checks (default 2, unless the kind says otherwise), capped by the time left
-        pattern: log-match: a plain substring, or with `regex=True` a regular expression (trusted patterns
-            only: a hostile one run over attacker-influenced logs can exhaust CPU)
-        username: registry_tag: overrides DOCKER_MCP_SERVER_REGISTRY_USERNAME
-        password: registry_tag: overrides DOCKER_MCP_SERVER_REGISTRY_PASSWORD
-        limit: registry_tag: most tags read per poll; a tag beyond it is never found
-
-    Returns:
-        dict: {"kind", "target", "until", "met", "timed_out", "waited_seconds", "detail"}
-    """
-    _wait_check_options(
-        kind,
-        until,
-        {
-            "pattern": pattern is not None,
-            "regex": regex,
-            "replicas": replicas is not None,
-            "services": bool(services),
-            "username": username is not None,
-            "password": password is not None,
-            "limit": limit != 1000,
-            "host": host is not None,
-        },
-    )
-    if until == "log-match" and not pattern:
-        raise ToolInputError("system_wait(until='log-match') needs `pattern`")
-    # There is no ceiling on how long a caller may wait, but the container stop conditions hand the timeout
-    # to a socket, and a NaN deadline never passes. _MAX_WAIT_SECONDS is the most every supported
-    # platform's socket timeout can hold; past it the stop conditions fail with a builtin OverflowError.
-    for label, value in (("timeout_seconds", timeout_seconds), ("poll_interval", poll_interval)):
-        if value is not None and not (math.isfinite(value) and value <= _MAX_WAIT_SECONDS):
-            raise ToolInputError(
-                f"system_wait {label} must be a finite number of seconds, at most {_MAX_WAIT_SECONDS}; got {value!r}."
-            )
-    interval = poll_interval if poll_interval is not None else _WAIT_DEFAULT_POLL.get(kind, 2.0)
-    if kind == "container":
-        from docker_mcp.backend.containers import _wait_container
-
-        result = _wait_container(target, until, timeout_seconds, interval, pattern=pattern, regex=regex, host=host)
-    elif kind == "service":
-        from docker_mcp.backend.services import _wait_service
-
-        result = _wait_service(target, until, timeout_seconds, interval, replicas=replicas, host=host)
-    elif kind == "node":
-        from docker_mcp.backend.nodes import _wait_node
-
-        result = _wait_node(target, until, timeout_seconds, interval, host=host)
-    elif kind == "stack":
-        from docker_mcp.backend.stack import _wait_stack
-
-        result = _wait_stack(target, until, timeout_seconds, interval, host=host)
-    elif kind == "compose":
-        from docker_mcp.backend.compose import _wait_compose
-
-        result = _wait_compose(target, until, timeout_seconds, interval, services=services, host=host)
-    else:  # "registry_tag"
-        from docker_mcp.backend.registry import _wait_registry_tag
-
-        repository, tag = _wait_registry_target(target)
-        result = _wait_registry_tag(
-            repository, tag, timeout_seconds, interval, username=username, password=password, limit=limit
-        )
-    shared = {"until", "met", "timed_out", "waited_seconds"}
-    return {
-        "kind": kind,
-        "target": target,
-        "until": until,
-        "met": result["met"],
-        "timed_out": result["timed_out"],
-        "waited_seconds": result["waited_seconds"],
-        "detail": {k: v for k, v in result.items() if k not in shared and k not in _WAIT_TARGET_KEYS},
-    }
 
 
 def system_close(host: str | None = None) -> bool:  # noqa: DOC101,DOC103

@@ -2,12 +2,13 @@
 
 # library of mcp tools relating to swarm node management
 
+import threading
 import time
 from typing import Literal, TypedDict
 
 from pydantic import ConfigDict, with_config
 
-from docker_mcp.backend._utils import drop_none
+from docker_mcp.backend._utils import drop_none, pause
 from docker_mcp.backend.system import _get_client
 from docker_mcp.exceptions import ToolInputError
 
@@ -165,18 +166,20 @@ def _wait_node(
     timeout_seconds: float,
     poll_interval: float,
     host: str | None = None,
+    stop: threading.Event | None = None,
 ) -> dict:
-    """Wait for a swarm node's `Status.State`; `system_wait(kind="node")` is the tool that calls this.
+    """Wait for a swarm node's `Status.State`.
 
     Never raises on timeout. Does not track where tasks run: whether a drained node's work has moved
     off is a question for the services' tasks.
 
     Args:
         id_or_name: the node to wait on
-        until: the `Status.State` to wait for: "ready", "down", "disconnected" or "unknown"
+        until: the `Status.State` to wait for: "ready" or "down"
         timeout_seconds: seconds to wait before returning with timed_out=true
         poll_interval: seconds between re-inspections, capped by the time left
         host: the host label to target, or None for the default
+        stop: set to end the wait early
 
     Returns:
         dict: {"node", "until", "met", "timed_out", "state", "availability", "waited_seconds"}
@@ -203,4 +206,4 @@ def _wait_node(
                 id_or_name, until, met=False, start=start, timed_out=True, state=state, availability=availability
             )
         # Bound the sleep by the time left so a large poll_interval can't block past the timeout.
-        time.sleep(min(poll_interval, remaining))
+        pause(min(poll_interval, remaining), stop)

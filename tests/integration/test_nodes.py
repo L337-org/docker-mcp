@@ -5,16 +5,16 @@
 import pytest
 
 from docker_mcp.backend.nodes import node_inspect, node_list, node_update
-from docker_mcp.backend.system import system_wait
+from docker_mcp.backend.waits import wait_until
 
 pytestmark = pytest.mark.usefixtures("skip_if_no_swarm")
 
 
-def test_system_wait_node_ready_on_local_manager_real():
+def test_waiting_for_node_ready_on_local_manager_real():
     local_node_id = node_list()[0]["ID"]
-    result = system_wait(kind="node", target=local_node_id, until="ready", timeout_seconds=10)
-    assert result["met"] is True
-    assert result["detail"]["state"] == "ready"
+    result = wait_until("node", local_node_id, "ready", 10)
+    assert result.met is True
+    assert result.found["state"] == "ready"
 
 
 def test_node_update_changes_a_label_and_leaves_the_rest_of_the_spec_alone():

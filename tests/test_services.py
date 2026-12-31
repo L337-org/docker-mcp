@@ -18,9 +18,9 @@ from docker_mcp.backend.services import (
 from docker_mcp.exceptions import CapabilityError, RemoteFailureError, ToolInputError
 
 
-def wait_service(id_or_name, until="running", replicas=None, timeout_seconds=600.0, poll_interval=2.0):
-    """The service helper with the defaults `system_wait` supplies, so these cases read as they did."""
-    return _wait_service(id_or_name, until, timeout_seconds, poll_interval, replicas=replicas)
+def wait_service(id_or_name, timeout_seconds=600.0, poll_interval=2.0):
+    """The service helper with defaults, so that a case says only what it is about."""
+    return _wait_service(id_or_name, timeout_seconds, poll_interval)
 
 
 def _task_api(*, tty: bool = False, chunks=(b"line1\n", b"line2\n")):
@@ -496,14 +496,14 @@ def _task_service(mode_spec, tasks, update_status=None):
     return s
 
 
-def test_wait_service_running_already_converged_returns_immediately():
+def test_wait_service_already_converged_returns_immediately():
     svc = _task_service(
         {"Replicated": {"Replicas": 2}},
         [{"ID": "t1", "Status": {"State": "running"}}, {"ID": "t2", "Status": {"State": "running"}}],
     )
     with _patch() as mock_client, patch("docker_mcp.backend.services.time.sleep") as sleep:
         mock_client.return_value.services.get.return_value = svc
-        result = wait_service("web", until="running", timeout_seconds=5)
+        result = wait_service("web", timeout_seconds=5)
     assert result["met"] is True
     assert result["timed_out"] is False
     assert result["running_tasks"] == 2
@@ -511,42 +511,33 @@ def test_wait_service_running_already_converged_returns_immediately():
     sleep.assert_not_called()
 
 
-def test_wait_service_running_waits_for_a_global_service_to_have_tasks():
+def test_wait_service_waits_for_a_global_service_to_have_tasks():
     # Just after creation a global service has no tasks, so its desired count is 0 and 0 >= 0 would be met.
     none_yet = _task_service({"Global": {}}, [])
     started = _task_service({"Global": {}}, [_gtask("n1", "running", "running")])
     with _patch() as mock_client, patch("docker_mcp.backend.services.time.sleep") as sleep:
         mock_client.return_value.services.get.side_effect = [none_yet, started]
-        result = wait_service("agent", until="running", timeout_seconds=10, poll_interval=0.01)
+        result = wait_service("agent", timeout_seconds=10, poll_interval=0.01)
     assert (result["met"], result["running_tasks"], result["desired_tasks"]) == (True, 1, 1)
     sleep.assert_called_once()
 
 
-def test_wait_service_running_with_no_global_task_times_out_unmet():
+def test_wait_service_with_no_global_task_times_out_unmet():
     with _patch() as mock_client, patch("docker_mcp.backend.services.time.sleep"):
         mock_client.return_value.services.get.return_value = _task_service({"Global": {}}, [])
-        result = wait_service("agent", until="running", timeout_seconds=0)
+        result = wait_service("agent", timeout_seconds=0)
     assert (result["met"], result["timed_out"]) == (False, True)
 
 
-def test_wait_service_running_replicas_overrides_the_hold_on_a_global_service():
-    # The caller named the count, so a global service with no tasks yet is judged against it, not held.
-    with _patch() as mock_client, patch("docker_mcp.backend.services.time.sleep") as sleep:
-        mock_client.return_value.services.get.return_value = _task_service({"Global": {}}, [])
-        result = wait_service("agent", until="running", replicas=0, timeout_seconds=5)
-    assert (result["met"], result["desired_tasks"]) == (True, 0)
-    sleep.assert_not_called()
-
-
-def test_wait_service_running_a_replicated_service_scaled_to_zero_is_met():
+def test_wait_service_a_replicated_service_scaled_to_zero_is_met():
     with _patch() as mock_client, patch("docker_mcp.backend.services.time.sleep") as sleep:
         mock_client.return_value.services.get.return_value = _task_service({"Replicated": {"Replicas": 0}}, [])
-        result = wait_service("web", until="running", timeout_seconds=5)
+        result = wait_service("web", timeout_seconds=5)
     assert result["met"] is True
     sleep.assert_not_called()
 
 
-def test_wait_service_running_polls_through_scale_up():
+def test_wait_service_polls_through_scale_up():
     early = _task_service({"Replicated": {"Replicas": 3}}, [{"ID": "t1", "Status": {"State": "running"}}])
     converged = _task_service(
         {"Replicated": {"Replicas": 3}},
@@ -554,29 +545,17 @@ def test_wait_service_running_polls_through_scale_up():
     )
     with _patch() as mock_client, patch("docker_mcp.backend.services.time.sleep") as sleep:
         mock_client.return_value.services.get.side_effect = [early, converged]
-        result = wait_service("web", until="running", timeout_seconds=10, poll_interval=0.01)
+        result = wait_service("web", timeout_seconds=10, poll_interval=0.01)
     assert result["met"] is True
     assert result["running_tasks"] == 3
     sleep.assert_called_once()
 
 
-def test_wait_service_running_replicas_override():
-    svc = _task_service(
-        {"Replicated": {"Replicas": 1}},  # daemon spec not yet reflecting a same-turn scale
-        [{"ID": "t1", "Status": {"State": "running"}}] * 3,
-    )
-    with _patch() as mock_client:
-        mock_client.return_value.services.get.return_value = svc
-        result = wait_service("web", until="running", replicas=3, timeout_seconds=5)
-    assert result["met"] is True
-    assert result["desired_tasks"] == 3
-
-
-def test_wait_service_running_times_out():
+def test_wait_service_times_out():
     svc = _task_service({"Replicated": {"Replicas": 3}}, [{"ID": "t1", "Status": {"State": "running"}}])
     with _patch() as mock_client:
         mock_client.return_value.services.get.return_value = svc
-        result = wait_service("web", until="running", timeout_seconds=0.0)
+        result = wait_service("web", timeout_seconds=0.0)
     assert result["met"] is False
     assert result["timed_out"] is True
 
@@ -591,17 +570,17 @@ def test_wait_service_surfaces_failed_tasks():
     )
     with _patch() as mock_client:
         mock_client.return_value.services.get.return_value = svc
-        result = wait_service("web", until="running", timeout_seconds=0.0)
+        result = wait_service("web", timeout_seconds=0.0)
     assert result["failed_tasks"] == [
         {"id": "t2", "node_id": "n1", "state": "rejected", "err": "no suitable node", "message": None}
     ]
 
 
-def test_wait_service_update_converged_with_no_update_status_is_met_once_every_task_is_current():
+def test_wait_service_with_no_update_status_is_met_once_every_task_is_current():
     svc = _task_service({"Replicated": {"Replicas": 1}}, [{"ID": "t1", "Status": {"State": "running"}}])
     with _patch() as mock_client, patch("docker_mcp.backend.services.time.sleep") as sleep:
         mock_client.return_value.services.get.return_value = svc
-        result = wait_service("web", until="update-converged", timeout_seconds=5)
+        result = wait_service("web", timeout_seconds=5)
     assert (result["met"], result["timed_out"], result["update_state"]) == (True, False, None)
     sleep.assert_not_called()
 
@@ -621,23 +600,22 @@ def _running(spec, task_id="t"):
     return {"ID": task_id, "Spec": spec, "Status": {"State": "running"}}
 
 
-@pytest.mark.parametrize("until", ["running", "update-converged"])
-def test_wait_service_does_not_count_old_tasks_straight_after_an_update(until):
+def test_wait_service_does_not_count_old_tasks_straight_after_an_update():
     """Swarm clears UpdateStatus on an update and sets `updating` later; meanwhile the old tasks still run."""
     just_updated = _updated_service([_running(_OLD, "a"), _running(_OLD, "b")])
     rolled_out = _updated_service([_running(_NEW, "c"), _running(_NEW, "d")], {"State": "completed"})
     with _patch() as mock_client, patch("docker_mcp.backend.services.time.sleep") as sleep:
         mock_client.return_value.services.get.side_effect = [just_updated, rolled_out]
-        result = wait_service("web", until=until, timeout_seconds=10, poll_interval=0.01)
+        result = wait_service("web", timeout_seconds=10, poll_interval=0.01)
     assert result["met"] is True
     sleep.assert_called_once()  # the first read, all old tasks, was not taken as converged
 
 
-def test_wait_service_running_mid_update_counts_only_the_new_tasks():
+def test_wait_service_mid_update_counts_only_the_new_tasks():
     mid = _updated_service([_running(_NEW, "c"), _running(_OLD, "b")], {"State": "updating"})
     with _patch() as mock_client:
         mock_client.return_value.services.get.return_value = mid
-        result = wait_service("web", until="running", timeout_seconds=0)
+        result = wait_service("web", timeout_seconds=0)
     assert (result["met"], result["timed_out"], result["running_tasks"]) == (False, True, 2)
 
 
@@ -655,7 +633,7 @@ def test_summary_counts_a_global_services_nodes_on_the_current_spec():
     assert (summary["running_tasks"], summary["current_tasks"], summary["desired_tasks"]) == (2, 1, 2)
 
 
-def test_wait_service_update_converged_polls_through_updating():
+def test_wait_service_polls_through_updating():
     updating = _task_service(
         {"Replicated": {"Replicas": 1}},
         [{"ID": "t1", "Status": {"State": "running"}}],
@@ -668,24 +646,24 @@ def test_wait_service_update_converged_polls_through_updating():
     )
     with _patch() as mock_client, patch("docker_mcp.backend.services.time.sleep") as sleep:
         mock_client.return_value.services.get.side_effect = [updating, completed]
-        result = wait_service("web", until="update-converged", timeout_seconds=10, poll_interval=0.01)
+        result = wait_service("web", timeout_seconds=10, poll_interval=0.01)
     assert result["met"] is True
     assert result["update_state"] == "completed"
     sleep.assert_called_once()
 
 
 @pytest.mark.parametrize("state", ["paused", "rollback_paused"])
-def test_wait_service_update_converged_gives_up_at_once_on_a_paused_update(state):
+def test_wait_service_gives_up_at_once_on_a_paused_update(state):
     # A paused update stays paused until someone acts, so polling to the timeout only delays the answer.
     svc = _task_service({"Replicated": {"Replicas": 1}}, [], update_status={"State": state})
     with _patch() as mock_client, patch("docker_mcp.backend.services.time.sleep") as sleep:
         mock_client.return_value.services.get.return_value = svc
-        result = wait_service("web", until="update-converged", timeout_seconds=1)
+        result = wait_service("web", timeout_seconds=1)
     assert (result["met"], result["timed_out"], result["update_state"]) == (False, False, state)
     sleep.assert_not_called()
 
 
-def test_wait_service_update_converged_rollback_completed_is_terminal():
+def test_wait_service_rollback_completed_is_terminal():
     svc = _task_service(
         {"Replicated": {"Replicas": 1}},
         [{"ID": "t1", "Status": {"State": "running"}}],
@@ -693,8 +671,15 @@ def test_wait_service_update_converged_rollback_completed_is_terminal():
     )
     with _patch() as mock_client:
         mock_client.return_value.services.get.return_value = svc
-        result = wait_service("web", until="update-converged", timeout_seconds=5)
+        result = wait_service("web", timeout_seconds=5)
     assert result["met"] is True
+
+
+def test_wait_service_a_finished_update_is_not_enough_while_a_task_is_missing():
+    svc = _task_service({"Replicated": {"Replicas": 1}}, [], update_status={"State": "completed"})
+    with _patch() as mock_client:
+        mock_client.return_value.services.get.return_value = svc
+        assert wait_service("web", timeout_seconds=0)["met"] is False
 
 
 def test_wait_service_rejects_negative_timeout():
@@ -705,22 +690,6 @@ def test_wait_service_rejects_negative_timeout():
 def test_wait_service_rejects_nonpositive_poll_interval():
     with pytest.raises(ToolInputError, match="poll_interval"):
         wait_service("web", poll_interval=0)
-
-
-def test_wait_service_rejects_negative_replicas():
-    # A negative override must not make `running_tasks >= desired` trivially true.
-    with pytest.raises(ToolInputError, match="replicas"):
-        wait_service("web", replicas=-1)
-
-
-def test_wait_service_accepts_zero_replicas():
-    # 0 is a legitimate scale target (pausing a service) and must not be rejected.
-    svc = _task_service({"Replicated": {"Replicas": 0}}, [])
-    with _patch() as mock_client:
-        mock_client.return_value.services.get.return_value = svc
-        result = wait_service("web", replicas=0, timeout_seconds=5)
-    assert result["met"] is True
-    assert result["desired_tasks"] == 0
 
 
 def test_service_ps_without_a_service_asks_the_daemon_for_every_task():

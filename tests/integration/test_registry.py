@@ -14,7 +14,7 @@ from docker_mcp.backend.registry import (
     registry_manifest,
     registry_tags,
 )
-from docker_mcp.backend.system import system_wait
+from docker_mcp.backend.waits import wait_until
 from docker_mcp.exceptions import RemoteFailureError
 
 
@@ -67,14 +67,12 @@ def test_registry_list_tags_alpine_public():
     assert len(result["tags"]) <= 20
 
 
-def test_system_wait_registry_tag_already_present_real():
+def test_waiting_for_registry_tag_already_present_real():
     # A true "wait for a not-yet-published tag" test isn't practical here (nothing can publish
     # mid-test) — this covers the immediate-match fast path against a known-stable public tag.
-    result = _call_or_skip(
-        system_wait, kind="registry_tag", target="alpine:latest", until="present", timeout_seconds=15
-    )
-    assert result["met"] is True
-    assert result["timed_out"] is False
+    result = _call_or_skip(wait_until, "image", "alpine:latest", "present", 15)
+    assert result.met is True
+    assert result.timed_out is False
 
 
 def test_registry_inspect_manifest_alpine_latest():

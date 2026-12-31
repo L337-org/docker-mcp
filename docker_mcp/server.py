@@ -20,6 +20,7 @@ from docker_mcp._call import Route
 from docker_mcp._env import env_flag, read_env
 from docker_mcp._operations import OPERATIONS, Effect, changes_host
 from docker_mcp._output import as_error, published
+from docker_mcp._tasks import Tasks
 from docker_mcp.backend._utils import package_version
 from docker_mcp.exceptions import ToolInputError
 from docker_mcp.redaction import settings as redaction_settings
@@ -61,7 +62,7 @@ class StrictArguments(Extension):
         return await call_next(ctx)
 
 
-mcp = MCPServer("docker-mcp-server", version=package_version(), extensions=[StrictArguments()])
+mcp = MCPServer("docker-mcp-server", version=package_version(), extensions=[StrictArguments(), Tasks()])
 
 
 # Read-only env switches, evaluated once at import (registration time):
@@ -94,14 +95,14 @@ def _parse_domains(value: str | None) -> frozenset[str]:
 # user who never touches swarm can drop the whole swarm/services/nodes/configs/secrets surface from the
 # tool list the client has to reason about. This filters *registration*, not classification.
 #
-# `system` and `containers` cannot be disabled. `system` holds what an agent needs to orient itself and
-# recover, and the one wait tool every other domain's waits go through. `containers` is what a Docker
+# `system`, `jobs` and `containers` cannot be disabled. `system` holds what an agent needs to orient itself
+# and recover, and `jobs` is how it gets the outcome of whatever takes long. `containers` is what a Docker
 # server is for, and the compose, stack and service tools hand back containers that only its tools can
 # wait on, read or remove. Disabling it never stopped the agent running code either: compose, stack,
 # service_create and image_build all do. The switch that does stop that, and registry logins, is
 # DOCKER_MCP_SERVER_READONLY. Naming either is not silently accepted: disable_switch_warnings() reports it
 # wherever that function's warnings go.
-ALWAYS_ON_DOMAINS: frozenset[str] = frozenset({"system", "containers"})
+ALWAYS_ON_DOMAINS: frozenset[str] = frozenset({"system", "containers", "jobs"})
 _REQUESTED_DISABLED_DOMAINS = _parse_domains(read_env("DOCKER_MCP_SERVER_DISABLE"))
 # What the switch asked for and was refused; disable_switch_warnings() reports it.
 IGNORED_DISABLED_DOMAINS: frozenset[str] = _REQUESTED_DISABLED_DOMAINS & ALWAYS_ON_DOMAINS
@@ -190,8 +191,9 @@ def _domain_enabled(domain: str, disabled: frozenset[str]) -> bool:
 # A domain's line is emitted only when that domain has a *registered* tool, so DOCKER_MCP_SERVER_DISABLE
 # and the read-only switches never leave the router advertising a domain the client can't actually call.
 _DOMAIN_BLURBS: dict[str, str] = {
-    "containers": "what is running, logs, files, resource use, why one fails; run, change and remove them",
-    "files": "saved archives: list, read, expand, keep",
+    "containers": "what is running, logs, files, resource use, why one fails; run, change, remove",
+    "files": "saved archives, logs: read, expand",
+    "jobs": "wait (healthy/exited/converged), cancel",
     "images": "pull/push/build/tag/save/load/import, prune",
     "networks": "connect/disconnect",
     "volumes": "create/remove",
@@ -207,7 +209,7 @@ _DOMAIN_BLURBS: dict[str, str] = {
     "context": "docker CLI contexts; CLI-backed",
     "registry": "tags/manifests over HTTPS; no daemon needed",
     "plugins": "install (dry run shows privileges), upgrade",
-    "system": "wait (healthy/exited/converged), info, df (disk usage), events, login",
+    "system": "info, df (disk usage), events, login",
 }
 
 # The parameters that mean the same on every tool with actions, explained here once rather than on each.
@@ -417,7 +419,8 @@ def _annotations_for(tool: Tool) -> ToolAnnotations:
     return ToolAnnotations(
         title=tool.title,
         read_only_hint=tool.effect is Effect.READ_ONLY,
-        destructive_hint=tool.effect is Effect.DESTRUCTIVE,
+        # The protocol has false mean "only additive updates", and stopping something is not one.
+        destructive_hint=tool.effect is not Effect.READ_ONLY,
     )
 
 
@@ -562,10 +565,10 @@ def _advertise(tool: Tool, domain: str) -> Any:
     Returns:
         Any: the SDK's metadata for it, which holds the model of its arguments
     """
-    route = Route(tool, command_line=domain in _CLI_DOMAINS)
+    route = Route(tool, command_line=domain in _CLI_DOMAINS, keeps_logs=_domain_enabled("files", DISABLED_DOMAINS))
 
-    def call(**arguments: Any) -> Any:
-        return route(**arguments)
+    async def call(**arguments: Any) -> Any:
+        return await route.call(**arguments)
 
     call.__name__ = tool.name
     # What the SDK builds the input and output schemas from.

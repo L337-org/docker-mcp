@@ -13,7 +13,7 @@ import uuid
 import pytest
 
 from docker_mcp.backend.services import service_create, service_logs, service_ps, service_remove
-from docker_mcp.backend.system import system_wait
+from docker_mcp.backend.waits import wait_until
 
 pytestmark = pytest.mark.usefixtures("skip_if_no_swarm")
 
@@ -43,7 +43,7 @@ def running_service():
 
 
 def test_service_ps_without_a_service_sees_every_task_and_agrees_with_the_per_service_view(running_service):
-    system_wait(kind="service", target=running_service, until="running", timeout_seconds=30, poll_interval=1.0)
+    wait_until("service", running_service, "converged", 30)
     per_service = service_ps(running_service)
     assert per_service
 
@@ -63,7 +63,7 @@ def test_service_ps_finds_one_task_by_id_prefix_full_name_and_slot_name(running_
     tasks. If the daemon changes any of this, the description
     is wrong and this fails rather than it quietly becoming so.
     """
-    system_wait(kind="service", target=running_service, until="running", timeout_seconds=30, poll_interval=1.0)
+    wait_until("service", running_service, "converged", 30)
     task = service_ps(running_service, verbose=True)[0]
 
     assert [t["id"] for t in service_ps(filters={"id": task["ID"]})] == [task["ID"]]
@@ -75,7 +75,7 @@ def test_service_ps_finds_one_task_by_id_prefix_full_name_and_slot_name(running_
 
 
 def test_service_ps_summary_row_agrees_with_the_full_task_document(running_service):
-    system_wait(kind="service", target=running_service, until="running", timeout_seconds=30, poll_interval=1.0)
+    wait_until("service", running_service, "converged", 30)
     (full,) = service_ps(running_service, filters={"desired-state": "running"}, verbose=True)
     (row,) = service_ps(running_service, filters={"desired-state": "running"})
     assert row["id"] == full["ID"]
@@ -98,7 +98,7 @@ def test_service_logs_reads_a_real_task_through_the_hand_built_route(running_ser
     the task, so the code path is identical - what a multi-node cluster would add is coverage of the
     Engine's own forwarding, not of anything here.
     """
-    system_wait(kind="service", target=running_service, until="running", timeout_seconds=120)
+    wait_until("service", running_service, "converged", 120)
     tasks = service_ps(running_service)
     assert tasks, "expected the service to have produced a task"
 

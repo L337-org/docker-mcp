@@ -120,7 +120,7 @@ def test_compose_up_passes_global_flags_and_subcommand_flags():
     assert "--build" in args
     assert "--pull" in args and args[args.index("--pull") + 1] == "always"
     assert "--remove-orphans" in args
-    # Never blocks: waiting for the project is system_wait(kind="compose").
+    # Never blocks: waiting for the project is job_wait.
     assert "--wait" not in args
     # Services tacked on at the end
     assert args[-2:] == ["web", "db"]
@@ -496,7 +496,7 @@ def test_compose_port_raises_on_failure():
             compose_port("web", 80)
 
 
-# ---------- the compose wait (system_wait(kind="compose")) ----------
+# ---------- the compose wait (`wait` of `job`) ----------
 
 
 def _compose_container(name, service, status, health=None, exit_code=0, oneoff=False, depends_on=None):
@@ -548,13 +548,12 @@ def test_compose_wait_running_is_met_once_every_container_runs():
     assert sleep.call_count == 1
 
 
-def test_compose_wait_leaves_out_one_off_containers_and_unasked_services():
+def test_compose_wait_leaves_out_one_off_containers():
     reading = [
         _compose_container("app-web-1", "web", "running"),
         _compose_container("app-web-run-1", "web", "exited", oneoff=True),
-        _compose_container("app-db-1", "db", "exited"),
     ]
-    result, _, _ = _compose_wait([reading], "running", services=["web"])
+    result, _, _ = _compose_wait([reading], "running")
     assert result["met"] is True
     assert [c["name"] for c in result["containers"]] == ["app-web-1"]
 
@@ -636,16 +635,6 @@ def test_compose_wait_fails_at_once_on_a_stopped_service_nothing_waits_on_to_com
     ]
     result, _, _ = _compose_wait([reading], "running")
     assert (result["met"], result["timed_out"]) == (False, False)
-
-
-def test_compose_wait_reads_dependencies_from_containers_the_services_filter_leaves_out():
-    reading = [
-        _compose_container("app-migrate-1", "migrate", "exited", exit_code=0),
-        _compose_container("app-web-1", "web", "running", depends_on=_WEB_AFTER_MIGRATE),
-    ]
-    result, _, _ = _compose_wait([reading], "running", services=["migrate"])
-    assert result["met"] is True
-    assert [c["service"] for c in result["containers"]] == ["migrate"]
 
 
 def test_compose_wait_exited_reports_each_exit_code():

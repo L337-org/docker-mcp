@@ -112,7 +112,12 @@ def test_the_server_offers_these_tools_and_no_prompts_or_resources():
     result = subprocess.run(  # noqa: S603 - fixed argv, sys.executable, no shell; trusted test input
         [sys.executable, "-c", code], capture_output=True, text=True, env=_env_with([]), check=True
     )
-    assert result.stdout.splitlines() == ["['container', 'container_write', 'file', 'file_write']", "0", "0", "0"]
+    assert result.stdout.splitlines() == [
+        "['container', 'container_write', 'file', 'file_write', 'job', 'job_write']",
+        "0",
+        "0",
+        "0",
+    ]
 
 
 def test_every_tool_is_registered_by_default():
@@ -128,7 +133,9 @@ def test_registered_tools_carry_annotations_matching_what_they_do():
         assert ann is not None, f"{name} has no ToolAnnotations"
         effect = _tool_registry[name].tool.effect
         assert ann.read_only_hint is (effect is Effect.READ_ONLY), name
-        assert ann.destructive_hint is (effect is Effect.DESTRUCTIVE), name
+        # The protocol has false mean "only additive updates", which is said of no tool that changes things.
+        assert ann.destructive_hint is not ann.read_only_hint, name
+        assert ann.destructive_hint or not name.endswith("_write"), name
 
 
 def test_registered_tools_carry_a_title_distinct_from_their_name():
@@ -190,11 +197,11 @@ def _env_with(assignments: list[str]) -> dict:
     return env
 
 
-def test_system_and_containers_cannot_be_disabled_and_the_instructions_say_something_is_wrong():
-    assert {"system", "containers"} == ALWAYS_ON_DOMAINS
-    env = ["DOCKER_MCP_SERVER_DISABLE=System,Containers,scout"]
+def test_some_domains_cannot_be_disabled_and_the_instructions_say_something_is_wrong():
+    assert {"system", "containers", "jobs"} == ALWAYS_ON_DOMAINS
+    env = ["DOCKER_MCP_SERVER_DISABLE=System,Containers,jobs,scout"]
     names = _registered_names(env)
-    assert _names_by_domain("system", "containers") <= names
+    assert _names_by_domain("system", "containers", "jobs") <= names
     assert not _names_by_domain("scout") & names
     assert "configuration has warnings" in _live_instructions(env)
 
@@ -224,7 +231,7 @@ def test_a_switch_leaves_out_an_action_but_a_read_only_server_the_whole_tool():
         return result.stdout.strip()
 
     assert offered() == "['leave', 'init', 'join_tokens'] True"
-    assert offered("DOCKER_MCP_SERVER_NO_DESTRUCTIVE=1") == "['init', 'join_tokens'] False"
+    assert offered("DOCKER_MCP_SERVER_NO_DESTRUCTIVE=1") == "['init', 'join_tokens'] True"
     # Its join tokens are only read, but are secrets, so they go with the tool.
     assert offered("DOCKER_MCP_SERVER_READONLY=1") == "None None"
 

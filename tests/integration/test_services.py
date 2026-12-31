@@ -11,11 +11,11 @@ from docker_mcp.backend.services import (
     service_remove,
     service_scale,
 )
-from docker_mcp.backend.system import system_wait
+from docker_mcp.backend.waits import wait_until
 
 
 def _wait_running(service):
-    return system_wait(kind="service", target=service, until="running", timeout_seconds=30, poll_interval=1.0)
+    return wait_until("service", service, "converged", 30)
 
 
 pytestmark = pytest.mark.usefixtures("skip_if_no_swarm")
@@ -40,20 +40,20 @@ def running_service():
             pass
 
 
-def test_system_wait_service_running_converges_real(running_service):
+def test_waiting_for_service_running_converges_real(running_service):
     result = _wait_running(running_service)
-    assert result["met"] is True
-    assert result["detail"]["running_tasks"] == 2
-    assert result["detail"]["desired_tasks"] == 2
-    assert result["timed_out"] is False
+    assert result.met is True
+    assert result.found["running_tasks"] == 2
+    assert result.found["desired_tasks"] == 2
+    assert result.timed_out is False
 
 
-def test_system_wait_service_running_converges_after_scale_real(running_service):
+def test_waiting_for_service_running_converges_after_scale_real(running_service):
     _wait_running(running_service)
     service_scale(running_service, 3)
     result = _wait_running(running_service)
-    assert result["met"] is True
-    assert result["detail"]["running_tasks"] == 3
+    assert result.met is True
+    assert result.found["running_tasks"] == 3
 
 
 def test_service_task_summary_reflects_running_service(running_service):

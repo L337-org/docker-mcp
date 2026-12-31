@@ -33,7 +33,7 @@ REDACTOR = Redactor()
 
 # Operations with no `host` argument, each because it reaches no daemon: the CLI context registry on this
 # machine, registries and Docker Hub over HTTPS, and the files this server saved, whose back end redacts them itself
-# for the host each came from.
+# for the host each came from.  What is said of a job was redacted for its host as that was learnt.
 # tests/test_operations.py holds this to the operations that take no `host`, so adding one means deciding here
 # whether its output is daemon data.
 NO_DAEMON_TOOLS = frozenset(
@@ -52,6 +52,8 @@ NO_DAEMON_TOOLS = frozenset(
         "hub_rate_limit",
         "hub_repo_info",
         "hub_tags",
+        "job_cancel",
+        "job_list",
         "registry_image_config",
         "registry_manifest",
         "registry_tags",

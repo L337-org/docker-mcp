@@ -19,7 +19,7 @@ from docker_mcp.server import register  # tool modules: register(Tool(...))
 from docker_mcp.server import prompt  # prompt modules (with domain=...)
 ```
 
-**What a tool does to state** is in `OPERATIONS` (`docker_mcp/_operations.py`): every back-end operation and every action -> `READ_ONLY` / `MUTATING` / `DESTRUCTIVE`. `register` uses it to (a) leave out what the switches turn off and (b) attach `ToolAnnotations`. `DOCKER_MCP_SERVER_READONLY` leaves out a whole tool unless all its actions are read-only, because an action that only reads may sit in a tool that changes things for a reason: a swarm's join tokens are secrets. `DOCKER_MCP_SERVER_NO_DESTRUCTIVE` leaves out the destructive actions of a tool, and the tool only when none is left. The hints are a client's only way to decide without reading the arguments, and there is one set for a tool, so `readOnlyHint` and `destructiveHint` give the most that any action offered does. `title` is what a person asked to allow the tool reads, in clients that show it, so each tool gives its own ("Change containers"); some external directories (e.g. the Claude Connectors Directory) also require one on every tool.
+**What a tool does to state** is in `OPERATIONS` (`docker_mcp/_operations.py`): every back-end operation and every action -> `READ_ONLY` / `MUTATING` / `DESTRUCTIVE`. `register` uses it to (a) leave out what the switches turn off and (b) attach `ToolAnnotations`. `DOCKER_MCP_SERVER_READONLY` leaves out a whole tool unless all its actions are read-only, because an action that only reads may sit in a tool that changes things for a reason: a swarm's join tokens are secrets. `DOCKER_MCP_SERVER_NO_DESTRUCTIVE` leaves out the destructive actions of a tool, and the tool only when none is left. The hints are a client's only way to decide without reading the arguments, and there is one set for a tool, so they give the most that any action offered does.  `destructiveHint` is true for every tool that is not read-only, whatever `OPERATIONS` says, as the protocol has false mean "only additive updates": `cancel` of `job_write` ends work, but destroys nothing that `DOCKER_MCP_SERVER_NO_DESTRUCTIVE` is there to keep. `title` is what a person asked to allow the tool reads, in clients that show it, so each tool gives its own ("Change containers"); some external directories (e.g. the Claude Connectors Directory) also require one on every tool.
 
 **Env-var naming.** All server tunables are namespaced `DOCKER_MCP_SERVER_*` (matching the published package/image name `docker-mcp-server`); the pre-rename `DOCKER_MCP_*` alias spellings were removed in 2.0. Read env vars through `docker_mcp/_env.py` - `read_env("DOCKER_MCP_SERVER_NAME")` or `env_flag(...)`. The helper still supports alias fallbacks (`read_env(canonical, *aliases)` with a one-time stderr deprecation notice) for any future rename; no alias is currently registered. `_env.py` lives at the package root (not under `tools/`) so `server.py` can import it without pulling in `docker_mcp.tools`, which would be a circular import at registration time; `_utils.py` re-exports `env_flag` / `read_env` for tool modules. A new tunable adds a canonical `DOCKER_MCP_SERVER_*` name.
 
@@ -126,30 +126,49 @@ area).  Underscore-prefixed modules (`_cli.py`, `_utils.py`) are helpers the oth
 | `docker_mcp/backend/registry.py` | OCI v2 registries + Docker Hub (with 429 retry policy) | HTTPS via `httpx` (no daemon) |
 | `docker_mcp/backend/docs.py` | Docker's reference documentation pages | HTTPS via `httpx` (no daemon) |
 
-### Waiting
+### Operations that take long
 
-`system_wait` is the one wait tool, and action tools return once their work is started (AGENTS.md), so that no
-call can hang: docker-py's blocking `run` waits for the container with no timeout, and an image that never exits
-would hold the call for good.
+No call is held up for as long as its work may take: some clients give a call up after a minute, and then lose its
+answer.  An action that can take long takes a `Job` (`docker_mcp/_jobs.py`) and runs in a thread of its own.  `Route`
+does the rest, for every tool alike:
 
-There are two exceptions, `container_exec` and `container_run` told to `wait`, and they exist for one use
-case: running something quick and getting the answer straight back. Spread over separate calls, that is too heavy
-for the job: a one-shot command in a fresh container took four (`container_run`, `system_wait`, `container_logs`,
-`container_remove`) where `docker run --rm` takes one, and a skipped last step left a stopped container behind.
+| The client | The outcome comes in the call within | After that |
+|---|---|---|
+| says on this call that it supports the protocol's tasks | `TASK_AFTER_SECONDS` | the call becomes a task (`docker_mcp/_tasks.py`) |
+| does not | `REFERENCE_AFTER_SECONDS` | a reference, with what has been written so far, for `job` to wait for |
 
-Both are kept safe the same way.  They wait 50 seconds at most, less than the minute after which some clients give
-a call up, and one still running then is an ordinary result that says so, with its output so far and the command or
-container left running.  An exit code other than 0 is an error that carries the output.  Neither uses docker-py's
-blocking calls: `run` waits with a timeout of its own (`container_wait`), and `container_exec` reads its stream in a
-thread it waits on for at most `timeout_seconds`.  Any failure after `run` makes a container names it so it can be
-cleaned up.
+- **The outcome is made once**, by the route, so it is the same as a direct answer, a task's or a `wait`'s.  A task's
+  status message has the reference, so either way leads to the other.
+- **`wait` holds a call for `MOST_SECONDS`** without tasks, then says that it is not over, and can be asked again.  With
+  them it is a task itself, and waits for as long as `timeout_seconds` says.
+- **An operation that is a task already is not waited for** by a client that has tasks: `wait` says at once that its
+  outcome comes by itself.  Claude Code tells the model so, but an agent may wait all the same, and each such wait would
+  be one more task.  It is not held until the outcome is there either, since a task is there to leave the agent free.
+  Claude Code shows the model the task's ID and not the reference, so `job` takes either.  With `timeout_seconds` 0 the
+  answer also has what the command has written so far.
+- **A condition that can no longer be met is an error**, saying why, and is found at once: one that has exited will not
+  become healthy.
+- **All of a command's output can be had.**  Where a result leaves any out, for its size, `limit`, `match` or a cut
+  error, the whole log is saved, redacted, and the result has its reference for `file`.  What Docker's connection lost,
+  or went past `MAX_PAYLOAD_BYTES`, cannot be, and `cut` says so.
+- **Jobs are in memory alone.**  A reference says which run of the server gave it, so one from before a restart is
+  answered with "no longer tracked, and may have finished", and not as one that never was.  Nothing is written to disk
+  to say more, since what it said could be out of date.  A task has no such words: the protocol has one error for it.
+- **A job lets go of its reader when it ends**, or each one kept would hold all its command wrote.
+- **On an `ssh://` host few may run at once** (`MOST_OVER_SSH`): each can hold a channel, and sshd allows ten.
+
+Docker cannot stop an exec.  So a command is started with `JOB_VARIABLE` in its environment, which all that it starts
+inherits, and cancelling looks in the container for the processes that have it.  They are signalled in one call: one at
+a time, a shell would go on to its next command when the first had gone.  In an image with no shell there is nothing to
+look with, and the result says that the command is still running.  Neither the process ID Docker gives, which is the
+host's, nor stopping the container, which has work of its own, would do.
+
+docker-py takes a lost connection for the end of a command's output.  `container_exec` therefore asks Docker whether the
+command has ended too, and says that output is missing where it had not.
 
 `run`, `start` and `restart` also look at the container again a second after starting it, unless it has already
 stopped or been restarted, since one that fails usually does so at once and Docker reports the start as a success.
 `kill` with a `signal` does the same, since a container takes a moment to act on one.
-
-A new exception needs the same case: a quick run-and-answer that would otherwise take several calls, with the
-wait bounded in the same way.
 
 ### Results too large for one reply
 

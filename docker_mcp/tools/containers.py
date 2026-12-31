@@ -16,9 +16,10 @@ from docker_mcp import _hosts, _plans
 from docker_mcp._actions import Match, Tool, action, names
 from docker_mcp._failures import ANTICIPATED, explain, reason
 from docker_mcp._fields import Fields, Full, as_spelt, select, summary_fields
+from docker_mcp._jobs import Job
 from docker_mcp._list import Filters, Label, Project, count_by, engine_filters, labels_wanted, several, with_fields
 from docker_mcp._logs import ErrorLine, Logs, errors_marked, last_like_errors, looks_like_an_error, shortened, shown
-from docker_mcp._output import Result, Rows
+from docker_mcp._output import Output, Result, Rows
 from docker_mcp._together import NEVER_TOLERATED, on_host
 from docker_mcp._words import age, moment, readable_size, short_id
 from docker_mcp.backend import containers as backend
@@ -31,6 +32,7 @@ from docker_mcp.exceptions import (
     CapabilityError,
     CommandFailedError,
     DockerMcpError,
+    OperationCancelledError,
     RemoteFailureError,
     StateUnreadError,
     ToolInputError,
@@ -40,6 +42,7 @@ from docker_mcp.objects import containers as model
 from docker_mcp.objects import files as file_model
 from docker_mcp.objects.containers import Container, ContainerEvent, ContainerState, HealthCheck, Usage
 from docker_mcp.objects.files import DestDir, Entry, Expanded, FileText, Saved
+from docker_mcp.redaction.wire import redact_arrival
 from docker_mcp.server import register
 
 _InIt = Annotated[str, Field(description="In the container")]
@@ -541,15 +544,12 @@ register(
 
 # How long after a start to look again at a container that was running: one that fails at once has by then.
 _SETTLE_SECONDS = 1.0
-# The most an action waits for a command.  Some clients give up on a call after a minute, and then lose its answer.
-_MOST_SECONDS = 50
 _STILL_UP = "Started, and still up a second later."
 # How much of what a container logged after a signal is given with the result.
 _SINCE_SIGNAL_LINES = 20
 _NOT_BY_ITSELF = "It is not removed by itself now, so remove it once it has ended"
-# How much of a failed command's output its error carries, from the end.
-_ERROR_LINES = 200
-_ERROR_CHARS = 10_000
+# How much of a command is shown where it is only to be recognised.
+_COMMAND_CHARS = 100
 _PLAN_SHOWN = 100
 _LEFT_SHOWN = 20
 _NOT_SETTINGS = frozenset({"host", "image", "name", "extra_kwargs"})
@@ -580,9 +580,6 @@ _Privileged = Annotated[bool, Field(description="Docker's extended privileges; u
 _Tty = Annotated[bool, Field(description="Give it a terminal, which puts its stderr in stdout")]
 _More = Annotated[
     dict[str, Any] | None, Field(description="Any other argument of docker-py's method, such as `cap_add`")
-]
-_Timeout = Annotated[
-    float, Field(gt=0, le=_MOST_SECONDS, description="How long to wait for the command, which is left running after it")
 ]
 _Grace = Annotated[int | None, Field(ge=0, description="Before it is killed; the container's own setting, or 10")]
 _Ports = Annotated[list[str] | None, Field(description="`8080:80`, `127.0.0.1:8080:80/udp`, or `80` for any free port")]
@@ -620,17 +617,15 @@ class Changed(Result):  # noqa: DOC601,DOC603
     image_id: NotRequired[str]
 
 
-class Ran(Rows):  # noqa: DOC601,DOC603
-    """What a command wrote, when it succeeded or was still running at the time limit."""
+class Ran(Output):  # noqa: DOC601,DOC603
+    """What a command that succeeded wrote."""
 
     name: str
     id: str
     state: Annotated[str, Field(description="The container's")]
-    exit_code: NotRequired[Annotated[int, Field(description="The command's")]]
+    exit_code: Annotated[int, Field(description="The command's")]
     removed: NotRequired[Annotated[bool, Field(description="Present when it was removed afterwards")]]
-    lines: NotRequired[list[str]]
-    still_running: NotRequired[Annotated[str, Field(description="Present when it had not finished, with what to do")]]
-    cut: NotRequired[Annotated[str, Field(description="Present when some output was dropped")]]
+    cut: NotRequired[Annotated[str, Field(description="Which of its output is missing")]]
     warnings: NotRequired[_Warnings]
 
 
@@ -895,7 +890,38 @@ def _warning_with_a_failure(warnings: list[str]) -> Generator[None]:
     except (ToolInputError, RemoteFailureError, StateUnreadError, CommandFailedError) as exc:
         if not warnings:
             raise
-        raise type(exc)(f"{exc} Docker warned as it was made: {' '.join(warnings)}") from exc
+        said = f"{exc} Docker warned as it was made: {' '.join(warnings)}"
+        if isinstance(exc, CommandFailedError):
+            raise CommandFailedError(said, exc.lines) from exc
+        raise type(exc)(said) from exc
+
+
+def _recognisable(command: str | list[str] | None, host: str | None) -> str:
+    text = command if isinstance(command, str) else " ".join(command or [])
+    # Redacted whole, as a credential cut short is not recognised.
+    return shortened(" ".join(redact_arrival(text, host).split()), _COMMAND_CHARS)
+
+
+def _unless_cancelled(job: Job, document: dict[str, Any], host: str | None) -> None:
+    """End an operation that was cancelled while its container was being made, as a pull can take long.
+
+    Args:
+        job: the operation
+        document: the container's document
+        host: the host label it is on, or None for the default
+
+    Raises:
+        OperationCancelledError: it was cancelled
+    """
+    if not job.stopping.is_set():
+        return
+    left = "nothing was started, and the container made for it was removed."
+    try:
+        backend.container_remove(document["Id"], anonymous_volumes=True, host=host)
+    except ANTICIPATED as exc:
+        name = model.summary(document)["name"]
+        left = f"nothing was started, but the container made for it, {name!r}, may still be there: {reason(exc)}"
+    raise OperationCancelledError(left)
 
 
 def _start_new(document: dict[str, Any], host: str | None, *, remove: bool = False) -> dict[str, Any] | None:
@@ -937,94 +963,99 @@ def _start_new(document: dict[str, Any], host: str | None, *, remove: bool = Fal
     raise RemoteFailureError(message) from failure
 
 
-def _failed_output(reading: LogReading | None, unread: str | None) -> str:
-    if reading is None:
-        return f"Its output could not be read: {unread}"
-    lines = shown(reading, False)["lines"]
-    if not lines:
-        return "It wrote nothing."
-    kept, room = [], _ERROR_CHARS
-    for line in reversed(lines[-_ERROR_LINES:]):
-        if len(line) > room:
-            break
-        kept.insert(0, line)
-        room -= len(line) + 1
-    # One line longer than all the room there is.
-    kept = kept or [shortened(lines[-1], _ERROR_CHARS)]
-    which = "Its output" if len(kept) == len(lines) else f"The last {len(kept)} of its {len(lines)} lines of output"
-    return "\n".join([f"{which}:", *kept])
+def _ended(full_id: str, name: str, job: Job, host: str | None) -> bool:
+    """Wait for a container to stop, and stop it if the operation is cancelled.
+
+    Args:
+        full_id: the container's ID
+        name: its name
+        job: the operation it was started for
+        host: the host label it is on, or None for the default
+
+    Returns:
+        bool: whether it was stopped because of that
+    """
+    while True:
+        try:
+            backend.container_wait(full_id, job.stopping, host=host)
+        except OperationCancelledError:
+            try:
+                backend.container_stop(full_id, host=host)
+            except NotFound:
+                return True
+            except ANTICIPATED as exc:
+                job.cannot_stop(f"{name!r} could not be stopped: {reason(exc)}")
+                continue
+            return True
+        return False
 
 
 # DOC503: the bare `raise` is a redaction that failed, which pydoclint cannot name.
 def _to_its_end(  # noqa: DOC503
-    document: dict[str, Any], seconds: float, remove: bool, host: str | None
+    document: dict[str, Any], job: Job, remove: bool, host: str | None
 ) -> Ran:
     """Wait for a container just started, and give what it wrote.
 
     Args:
         document: its document
-        seconds: how long to wait
+        job: the operation it was started for
         remove: remove it once it has stopped and its output has been read
         host: the host label it is on, or None for the default
 
     Returns:
-        Ran: its output, whole or so far
+        Ran: its output
 
     Raises:
         CommandFailedError: it stopped with an exit code other than 0
+        OperationCancelledError: it was stopped because the operation was cancelled
         RemoteFailureError: waiting for it failed
     """
     full_id, name = document["Id"], model.summary(document)["name"]
     try:
-        stopped = backend.container_wait(full_id, seconds, host=host)
+        cancelled = _ended(full_id, name, job, host)
         after = backend.container_inspect(full_id, host=host)
     except ANTICIPATED as exc:
         why = reason(exc)
         left = f"It may still be there. {_NOT_BY_ITSELF}." if remove else "It may still be there."
         raise RemoteFailureError(f"{name!r} was started, but waiting for it failed: {why} {left}") from exc
-    reading, unread, removed = None, None, False
+    lines, unread, removed = None, None, False
     try:
-        reading = backend.container_logs(full_id, host=host)
+        lines = shown(backend.container_logs(full_id, host=host), False)["lines"]
     except ANTICIPATED as exc:
         if isinstance(exc, NEVER_TOLERATED):
             raise
         unread = reason(exc)
     troubles = drop_none(lines=unread)
     # Kept when its output could not be read, as removing it would lose the only copy.
-    if remove and stopped and reading is not None:
+    if remove and lines is not None:
         try:
             backend.container_remove(full_id, anonymous_volumes=True, host=host)
             removed = True
         except ANTICIPATED as exc:
             troubles["auto_remove"] = f"it is still there: {reason(exc)}"
-    code = (after.get("State") or {}).get("ExitCode")
-    if stopped and code:
+    code = (after.get("State") or {}).get("ExitCode") or 0
+    kept = "it was removed" if removed else f"it is still there, as {name!r}"
+    unread = f" Its output could not be read: {unread}" if unread else ""
+    if cancelled:
+        raise OperationCancelledError(f"the container was stopped, and {kept}.{unread}", lines)
+    if code:
         error = f" Docker says: {after['State']['Error']}." if after["State"].get("Error") else ""
         memory = " It ran out of memory." if after["State"].get("OOMKilled") else ""
-        kept = "it was removed" if removed else f"it is still there, as {name!r}"
-        raise CommandFailedError(f"exit code {code}; {kept}.{memory}{error} {_failed_output(reading, unread)}")
-    waiting = None
-    if not stopped:
-        waiting = f"after {seconds:g} seconds: `container` logs has the rest, and `remove` with `force` ends it"
-        if remove:
-            waiting += f". {_NOT_BY_ITSELF}"
+        raise CommandFailedError(f"exit code {code}; {kept}.{memory}{error}{unread}", lines)
     return Ran(
         name=name,
         id=short_id(full_id),
         state=model.summary(after).get("state", "unknown"),
-        **({} if reading is None else {"lines": shown(reading, False)["lines"]}),
-        **drop_none(
-            exit_code=code if stopped else None,
-            removed=removed or None,
-            still_running=waiting,
-            unavailable=troubles or None,
-        ),
+        exit_code=code,
+        **({} if lines is None else {"lines": lines}),
+        **drop_none(removed=removed or None, unavailable=troubles or None),
     )
 
 
 @action(rows="lines", in_time_order=True)
 def _run(  # noqa: DOC101,DOC103,DOC201,DOC501,DOC503
     host: str | None,
+    job: Job,
     image: _Image,
     command: _Command | None = None,
     name: _NewName | None = None,
@@ -1044,7 +1075,6 @@ def _run(  # noqa: DOC101,DOC103,DOC201,DOC501,DOC503
     auto_remove: _AutoRemove = False,
     extra_kwargs: _More = None,
     wait: Annotated[bool, Field(description="Give its output once it ends, not its state once it starts")] = False,
-    timeout_seconds: _Timeout = _MOST_SECONDS,
 ) -> Changed | Ran:
     """
     starts a new container from an image, pulled if missing.  For a one-shot command give `wait`, and usually
@@ -1052,13 +1082,14 @@ def _run(  # noqa: DOC101,DOC103,DOC201,DOC501,DOC503
     """
     # First, while the arguments are the only names there are.
     given = dict(locals())
-    del given["wait"], given["timeout_seconds"]
+    del given["wait"], given["job"]
     asked = _asked_for(given)
+    what = f"of {' '.join(filter(None, (redact_arrival(image, host), _recognisable(command, host))))}"
+    job.about(name or "", what)
     if not wait:
-        if timeout_seconds != _MOST_SECONDS:
-            raise ToolInputError("`timeout_seconds` is how long to `wait`, so give both. Nothing was run.")
         made = _made("container_run", given)
         document, warned = made["document"], _warned(made["warnings"])
+        _unless_cancelled(job, document, host)
         with _warning_with_a_failure(made["warnings"]):
             after = _settled(None, _start_new(document, host), host)
         found = _shown(None, after, of=document, host=host, started=True, just=_STILL_UP, **warned)
@@ -1071,9 +1102,11 @@ def _run(  # noqa: DOC101,DOC103,DOC201,DOC501,DOC503
         # Docker would remove it, output and all, the moment it stopped, so it is removed here once that is read.
         given |= {"auto_remove": False, "extra_kwargs": more}
     made = _made("container_run", given)
+    _unless_cancelled(job, made["document"], host)
+    job.about((called := model.summary(made["document"])["name"]), f"{what} as {called}")
     with _warning_with_a_failure(made["warnings"]):
         _start_new(made["document"], host, remove=remove)
-        ran = _to_its_end(made["document"], timeout_seconds, remove, host)
+        ran = _to_its_end(made["document"], job, remove, host)
     return Ran(**ran, **_warned(made["warnings"]))
 
 
@@ -1183,6 +1216,7 @@ def _unpause(host: str | None, container: _Name) -> Changed:  # noqa: DOC101,DOC
 @action(rows="lines", in_time_order=True)
 def _exec(  # noqa: DOC101,DOC103,DOC201,DOC501,DOC503
     host: str | None,
+    job: Job,
     container: _Name,
     command: _Command,
     environment: _Environment = None,
@@ -1190,12 +1224,16 @@ def _exec(  # noqa: DOC101,DOC103,DOC201,DOC501,DOC503
     working_dir: str | None = None,
     privileged: _Privileged = False,
     tty: _Tty = False,
-    timeout_seconds: _Timeout = _MOST_SECONDS,
 ) -> Ran:
     """runs a command in a running container."""
-    ran = backend.container_exec(
-        container, command, user, environment, working_dir, privileged, tty, timeout_seconds, host=host
-    )
+    job.about(container, f"in {container}: {_recognisable(command, host)}")
+    ran = backend.container_exec(container, command, user, environment, working_dir, privileged, tty, job, host=host)
+    lines = shown(ran, False)["lines"]
+    cut = f" Some of its output is missing: {ran['cut']}." if ran["cut"] else ""
+    if ran["exit_code"] is None:
+        raise CommandFailedError(
+            f"the container was removed while the command ran, so it has no exit code.{cut}", lines
+        )
     code, unread = ran["exit_code"], None
     try:
         state = model.state_in_words(_read_or_none(ran["id"], host))
@@ -1205,22 +1243,14 @@ def _exec(  # noqa: DOC101,DOC103,DOC201,DOC501,DOC503
         # The command has run, so its output is not lost for this.
         state, unread = "unknown", {"state": reason(exc)}
     if code:
-        raise CommandFailedError(f"exit code {code}; the container is {state}. {_failed_output(ran, None)}")
-    waiting = None
-    if code is None:
-        waiting = f"after {timeout_seconds:g} seconds" if not ran["cut"] else "when its output was cut"
-        waiting += ": Docker cannot stop it, and `container` top shows it"
+        raise CommandFailedError(f"exit code {code}; the container is {state}.{cut}", lines)
     return Ran(
         name=ran["name"],
         id=short_id(ran["id"]),
         state=state,
-        lines=shown(ran, False)["lines"],
-        **drop_none(
-            exit_code=code,
-            still_running=waiting,
-            cut="anything after the first 32 MiB" if ran["cut"] else None,
-            unavailable=unread,
-        ),
+        exit_code=code,
+        lines=lines,
+        **drop_none(cut=ran["cut"], unavailable=unread),
     )
 
 
@@ -1598,8 +1628,8 @@ register(
         about="Make, run, change and remove containers, and run commands in them.  To only read about them, or a "
         "file in one, use `container`.  Each result gives the state it left the container in, checked a second after "
         "any start, so there is no need to look again.  `exec`, and `run` with `wait`, give the command's output "
-        "instead, as an error if its exit code is not 0.  `download` and `export` give a `file` to pass on, never the "
-        "contents.",
+        "instead, as an error if its exit code is not 0.  What takes long gives a `job`, whose outcome `wait` of `job` "
+        "gives.  `download` and `export` give a `file` to pass on, never the contents.",
         actions={
             "run": _run,
             "create": _create,

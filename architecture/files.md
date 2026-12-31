@@ -46,6 +46,8 @@ Docker.  What a user can do with them is in the README, under "Files the server 
   before it is compressed or written, and all of it is read and compared before it is uploaded, expanded or kept.  A
   checksum taken only then would agree with a copy that was already damaged.  Docker gives none of its own, so nothing
   covers what it reads from the container before it is sent.
+- **A log saved for a command is redacted before it is written** (`files.save_log`), unlike an archive: it holds what
+  the result would have shown, and is read as that.
 - **What is shown of a file is redacted by the host it came from**, known by its address, since another server may call
   it something else.  What is on disk is not redacted, and redaction is not access control:
   [REDACTION.md](../REDACTION.md).

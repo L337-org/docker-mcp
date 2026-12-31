@@ -8,7 +8,7 @@ from unittest.mock import MagicMock, patch
 import docker.errors
 import pytest
 
-from docker_mcp import _rows
+from docker_mcp.backend import _results
 from docker_mcp.exceptions import RedactionResetError
 from tests.conftest import docker_clients
 from tests.test_archives import DIR, tar
@@ -46,6 +46,7 @@ def made(name, status="running", text="Up 5 minutes", **config):
     container.attrs = document
     container.logs.side_effect = wrote(b"2026-01-02T03:04:05Z ready\n", b"2026-01-02T03:04:06Z Error: boom\n")
     container.stats.return_value = {"memory_stats": {"usage": 2048, "limit": 4096}}
+    container.wait.return_value = {"StatusCode": 0}
     container.top.return_value = {"Titles": ["PID"], "Processes": [["1"]]}
     container.diff.return_value = [{"Kind": 1, "Path": "/new"}]
     container.get_archive.side_effect = lambda path: (
@@ -72,7 +73,7 @@ class Docker:
         self.wrote = [("stdout", "ready"), ("stderr", "careful")]
         self.api.exec_create.return_value = {"Id": "e" * 64}
         self.api.exec_start.side_effect = self._exec_start
-        self.api.exec_inspect.return_value = {"ExitCode": 0}
+        self.api.exec_inspect.return_value = {"Running": False, "ExitCode": 0}
 
     def _exec_start(self, *_, **__):
         pairs = itertools.starmap(lambda stream, text: (stream, f"{text}\n".encode()), self.wrote)
@@ -171,7 +172,7 @@ def test_two_containers_to_list_from_are_refused(refused):
 
 def test_a_regular_expression_that_never_ends_is_stopped(daemon, read, refused, monkeypatch):
     daemon.found["web"].logs.side_effect = wrote(b"a" * 40 + b"!\n")
-    monkeypatch.setattr(_rows, "_MATCH_SECONDS", 1.0)
+    monkeypatch.setattr(_results, "_MATCH_SECONDS", 1.0)
     assert "was stopped after 1 seconds" in refused("logs", container="web", match="(a+)+$", regex=True)
     assert read("logs", container="web", match="^A+!$", regex=True)["matched"] == 1
 

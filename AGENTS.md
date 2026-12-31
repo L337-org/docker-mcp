@@ -31,7 +31,7 @@ Read the linked file before judging a substantive change to that area.
 | Area | Read | Watch for |
 |---|---|---|
 | `docker_mcp/backend/` | [architecture/server.md](architecture/server.md) | an import of `docker_mcp.server`, `docker_mcp.tools` or `mcp`; a read of Docker that reshapes its answer before `redact_arrival`, or that shapes it for a client at all, which `docker_mcp/objects/` does (a log, split by `_log_lines.py`, is the exception); an operation with no `OPERATIONS` entry |
-| `docker_mcp/tools/`, `docker_mcp/objects/`, `_list.py`, `_logs.py`, `_words.py`, `_actions.py`, `_call.py`, `_operations.py`, `_rows.py`, `_output.py`, `_fields.py` | [architecture/adding-a-tool.md](architecture/adding-a-tool.md) | a tool that writes JSON, pages, searches or names its host itself; a refused argument whose value is repeated; a step of a call added anywhere but in `Route` |
+| `docker_mcp/tools/`, `docker_mcp/objects/`, `_list.py`, `_logs.py`, `_words.py`, `_actions.py`, `_call.py`, `_jobs.py`, `_tasks.py`, `_operations.py`, `_rows.py`, `_output.py`, `_fields.py` | [architecture/adding-a-tool.md](architecture/adding-a-tool.md) | a tool that writes JSON, pages, searches or names its host itself; a refused argument whose value is repeated; a step of a call added anywhere but in `Route` |
 | `server.py`, `docker_mcp/tools/` | [architecture/server.md](architecture/server.md) | `_slim_schema` or `_apply_host_schema` changing validation rather than display; a disabled capability registered-then-refusing instead of absent |
 | `_hosts.py`, host selection | [architecture/hosts.md](architecture/hosts.md) | `use_context=False` dropped; `system_reconnect` gaining the ability to retarget an arbitrary URL; a write path that no longer requires an explicit `host` in multi-host mode |
 | `docker_mcp/redaction/`, the `redact` host option | [architecture/redaction.md](architecture/redaction.md) | `Host.redact` read directly instead of `settings.redacts` / `settings.host_redacted` (misses the global switch); a malformed setting accepted rather than failing at startup; a setting's error message repeating the value it was given |
@@ -224,16 +224,13 @@ discovery layers. Four cleanup rounds have chased the same failure.
   1.x spellings, canonical shared-param descriptions) — a violating tool fails CI.
 - New Docker functionality goes in the matching `docker_mcp/backend/<domain>.py` file, not in a new file.
 - **A disabled domain's waits and documentation sections are not offered.** A tool that offers either takes
-  them from `system.enabled_wait_kinds` or `docs.enabled_sections`.
-- **Waiting is one tool, `system_wait`.** A new thing to wait for is a new `kind` or `until` in `_WAIT_KINDS`
-  (`system.py`) with its helper in the owning domain's module, never a new `*_wait` tool and never a blocking
-  option on an action tool: action tools return once their work is started. The exceptions are
-  `container_exec` and `container_run` told to `wait`: both serve running something quick and getting
-  the answer straight back, which would otherwise take several calls. Both are bounded; see
-  [architecture/server.md](architecture/server.md#waiting). Its `target` parameter is a
-  deliberate exception to the identifier spellings above, because one argument names a container, service,
-  node, stack, compose project or `repository:tag`. `system` and `containers` cannot be disabled
-  (`ALWAYS_ON_DOMAINS` in `server.py`); naming either in `DOCKER_MCP_SERVER_DISABLE` is reported as ignored,
+  them from `waits.enabled_waits` or `docs.enabled_sections`.
+- **Waiting is one action, `wait` of `job`.** A new thing to wait for is a new condition in `_KINDS`
+  (`docker_mcp/backend/waits.py`) with its helper in the owning domain's module, never a new wait tool.  An action whose
+  work can take long takes a `Job`, and does nothing else about it: no timeout parameter, no reference or task of its
+  own.  See [architecture/server.md](architecture/server.md#operations-that-take-long).
+- `system`, `containers` and `jobs` cannot be disabled
+  (`ALWAYS_ON_DOMAINS` in `server.py`); naming one in `DOCKER_MCP_SERVER_DISABLE` is reported as ignored,
   not silently dropped.
 - Every new `docker_mcp/tools/` file must be imported in `docker_mcp/tools/__init__.py` (private `_*.py` helpers excluded).
 - The back end never imports `mcp`, `docker_mcp.server`, `docker_mcp.objects` or `docker_mcp.tools`
