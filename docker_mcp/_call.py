@@ -20,7 +20,7 @@ from mcp.server.mcpserver.exceptions import ToolError
 from mcp.types import CallToolResult
 
 from docker_mcp import _hosts
-from docker_mcp._actions import HOST, ROW_PARAMETERS, Tool, shown, targets
+from docker_mcp._actions import HOST, ROW_PARAMETERS, Action, Tool, shown, targets
 from docker_mcp._failures import ANTICIPATED, explain
 from docker_mcp._jobs import JOBS, Job
 from docker_mcp._logs import last_lines
@@ -195,17 +195,19 @@ class Route:
                 host = _host_of(of, host)
             labels = targets(host) if self.tool.takes_host else labels
             if (cursor := shared.get("cursor")) is not None:
-                return self._later_page(name, labels, identity(*labels), cursor)
+                return self._later_page(name, labels, identity(*labels), cursor, of.made_by or action)
             if len(labels) == 1:
                 answer = read(labels[0])
-                job.answer, job.chosen = answer, shared
+                job.answer, job.chosen, job.made_by = answer, shared, action
                 # What its own call asked for of the output still holds, unless this one asks for something else.
                 chosen = of.chosen if of is not job and not any(shared.values()) else shared
                 if action.takes_job and "job" in answer:
                     return self._shapes.finish(name, answer)
-                found = page(action, answer, chosen or shared, identity(*labels))
-                if action.takes_job and action.rows in answer:
-                    found |= self._log_of(of, answer[action.rows], found[action.rows])
+                # As its own call would have paged it, whatever it is that waited.
+                how = of.made_by or action
+                found = page(how, answer, chosen or shared, identity(*labels))
+                if how.takes_job and how.in_time_order and how.rows in answer:
+                    found |= self._log_of(of, answer[how.rows], found[how.rows])
                 return self._shapes.finish(name, found)
             answers, failures = together({label: functools.partial(read, label) for label in labels}, (ToolError,))
             # What the other hosts said may have been redacted without the values just forgotten.
@@ -309,8 +311,8 @@ class Route:
             raise _NotRedactedError(message)
         raise ToolError(message)
 
-    def _later_page(self, name: str, labels: list[Any], identity: str, cursor: str) -> CallToolResult:
-        rows = self.tool.actions[name].rows or ""
+    def _later_page(self, name: str, labels: list[Any], identity: str, cursor: str, how: Action) -> CallToolResult:
+        rows = how.rows or ""
         if len(labels) > 1 and not self.tool.joins(name):
             raise ToolError("Each host's result has its own `next_cursor`: pass it with `host` naming that host alone.")
         found = next_rows(identity, cursor, name=rows)

@@ -242,6 +242,7 @@ def test_a_command_that_cannot_be_stopped_is_said_to_run_on(slow, did, failed):
     ref = _exec(did)["job"]
     text = failed("job_write", "cancel", job=ref)
     assert "it is still running: only a shell in the container could stop the command" in text
+    assert "Trying again will not help" in text
     row = did("job", "list")["jobs"][0]
     assert (row["status"], row["left"][:12]) == ("running", "only a shell")
     command.over.set()
@@ -287,9 +288,9 @@ def test_a_container_that_cannot_be_stopped_is_said_to_run_on(running, did, fail
     stops = running.stop.side_effect
     running.stop.side_effect = docker.errors.APIError("permission denied")
     ref = did("container_write", "run", image="app:1", wait=True)["job"]
-    assert "it is still running: 'web' could not be stopped: permission denied" in failed(
-        "job_write", "cancel", job=ref
-    )
+    text = failed("job_write", "cancel", job=ref)
+    assert "it is still running: 'web' could not be stopped: permission denied" in text
+    assert "Try again if the reason may pass" in text
     running.stop.side_effect = stops
     assert did("job_write", "cancel", job=ref)["status"] == "cancelled"
 
@@ -469,6 +470,11 @@ def test_a_logged_line_is_found_redacted_and_only_since_the_last_start(daemon, d
 )
 def test_a_wait_that_makes_no_sense_is_refused_saying_what_would(daemon, failed, asked, why):  # noqa: F811
     assert why in failed("job", "wait", **asked)
+
+
+def test_the_description_says_how_long_a_call_may_last():
+    description = _tool_registry["job"].tool.description
+    assert f"A call lasts at most {_call.MOST_SECONDS:g} seconds" in " ".join(description.split())
 
 
 def test_no_wait_holds_a_call_up_for_longer_than_clients_allow(daemon, did):  # noqa: F811

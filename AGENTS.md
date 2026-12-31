@@ -296,7 +296,9 @@ and no obvious symptom.
   as-is), `RemoteFailureError` (the far end failed and said why; may be transient),
   `StateUnreadError` (it was done, but not what came of it; look, do not repeat),
   `CommandFailedError` (a command ran and exited non-zero; read its output),
-  `CapabilityError` (this host or install cannot, ever). Each type's docstring in
+  `CapabilityError` (this host or install cannot, ever), `OperationCancelledError` (it was cancelled; the text says
+  what that left), `ConditionLostError` (what was waited for can no longer happen; find out why), `JobFailedError`
+  (the job waited for failed; the text is its own call's). Each type's docstring in
   `docker_mcp/exceptions.py` is the authority; a state error that says nothing a caller can use
   stays a builtin.
 - **A failure raised by a library, not by us, is classified in `LIBRARY_FAILURES`** (`docker_mcp/_failures.py`).

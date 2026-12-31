@@ -142,10 +142,10 @@ does the rest, for every tool alike:
 - **`wait` holds a call for `MOST_SECONDS`** without tasks, then says that it is not over, and can be asked again.  With
   them it is a task itself, and waits for as long as `timeout_seconds` says.
 - **An operation that is a task already is not waited for** by a client that has tasks: `wait` says at once that its
-  outcome comes by itself.  Claude Code tells the model so, but an agent may wait all the same, and each such wait would
-  be one more task.  It is not held until the outcome is there either, since a task is there to leave the agent free.
-  Claude Code shows the model the task's ID and not the reference, so `job` takes either.  With `timeout_seconds` 0 the
-  answer also has what the command has written so far.
+  outcome comes by itself.  An agent may ask whatever its client told it, and each such wait would be one more task.  It
+  is not held until the outcome is there either, since a task is there to leave the agent free.  A client may show the
+  model only the task's ID and not the reference, so `job` takes either.  With `timeout_seconds` 0 the answer also has
+  what the command has written so far.
 - **A condition that can no longer be met is an error**, saying why, and is found at once: one that has exited will not
   become healthy.
 - **All of a command's output can be had.**  Where a result leaves any out, for its size, `limit`, `match` or a cut
@@ -155,7 +155,8 @@ does the rest, for every tool alike:
   answered with "no longer tracked, and may have finished", and not as one that never was.  Nothing is written to disk
   to say more, since what it said could be out of date.  A task has no such words: the protocol has one error for it.
 - **A job lets go of its reader when it ends**, or each one kept would hold all its command wrote.
-- **On an `ssh://` host few may run at once** (`MOST_OVER_SSH`): each can hold a channel, and sshd allows ten.
+- **On an `ssh://` host few may run at once** (`MOST_OVER_SSH`): each can hold a channel, of which
+  sshd allows only so many (`SSHD_SESSIONS`).
 
 Docker cannot stop an exec.  So a command is started with `JOB_VARIABLE` in its environment, which all that it starts
 inherits, and cancelling looks in the container for the processes that have it.  They are signalled in one call: one at

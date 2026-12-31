@@ -16,16 +16,17 @@ import time
 from collections.abc import Callable
 from typing import Any
 
-from docker_mcp.exceptions import CapabilityError, ToolInputError
+from docker_mcp._together import PER_HOST, SSHD_SESSIONS
+from docker_mcp.exceptions import DockerMcpError, ToolInputError
 
 # How many that have ended are kept, for how long, and how much their outcomes may take together.
 KEPT = 100
 KEPT_SECONDS = 60 * 60
 KEPT_CHARS = 64 * 1024 * 1024
-# Most at once.  Following each may take a channel of the one SSH connection to a host, of which sshd allows ten by
-# default, and `docker_mcp/_together.py` may use four.
+# Most at once.  Following each may take a channel of the one SSH connection to a host, so those leave the ones that
+# `together` may use.
 MOST = 50
-MOST_OVER_SSH = 6
+MOST_OVER_SSH = SSHD_SESSIONS - PER_HOST
 # How long a cancel waits for the end.  A container is given ten seconds to stop unless it asks for more.
 _CANCEL_SECONDS = 40.0
 
@@ -77,13 +78,15 @@ class Job:
         # The whole answer, redacted, and what its call chose of it; then the file with all of a command's output.
         self.answer: dict[str, Any] = {}
         self.chosen: dict[str, Any] = {}
+        # The `Action` that gave that, which knows how its rows are paged.
+        self.made_by: Any = None
         self.log: str | None = None
         # The outcome as the client is given it: one of these.
         self.result: Any = None
         self.failure: str | None = None
         self._ended = threading.Event()
         self._cancelled = False
-        self._refused: str | None = None
+        self._refused: DockerMcpError | None = None
         self._read: Callable[[], list[str]] | None = None
 
     # --- for its action ---------------------------------------------------------------------------------
@@ -105,13 +108,13 @@ class Job:
         """
         self._read = read
 
-    def cannot_stop(self, why: str) -> None:
+    def cannot_stop(self, why: DockerMcpError) -> None:
         """Say that it carries on although it was cancelled.
 
         Args:
-            why: the reason, for whoever cancelled it
+            why: the reason, for whoever cancelled it.  Its type says whether cancelling again may help
         """
-        self.left = self._refused = why
+        self.left, self._refused = str(why), why
         self.stopping.clear()
 
     def at_most(self, seconds: float) -> float:
@@ -204,7 +207,8 @@ class Job:
                 break
         return self.ended
 
-    def cancel(self, seconds: float = _CANCEL_SECONDS) -> None:
+    # DOC503: what it raises for one that carries on has the type its action gave, which pydoclint cannot name.
+    def cancel(self, seconds: float = _CANCEL_SECONDS) -> None:  # noqa: DOC503
         """Tell it to stop, and wait until it has.
 
         Args:
@@ -212,7 +216,7 @@ class Job:
 
         Raises:
             ToolInputError: it had already ended
-            CapabilityError: it cannot be stopped, and carries on
+            DockerMcpError: it could not be stopped, and carries on.  Of the type its action gave
         """
         if self.ended:
             raise ToolInputError(f"{self.ref!r} had already {_AS_IT_ENDED[self.status]}, so nothing was cancelled.")
@@ -221,7 +225,7 @@ class Job:
         deadline = time.monotonic() + seconds
         while not self._ended.wait(0.1) and time.monotonic() < deadline:
             if self._refused:
-                raise CapabilityError(f"it is still running: {self._refused}")
+                raise type(self._refused)(f"it is still running: {self._refused}")
 
     def _size(self) -> int:
         return sum(map(len, self.answer.get("lines", ()))) + len(self.failure or "")

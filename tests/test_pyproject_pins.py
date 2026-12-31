@@ -1,13 +1,19 @@
+import ast
+import inspect
 import json
 import os
 import re
 import subprocess
 import sys
 import tomllib
+from importlib.metadata import packages_distributions, requires
 from pathlib import Path
 
+import anyio
+import anyio.from_thread
 import pytest
 from packaging.requirements import Requirement
+from packaging.utils import canonicalize_name
 
 _ROOT = Path(__file__).resolve().parent.parent
 PYPROJECT = _ROOT / "pyproject.toml"
@@ -95,6 +101,37 @@ def test_the_declared_mcp_floor_excludes_the_releases_that_withhold_a_refusal_re
     )
 
 
+def test_the_declared_anyio_floor_has_what_wakes_a_call_from_a_jobs_thread():
+    """Without either, the end of a job would go unheard, and each call would last as long as it is patient."""
+    assert hasattr(anyio, "RunFinishedError")
+    assert "token" in inspect.signature(anyio.from_thread.run_sync).parameters
+    dependencies = tomllib.loads(PYPROJECT.read_text(encoding="utf-8"))["project"]["dependencies"]
+    [declared] = [d for d in dependencies if Requirement(d).name == "anyio"]
+    assert not _admits(declared, "4.10.0"), f"{declared!r} admits anyio 4.10.0, which has neither"
+
+
+def test_every_package_the_code_imports_is_declared():
+    dependencies = tomllib.loads(PYPROJECT.read_text(encoding="utf-8"))["project"]["dependencies"]
+    required = [Requirement(d) for d in dependencies]
+    declared = {canonicalize_name(each.name) for each in required}
+    # What an extra is asked for brings, such as paramiko by `docker[ssh]`, is asked for too.
+    for each in required:
+        for brought in map(Requirement, requires(each.name) or []):
+            if brought.marker and any(brought.marker.evaluate({"extra": extra}) for extra in each.extras):
+                declared.add(canonicalize_name(brought.name))
+    provided_by = packages_distributions()
+    missing = {}
+    for path in (PYPROJECT.parent / "docker_mcp").rglob("*.py"):
+        for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
+            names = [alias.name for alias in node.names] if isinstance(node, ast.Import) else []
+            if isinstance(node, ast.ImportFrom) and not node.level:
+                names = [node.module or ""]
+            for name in {each.partition(".")[0] for each in names} - sys.stdlib_module_names - {"docker_mcp"}:
+                if not declared & {canonicalize_name(each) for each in provided_by.get(name, [name])}:
+                    missing.setdefault(name, path.name)
+    assert not missing, f"imported, but only there because something else needs them: {missing}"
+
+
 def test_the_declared_docker_floor_supports_the_kwarg_the_code_passes():
     """
     `_build_default_client` passes `use_context=False` to `docker.from_env()` so docker-py never
@@ -109,8 +146,6 @@ def test_the_declared_docker_floor_supports_the_kwarg_the_code_passes():
     point the call site needs revisiting, not the floor). Mirrors the mcp guard above — assert what
     the code actually depends on, not a number someone has to remember to update.
     """
-    import inspect
-
     import docker
 
     source = (Path(inspect.getfile(docker.DockerClient)).parent / "client.py").read_text(encoding="utf-8")

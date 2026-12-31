@@ -378,10 +378,12 @@ name = "docker-mcp-server"
 version = "3.0.0"
 source = { editable = "." }
 dependencies = [
+    { name = "anyio" },
     { name = "cryptography" },
     { name = "docker", extra = ["ssh"] },
     { name = "httpx" },
     { name = "mcp" },
+    { name = "mcp-types" },
     { name = "pyahocorasick" },
     { name = "pydantic" },
     { name = "requests" },
@@ -400,10 +402,12 @@ dev = [
 
 [package.metadata]
 requires-dist = [
+    { name = "anyio", specifier = ">=4.11.0" },
     { name = "cryptography" },
     { name = "docker", extras = ["ssh"], specifier = ">=7.2.0" },
     { name = "httpx", specifier = ">=0.28.1" },
     { name = "mcp", specifier = ">=2.4.1" },
+    { name = "mcp-types", specifier = ">=2.4.1" },
     { name = "pyahocorasick", specifier = ">=2.3.1" },
     { name = "pydantic", specifier = ">=2.12.0" },
     { name = "requests", specifier = ">=2.26.0" },

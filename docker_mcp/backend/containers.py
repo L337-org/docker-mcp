@@ -43,7 +43,14 @@ from docker_mcp.backend._utils import (
     pause,
 )
 from docker_mcp.backend.system import _event_time, _get_client, guard_not_self, system_events
-from docker_mcp.exceptions import OperationCancelledError, RemoteFailureError, StateUnreadError, ToolInputError
+from docker_mcp.exceptions import (
+    CapabilityError,
+    DockerMcpError,
+    OperationCancelledError,
+    RemoteFailureError,
+    StateUnreadError,
+    ToolInputError,
+)
 from docker_mcp.redaction import settings
 from docker_mcp.redaction.wire import redact_arrival, refuse_markers
 
@@ -970,7 +977,7 @@ def container_exec(
     reader = _Reader(stream, tty=tty, name=f"container_exec {exec_id[:12]}")
     job.follow(lambda: _written_so_far(reader, 200, host))
 
-    def stop_it() -> str | None:
+    def stop_it() -> DockerMcpError | None:
         return _stop_marked(client, full_id, mark, user or "", privileged)
 
     lost = None
@@ -997,7 +1004,7 @@ def container_exec(
 
 
 def _to_the_end(
-    client: Any, exec_id: str, reader: _Reader, job: Job, stop_it: Callable[[], str | None]
+    client: Any, exec_id: str, reader: _Reader, job: Job, stop_it: Callable[[], DockerMcpError | None]
 ) -> tuple[int | None, bool]:
     """Wait for a command to end, or to be cancelled.
 
@@ -1026,7 +1033,8 @@ def _to_the_end(
                 reader.ended(_LAST_OUTPUT_SECONDS)
             running, exit_code = _how_it_is(client, exec_id)
             if running:
-                job.cannot_stop(why_not or "none of its processes could be found in the container to stop.")
+                not_found = RemoteFailureError("none of its processes could be found in the container to stop.")
+                job.cannot_stop(why_not or not_found)
             else:
                 return exit_code, True
         if not running:
@@ -1050,7 +1058,7 @@ def _how_it_is(client: Any, exec_id: str) -> tuple[bool, int | None]:
     return found["Running"], found.get("ExitCode")
 
 
-def _stop_marked(client: Any, full_id: str, mark: str, user: str, privileged: bool) -> str | None:
+def _stop_marked(client: Any, full_id: str, mark: str, user: str, privileged: bool) -> DockerMcpError | None:
     """Stop a command and all it started: ask each to end, and kill what has not in time.
 
     Args:
@@ -1061,7 +1069,7 @@ def _stop_marked(client: Any, full_id: str, mark: str, user: str, privileged: bo
         privileged: whether it has extended privileges
 
     Returns:
-        str or None: why it could not be stopped, or None once nothing of it is left
+        DockerMcpError or None: why it could not be stopped, or None once nothing of it is left
     """
 
     def signal(name: str) -> tuple[int, str]:
@@ -1086,10 +1094,14 @@ def _stop_marked(client: Any, full_id: str, mark: str, user: str, privileged: bo
     except docker.errors.APIError as exc:
         if exc.status_code == 409 and "not running" in str(exc):
             return None
-        return f"the command could not be stopped: {reason(exc)}"
+        return RemoteFailureError(f"the command could not be stopped: {reason(exc)}")
     if code != 0:
-        return "only a shell in the container could stop the command, and its image has none that works."
-    return f"what it runs could not be killed: process {left} in the container." if left else None
+        return CapabilityError(
+            "only a shell in the container could stop the command, and its image has none that works."
+        )
+    if left:
+        return RemoteFailureError(f"what it runs could not be killed: process {left} in the container.")
+    return None
 
 
 def _wait_result(

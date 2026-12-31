@@ -984,7 +984,7 @@ def _ended(full_id: str, name: str, job: Job, host: str | None) -> bool:
             except NotFound:
                 return True
             except ANTICIPATED as exc:
-                job.cannot_stop(f"{name!r} could not be stopped: {reason(exc)}")
+                job.cannot_stop(RemoteFailureError(f"{name!r} could not be stopped: {reason(exc)}"))
                 continue
             return True
         return False

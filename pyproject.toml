@@ -50,6 +50,12 @@ dependencies = [
     # Also transitive (through mcp), but imported directly: nodes.py configures a TypedDict with
     # `pydantic.with_config`. The floor is mcp's own, which has it.
     "pydantic>=2.12.0",
+    # Also transitive (through mcp), but imported directly. A job that ends in a thread of its own wakes its call with
+    # `from_thread.run_sync(token=...)` and expects `RunFinishedError`. anyio 4.11.0 introduced both, and mcp's own
+    # floor is lower: there no such call would hear of the end. tests/test_pyproject_pins.py guards it.
+    "anyio>=4.11.0",
+    # The protocol's types, which mcp pins to its own version, so the floor is mcp's.
+    "mcp-types>=2.4.1",
     # Credential redaction matches every stored value's forms in one pass. Python's `re` cannot: with a
     # few thousand literal alternatives it took seconds per 100 KB of output, where an Aho-Corasick
     # automaton takes milliseconds. Floor is the release verified with the matcher, which relies on

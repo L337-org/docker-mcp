@@ -10,7 +10,7 @@ from mcp.shared.exceptions import MCPError
 from docker_mcp import _call
 from docker_mcp._actions import Tool, action
 from docker_mcp._jobs import JOBS, Job
-from docker_mcp._output import Result
+from docker_mcp._output import Result, Rows
 from docker_mcp._tasks import ASKED, Asked, hand_over
 from docker_mcp.exceptions import OperationCancelledError
 from docker_mcp.redaction import settings
@@ -273,6 +273,29 @@ def test_a_tool_added_later_needs_nothing_of_its_own_for_any_of_this(later, ask)
     assert task is not None and task.task_id
     row = ask("job_write", action="cancel", job=task.ref).structured_content
     assert (row["what"], row["left"]) == ("tags of slow", "what was pulled of it is kept.")
+
+
+class _Listed(Rows):
+    layers: list[dict[str, int]]
+
+
+@action(rows="layers", largest_first=lambda row: row["size"])
+def _measure(job: Job) -> _Listed:
+    """Gives rows of another kind than a command's lines."""
+    job.stopping.wait(1.0)
+    return _Listed(layers=[{"size": size} for size in range(5)])
+
+
+def test_a_wait_pages_an_outcome_as_its_own_call_would(ask):
+    route = _call.Route(Tool("registry", "", "", {"tags": _measure}), keeps_logs=True)
+    asked = {"action": "tags", "match": None, "regex": False, "limit": 2, "context": None, "cursor": None}
+    ref = anyio.run(lambda: route.call(**asked)).structured_content["job"]
+    first = ask("job", action="wait", job=ref).structured_content
+    assert first["layers"] == [{"size": 4}, {"size": 3}]
+    # It is no command's output, so there is no log of it.
+    assert "log" not in first
+    rest = ask("job", action="wait", job=ref, cursor=first["next_cursor"]).structured_content
+    assert rest["layers"][0] == {"size": 2}
 
 
 def test_a_wait_ends_with_its_call_and_an_operation_does_not(later, daemon, monkeypatch):  # noqa: F811

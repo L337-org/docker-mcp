@@ -9,9 +9,11 @@ from typing import Any
 from docker_mcp import _hosts
 from docker_mcp.exceptions import RedactionBudgetError, RedactionResetError
 
-# Calls to one host at once.  Each is a channel on the one SSH connection to a remote host, and sshd's own default
-# allows ten, which other calls to the server share.
-_PER_HOST = 4
+# How many channels one SSH connection may have by sshd's own default, its `MaxSessions`.
+SSHD_SESSIONS = 10
+# Calls to one host at once.  Each is a channel on the one connection to a remote host, which other calls to the server
+# share.
+PER_HOST = 4
 # Workers for one call; the rest wait their turn.
 _WORKERS = 16
 
@@ -24,7 +26,7 @@ _slots_lock = threading.Lock()
 
 def _slot(host: str) -> threading.BoundedSemaphore:
     with _slots_lock:
-        return _slots.setdefault(host, threading.BoundedSemaphore(_PER_HOST))
+        return _slots.setdefault(host, threading.BoundedSemaphore(PER_HOST))
 
 
 def together[K](  # noqa: DOC502,DOC503 - what a call raises

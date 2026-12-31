@@ -65,7 +65,7 @@ def test_one_that_cannot_be_stopped_says_so_at_once_and_can_be_told_again(jobs):
     def work():
         while not over.wait(0.01):
             if job.stopping.is_set():
-                job.cannot_stop("it has no shell.")
+                job.cannot_stop(CapabilityError("it has no shell."))
 
     job.start(work, lambda: None)
     for _ in range(2):

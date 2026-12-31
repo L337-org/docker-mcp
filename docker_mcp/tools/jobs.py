@@ -80,8 +80,8 @@ def _outcome(ref: str, seconds: float, job: Job) -> dict[str, Any] | StillRunnin
     awaited = JOBS.find(ref)
     job.about(awaited.subject, f"for {awaited.action} {awaited.what}")
     if awaited.task_id and not awaited.ended and job.for_tasks:
-        # Waiting would only start another task, to give the same outcome again.  The words are close to those Claude
-        # Code has for a call that became a task, so that an agent takes this for the same thing.
+        # Waiting would only start another task, to give the same outcome again.  It is worded as
+        # a client would word a call that became a task, so that an agent takes this for the same thing.
         # What it has written is given only for a look, as new lines each time are a reason to go on asking.
         found = still_running(awaited, [] if seconds else awaited.lines_so_far())
         found["status"] = (
