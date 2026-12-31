@@ -2,8 +2,8 @@
 
 Each rule returns the spans of text it judges to be a credential.  A span found here is a discovered
 value: it is redacted, and stored within the discovered limits so its other forms are matched from then
-on.  Every rule is a row in `_RULES`, so adding one is a row plus its cases in
-tests/test_redaction_rules.py; the public field names and the flag pattern are tables too.
+on, unless it is only ordinary words (`is_plain_words`).  Every rule is a row in `_RULES`, so adding one
+is a row plus its cases in tests/test_redaction_rules.py; the public field names and the flag pattern are tables too.
 
 REDACTION.md describes each rule for users; `_RULES` below is the list.
 """
@@ -100,11 +100,68 @@ def _jwt(text: str) -> Iterator[Span]:
             yield Span(match.start(1), match.end(1))
 
 
+# --- ordinary words ---------------------------------------------------------------------------------
+
+# A word as prose writes one: one case throughout, or a capital first, and no longer than words are.
+_PLAIN_WORD = r"(?:[A-Z]?[a-z]{1,20}|[A-Z]{1,20})(?![A-Za-z])"
+_PLAIN_WORDS = re.compile(rf"\s*+(?:{_PLAIN_WORD}[.,:;!?]*+\s*+)++")
+
+
+def is_plain_words(text: str) -> bool:
+    """Whether what a rule found in text is only ordinary words, which may be prose and not a credential.
+
+    The rules go by what stands before a value, and a sentence can have the same there: `Using --password via the
+    CLI is insecure`.  Such a find is replaced where it is but not looked for elsewhere, or one message would take
+    `via` out of everything the host sends from then on.
+
+    Args:
+        text: what was found
+
+    Returns:
+        bool: True for words of letters alone, with or without punctuation after them
+    """
+    return _PLAIN_WORDS.fullmatch(text) is not None
+
+
 # --- context: headers, URLs, connection strings ---------------------------------------------------
 
-_AUTH_HEADER = re.compile(
-    r"(?i)\b(?:proxy-)?authorization\s*[:=]\s*\"?(?:(?:basic|bearer|token|digest|negotiate)\s+)?([^\s\",;]+)"
+_AUTH_HEADER = re.compile(r"(?i)\b(?:proxy-)?authorization\s*(?P<separator>[:=])\s*[\"']?")
+# A single quote is part of it unless it closes the string the header is in.
+_AUTH_CHARACTER = r"(?:[^\s\"',;]|'(?![\s\",;)\]}]|$))"
+_AUTH_TOKEN = rf"{_AUTH_CHARACTER}+"
+# `name=value, name="value"`, taken whole, since which of them is the secret differs from type to type.  A closing
+# quote has to end its value, so that one round the whole header is not read as opening a value after base64's `=`.
+_AUTH_PARAMETER = rf"[\w-]++=(?:\"[^\"\r\n]*+\"(?=[\s,]|$)|{_AUTH_CHARACTER}*+)"
+_AUTH_PARAMETERS = rf"{_AUTH_PARAMETER}(?:[ \t]*+,[ \t]*+{_AUTH_PARAMETER})*+"
+_AUTH_KNOWN_TYPE = re.compile(rf"(?i)(?:basic|bearer|negotiate|api-?key)\s+({_AUTH_TOKEN})")
+_AUTH_KNOWN_TYPE_WITH_PARAMETERS = re.compile(rf"(?i)(?:digest|token)\s+({_AUTH_PARAMETERS}|{_AUTH_TOKEN})")
+# Any other type is told from the first word of a sentence by a capital in it and what follows it: parameters, or
+# something of a key's length that has a digit or changes case part way through.
+_AUTH_OTHER_TYPE = re.compile(
+    rf"(?=[\w-]*[A-Z])[A-Za-z][\w-]*+[ \t]+"
+    rf"({_AUTH_PARAMETERS}|(?=[^\s\"',;]*(?:\d|[a-z][A-Z])){_AUTH_CHARACTER}{{8,}})"
 )
+_AUTH_NO_TYPE = re.compile(rf"({_AUTH_TOKEN})")
+_PROSE = re.compile(rf"{_PLAIN_WORD}[.,:;]?[ \t]+\S")
+
+
+def _authorization(text: str) -> Iterator[Span]:
+    for header in _AUTH_HEADER.finditer(text):
+        at = header.end()
+        value = (
+            _AUTH_KNOWN_TYPE.match(text, at)
+            or _AUTH_KNOWN_TYPE_WITH_PARAMETERS.match(text, at)
+            or _AUTH_OTHER_TYPE.match(text, at)
+        )
+        if value is None:
+            # BuildKit says `... or may require authorization: server message: insufficient_scope`.
+            if header.group("separator") == ":" and text[at - 1].isspace() and _PROSE.match(text, at):
+                continue
+            value = _AUTH_NO_TYPE.match(text, at)
+        if value is not None:
+            yield Span(value.start(1), value.end(1))
+
+
 _API_KEY_HEADER = re.compile(r"(?i)\bx-(?:api|auth|access)-(?:key|token)\s*[:=]\s*\"?([^\s\",;]+)")
 _COOKIE = re.compile(r"(?i)\b(?:set-)?cookie\s*[:=]\s*\"?([^\r\n\"]+)")
 # A pattern that opens with a repeated class must neither start inside a run of that class nor backtrack
@@ -346,7 +403,7 @@ _RULES: dict[str, Callable[[str], Iterator[Span]]] = {
     "slack": _group_spans(_SLACK),
     "aws_key_id": _group_spans(_AWS_KEY_ID),
     "jwt": _jwt,
-    "authorization": _group_spans(_AUTH_HEADER),
+    "authorization": _authorization,
     "api_key_header": _group_spans(_API_KEY_HEADER),
     "cookie": _group_spans(_COOKIE),
     "url_userinfo": _group_spans(_URL_USERINFO),
@@ -372,8 +429,8 @@ def find(text: str) -> list[Span]:
     found = []
     for rule in _RULES.values():
         for span in rule(text):
-            # What is found is stored and replaced everywhere from then on, so punctuation alone, such as a quote mark
-            # out of a command quoted for a shell, must not count: it would then go from every answer.
+            # What is found is mostly stored and replaced everywhere from then on, so punctuation alone, such as
+            # a quote mark out of a command quoted for a shell, must not count: it would then go from every answer.
             if span.end - span.start <= MAX_DISCOVERED_MATCH_LENGTH and _WORD.search(text, span.start, span.end):
                 found.append(span)
     return found

@@ -101,6 +101,34 @@ def test_a_discovered_value_is_stored_so_its_other_forms_are_matched(redactor):
     assert hexed not in redactor.redact(f"hex {hexed}", "prod")
 
 
+@pytest.mark.parametrize(
+    ("message", "word"),
+    [
+        ("WARNING! Using --password via the CLI is insecure.", "via"),
+        ("authorization: token expired", "expired"),
+        ("invalid cookie: name is empty", "name is empty"),
+    ],
+)
+def test_ordinary_words_a_rule_finds_are_replaced_there_and_nowhere_else(redactor, message, word):
+    redacted = redactor.redact(message, "prod")
+    assert word not in redacted
+    assert _swap_back(redactor, redacted, "prod") == message
+    assert redactor.redact(f"a line with {word} in it", "prod") == f"a line with {word} in it"
+
+
+def test_an_ordinary_word_known_to_be_a_credential_is_replaced_everywhere_even_after_a_rule_found_it(redactor):
+    first = redactor.redact("app --password letmein", "prod")
+    redactor.remember("letmein", "prod")
+    assert "letmein" not in redactor.redact("login with letmein failed", "prod")
+    assert _swap_back(redactor, first, "prod") == "app --password letmein"
+
+
+def test_an_ordinary_word_given_as_a_commands_password_is_replaced_everywhere(redactor):
+    # In a list the word is an argument of its own, so this is a command and not a sentence.
+    redactor.redact(["app", "--password", "letmein"], "prod")
+    assert "letmein" not in redactor.redact("login with letmein failed", "prod")
+
+
 def test_an_unstored_value_gets_an_ordinary_marker_that_is_refused_in_writes(redactor, monkeypatch):
     monkeypatch.setattr(store_module, "MAX_DISCOVERED_VALUES", 0)
     redacted = redactor.redact("blob Zq8xT2mR9vLk4WnB7yHc3PdF6sJg1QaE5uXo0Itb", "prod")

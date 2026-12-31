@@ -62,6 +62,14 @@ _RANDOM_40 = "".join(
         ("Authorization: Bearer abc.def-ghi_jkl", "abc.def-ghi_jkl"),
         ("authorization=Basic dXNlcjpwYXNz", "dXNlcjpwYXNz"),
         ("Proxy-Authorization: Negotiate YIIBhgYGKwYBBQUCoIIBejCCAXag", "YIIBhgYGKwYBBQUCoIIBejCCAXag"),
+        ("Authorization: hunter", "hunter"),  # no type, and nothing after it
+        ("authorization=hunter method=GET", "hunter"),  # a log's `name=value`, not a sentence
+        ("authorization:hunter GET /", "hunter"),
+        ("Authorization: 'hunter'", "hunter"),
+        ("Authorization: Bearer\n  abc.def-ghi", "abc.def-ghi"),
+        ("curl -H 'Authorization: Bearer abc.def-ghi' http://x", "abc.def-ghi"),  # without the closing quote
+        ("Authorization: Bearer ab'cd12", "ab'cd12"),
+        ('curl -H "Authorization: Basic dXNlcjpwYXNzMQ=" -H "A: b"', "dXNlcjpwYXNzMQ="),
         ("X-Api-Key: plainkeyvalue", "plainkeyvalue"),
         ("Cookie: session=abc123; theme=dark", "session=abc123; theme=dark"),
         ("postgres://app:s3cretpw@db:5432/app", "s3cretpw"),
@@ -73,6 +81,51 @@ _RANDOM_40 = "".join(
 )
 def test_each_rule_finds_its_credential(text, secret):
     assert secret in _found(text)
+
+
+@pytest.mark.parametrize(
+    ("header", "secret"),
+    [
+        ("ApiKey k3y-value", "k3y-value"),
+        ("apikey hunter", "hunter"),
+        ("Splunk 0a1b2c3d-1111-2222-3333-444455556666", "0a1b2c3d-1111-2222-3333-444455556666"),
+        ("SSWS 00QCjAl4MlV", "00QCjAl4MlV"),
+        ("Token token=k3yvalue", "token=k3yvalue"),
+        ('Digest username="bob", realm="a b", response="6629fae4"', 'username="bob", realm="a b", response="6629fae4"'),
+        ("AWS4-HMAC-SHA256 Credential=ID/eu, Signature=ab12", "Credential=ID/eu, Signature=ab12"),
+    ],
+)
+def test_the_credential_after_any_type_of_authorization_is_found_and_not_the_type(header, secret):
+    # Taking the type for the credential would leave the credential itself in clear.
+    assert _found(f"Authorization: {header}") == [secret]
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        # What BuildKit says when a build may not pull its base image.
+        "pull access denied for x, repository does not exist or may require authorization: server message: "
+        "insufficient_scope: authorization failed",
+        "authorization: Denied by policy",
+        "authorization: HTTP 401",
+        "authorization: denied: no such user",
+    ],
+)
+def test_a_sentence_about_authorization_is_left_alone(text):
+    assert _found(text) == []
+
+
+@pytest.mark.parametrize("text", ["via", "expired.", "name is empty", "Name is EMPTY, sorry", "hunter"])
+def test_ordinary_words_are_told_from(text):
+    assert rules.is_plain_words(text)
+
+
+@pytest.mark.parametrize(
+    "text",
+    ["", " ", "...", "hunter2", "correct-horse", "xKdPqLmZ", "HunterTwo", "abcdefghijklmnopqrstuvwxyz", "3600", "p*w"],
+)
+def test_anything_that_may_be_made_up_is_not_ordinary_words(text):
+    assert not rules.is_plain_words(text)
 
 
 def test_a_jwt_is_found_only_with_a_real_header():
@@ -203,6 +256,10 @@ def test_a_real_path_with_a_random_looking_segment_is_left_alone():
         pytest.param(secrets.token_urlsafe, id="base64url"),
         pytest.param(secrets.token_hex, id="hex"),
         pytest.param(lambda n: "a.b-c_d" * n, id="dotted"),
+        pytest.param(lambda n: "authorization: " * n, id="headers"),
+        pytest.param(lambda n: "Authorization: X " + "a=b, " * n, id="parameters"),
+        pytest.param(lambda n: "Authorization: X" + " " * n, id="spaces"),
+        pytest.param(lambda n: "Authorization: Bearer " + "'" * n, id="quotes"),
     ],
 )
 def test_the_rules_take_linear_time_on_long_runs(make):
