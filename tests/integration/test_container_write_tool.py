@@ -1,7 +1,6 @@
 """Every action of the `container_write` tool against a real daemon, and over SSH where a host is given to test with."""
 
 import re
-import time
 import uuid
 
 import pytest
@@ -285,14 +284,6 @@ def test_run_and_wait_gives_the_output_and_leaves_nothing(new, refused, run_id, 
     assert container_list({"label": [run_id]}, host=host) == []
 
 
-def test_run_and_wait_leaves_a_slow_one_running(new, inspect):
-    slow = new(["sh", "-c", "echo begun; sleep 300"], wait=True, auto_remove=True, timeout_seconds=2)
-    assert (slow["state"], slow["lines"]) == ("running", ["begun"])
-    assert slow["still_running"].startswith("after 2 seconds")
-    assert slow["still_running"].endswith("so remove it once it has ended")
-    assert inspect(slow["name"])["State"]["Running"] is True
-
-
 def test_exec(new, write, refused):
     name = new(_WAITS)["name"]
     script = 'echo "$LEVEL in $PWD"; sleep 0.2; echo bad >&2; sleep 0.2; id -un'
@@ -305,18 +296,6 @@ def test_exec(new, write, refused):
     assert "executable file not found" in refused("exec", container=name, command="no-such-binary")
     found = write("exec", container=name, command="seq 1 5000", match="99$", regex=True, limit=2)
     assert (found["lines"], found["searched"]) == (["4899", "4999"], 5000)
-
-
-def test_exec_returns_at_its_time_limit_while_the_command_runs_on(new, write, ask, host):
-    name = new(_WAITS)["name"]
-    started = time.monotonic()
-    found = write("exec", container=name, command=["sh", "-c", "echo begun; sleep 61"], timeout_seconds=2)
-    assert time.monotonic() - started < 10
-    assert found["lines"] == ["begun"]
-    assert "Docker cannot stop it" in found["still_running"]
-    where = {} if host is None else {"host": host}
-    processes = ask("container", action="top", container=name, **where).structured_content["processes"]
-    assert any("sleep 61" in str(process) for process in processes)
 
 
 def test_update_and_rename(new, write, refused, inspect):

@@ -19,7 +19,9 @@ Filtering and paging by the redacted copy matters: a filter then matches only th
 anyway, so it cannot be used to probe a redacted value, and a page's size is that of what the client receives.
 """
 
+import json
 import secrets
+import subprocess
 import tempfile
 import threading
 import time
@@ -35,6 +37,7 @@ from docker_mcp.backend._cli import (
     require_plugin,
     run_docker,
     run_in_session,
+    run_python,
     should_remote_exec,
 )
 from docker_mcp.exceptions import ToolInputError
@@ -167,6 +170,54 @@ def run_docker_to_file(  # noqa: DOC502
 
 
 # --- search filters ---------------------------------------------------------------------------------
+
+
+# Matching holds Python's one lock and cannot be interrupted, so a pattern that backtracks without end would stop
+# every other call too.  In a process of its own it can be stopped.
+_MATCH_SECONDS = 10.0
+_MATCHER = """
+import json, re, sys
+pattern, texts = json.load(sys.stdin.buffer)
+try:
+    found = re.compile(pattern, re.IGNORECASE).search
+except (re.error, OverflowError, RecursionError) as exc:
+    answer = str(exc)
+else:
+    answer = [index for index, text in enumerate(texts) if found(text)]
+json.dump(answer, sys.stdout)
+"""
+
+
+def hits(texts: list[str], match: str, regex: bool) -> list[int]:
+    """The texts that match, ignoring case.
+
+    Args:
+        texts: what to look in
+        match: what to look for
+        regex: whether it is a regular expression
+
+    Returns:
+        list: the position of each that does, in order
+
+    Raises:
+        ToolInputError: it is not a valid regular expression, or takes too long
+    """
+    if not regex:
+        folded = match.casefold()
+        return [index for index, text in enumerate(texts) if folded in text.casefold()]
+    try:
+        answer = json.loads(run_python(_MATCHER, json.dumps([match, texts]).encode(), timeout=_MATCH_SECONDS))
+    except subprocess.TimeoutExpired:
+        raise ToolInputError(
+            f"`match` was stopped after {_MATCH_SECONDS:.0f} seconds as a regular expression: simplify it, as a "
+            "repeat inside a repeat such as `(a+)+` can take for ever, or leave out `regex`."
+        ) from None
+    if isinstance(answer, str):
+        raise ToolInputError(
+            f"`match` is not a valid regular expression ({answer}): correct it, or leave out `regex` to search for it "
+            "as text."
+        )
+    return answer
 
 
 def matches(needle: str | None, values: Iterable[str | None]) -> bool:

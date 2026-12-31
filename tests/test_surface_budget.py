@@ -32,18 +32,18 @@ from tests.conftest import docker_clients
 from tests.test_archives import DIR, tar
 from tests.test_container_tool import Docker, made
 from tests.test_files import keep_as_stored
-from tests.test_tool_contract import CALLS, EXAMPLES, with_new_places
+from tests.test_tool_contract import CALLS, EXAMPLES, a_job, with_new_places
 
 # Each tool, prompt or resource added raises its ceiling to what it measures plus about two per cent: enough that
 # ordinary rewording does not trip the gate, little enough that real growth does.
 MAX_SINGLE_TOOL_WIRE_BYTES = 19_260
-MAX_TOOL_WIRE_BYTES = 46_940
+MAX_TOOL_WIRE_BYTES = 54_870
 MAX_PROMPT_WIRE_BYTES = 0
 MAX_RESOURCE_WIRE_BYTES = 0  # resources and templates together
 # The default rendering only: the host caveat adds to it, and `tests/test_server.py` checks the longest
 # rendering against `INSTRUCTIONS_CHAR_LIMIT`, so this ceiling only has to stop the default creeping up.
-MAX_INSTRUCTIONS_BYTES = 725
-MAX_TOTAL_WIRE_BYTES = 47_670
+MAX_INSTRUCTIONS_BYTES = 750
+MAX_TOTAL_WIRE_BYTES = 55_620
 # What each action's default result may take on the sample objects below, held to the same two per cent.
 MAX_DEFAULT_RESULT_BYTES = {
     "container list": 5_039,
@@ -83,6 +83,10 @@ MAX_DEFAULT_RESULT_BYTES = {
     "file_write expand": 830,
     "file_write keep": 260,
     "file_write delete": 62,
+    "job wait": 105,
+    "job wait with job": 87,
+    "job list": 1_450,
+    "job_write cancel": 200,
 }
 
 # Measured in a child, because this process also has the tools `tests/stand_in.py` registers.
@@ -249,6 +253,8 @@ def test_default_results_stay_within_budget(ask, monkeypatch, tmp_path) -> None:
         patch("docker_mcp.backend.containers.system_events", return_value=events),
     ):
         sizes = {}
+        for _ in range(10):
+            a_job(ended=True)
         for tool, action, arguments in CALLS:
             named = {key: "shop-service1-1" if value == "web" else value for key, value in arguments.items()}
             if tool == "file_write":

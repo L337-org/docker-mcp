@@ -40,5 +40,5 @@ def test_one_host_gets_a_few_calls_at_a_time_and_another_has_its_own(configure_h
             running -= 1
 
     on_host(dict.fromkeys(range(12), call), "a")
-    assert most == _together._PER_HOST
+    assert most == _together.PER_HOST
     assert _together._slot("a") is not _together._slot("b")

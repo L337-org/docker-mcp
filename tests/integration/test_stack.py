@@ -7,7 +7,8 @@ import uuid
 import pytest
 
 from docker_mcp.backend.stack import stack_deploy, stack_list, stack_ps, stack_remove, stack_services
-from docker_mcp.backend.system import _get_client, system_info, system_wait
+from docker_mcp.backend.system import _get_client, system_info
+from docker_mcp.backend.waits import wait_until
 
 # A minimal stack: one alpine service that sleeps. `deploy.replicas` is what makes it a swarm service.
 # Give every service here `init: true`: `sleep` as PID 1 ignores SIGTERM, so without an init every
@@ -51,7 +52,7 @@ def test_stack_lifecycle(deployed_stack):
     assert (service["name"], service["mode"], service["desired_tasks"]) == (f"{name}_sleeper", "replicated", 1)
     assert service["image"].startswith("alpine:3")
     # The scheduler creates the task just after deploy returns, so wait for the stack before reading it.
-    assert system_wait(kind="stack", target=name, until="converged", timeout_seconds=120, poll_interval=1.0)["met"]
+    assert wait_until("stack", name, "converged", 120).met
     [task] = stack_ps(name, filters={"desired-state": "running"})
     assert (task["name"], task["service"], task["state"], task["error"]) == (
         f"{name}_sleeper.1",
@@ -90,7 +91,7 @@ def test_stack_ps_names_a_global_service_task_by_its_node_on_every_node(tmp_path
     nodes = {n.id: n.attrs["Description"]["Hostname"] for n in _get_client().nodes.list()}
     try:
         assert stack_deploy(name, compose_files=[str(compose_file)])["returncode"] == 0
-        assert system_wait(kind="stack", target=name, until="converged", timeout_seconds=180, poll_interval=1.0)["met"]
+        assert wait_until("stack", name, "converged", 180).met
         [service] = stack_services(name)
         assert (service["mode"], service["running_tasks"], service["desired_tasks"]) == (
             "global",
@@ -123,14 +124,12 @@ def test_a_global_service_rejected_on_one_node_does_not_converge(tmp_path):
     )
     try:
         assert stack_deploy(name, compose_files=[str(compose_file)])["returncode"] == 0
-        waited = system_wait(kind="stack", target=name, until="converged", timeout_seconds=30, poll_interval=0.5)
-        assert (waited["met"], waited["timed_out"]) == (False, True), waited
-        [row] = waited["detail"]["services"]
+        waited = wait_until("stack", name, "converged", 30)
+        assert (waited.met, waited.timed_out) == (False, True), waited
+        [row] = waited.found["services"]
         assert (row["current_tasks"], row["desired_tasks"]) == (1, len(client.nodes.list())), row
-        service = system_wait(
-            kind="service", target=f"{name}_agent", until="running", timeout_seconds=10, poll_interval=0.5
-        )
-        assert (service["met"], service["timed_out"]) == (False, True), service
+        service = wait_until("service", f"{name}_agent", "converged", 10)
+        assert (service.met, service.timed_out) == (False, True), service
     finally:
         stack_remove([name])
         client.containers.run(
@@ -154,7 +153,7 @@ def test_stack_remove_removes_the_secrets_and_configs_a_stack_created(tmp_path):
     )
     try:
         assert stack_deploy(name, compose_files=[str(compose_file)], cwd=str(tmp_path))["returncode"] == 0
-        assert system_wait(kind="stack", target=name, until="converged", timeout_seconds=120, poll_interval=1.0)["met"]
+        assert wait_until("stack", name, "converged", 120).met
         [result] = stack_remove([name])
         assert result["failed"] == [], result
         assert result["removed"] == {
@@ -163,30 +162,28 @@ def test_stack_remove_removes_the_secrets_and_configs_a_stack_created(tmp_path):
             "configs": [f"{name}_app"],
             "networks": [f"{name}_default"],
         }
-        assert system_wait(kind="stack", target=name, until="removed", timeout_seconds=120, poll_interval=1.0)["met"]
+        assert wait_until("stack", name, "removed", 120).met
         [again] = stack_remove([name])
         assert again["found"] is False, again
     finally:
         stack_remove([name])
 
 
-def test_system_wait_stack_converges_then_is_removed(deployed_stack):
-    converged = system_wait(
-        kind="stack", target=deployed_stack, until="converged", timeout_seconds=120, poll_interval=1.0
-    )
-    assert (converged["met"], converged["timed_out"]) == (True, False)
-    assert [s["running_tasks"] for s in converged["detail"]["services"]] == [1]
+def test_waiting_for_stack_converges_then_is_removed(deployed_stack):
+    converged = wait_until("stack", deployed_stack, "converged", 120)
+    assert (converged.met, converged.timed_out) == (True, False)
+    assert [s["running_tasks"] for s in converged.found["services"]] == [1]
     # The running task must be found by the stack label too, or "removed" would be met while it still runs.
-    assert converged["detail"]["active_tasks"] == 1
+    assert converged.found["active_tasks"] == 1
 
     [result] = stack_remove([deployed_stack])
     assert result["found"] is True and result["failed"] == [], result
-    removed = system_wait(kind="stack", target=deployed_stack, until="removed", timeout_seconds=120, poll_interval=1.0)
-    assert (removed["met"], removed["timed_out"]) == (True, False)
-    assert removed["detail"] == {"services": [], "active_tasks": 0}
+    removed = wait_until("stack", deployed_stack, "removed", 120)
+    assert (removed.met, removed.timed_out) == (True, False)
+    assert (removed.found["services"], removed.found["active_tasks"]) == ([], 0)
 
 
-def test_system_wait_stack_converged_waits_out_a_rolling_update(tmp_path):
+def test_waiting_for_stack_converged_waits_out_a_rolling_update(tmp_path):
     # A redeploy keeps the old tasks running until each is replaced, so a count-only check would be met
     # while the update is still rolling. One replica at a time, 3 s apart, makes the rollout observable.
     name = f"dmcp-it-{uuid.uuid4().hex[:8]}"
@@ -203,15 +200,15 @@ def test_system_wait_stack_converged_waits_out_a_rolling_update(tmp_path):
     try:
         write('["sleep", "300"]')
         assert stack_deploy(name, compose_files=[str(compose_file)])["returncode"] == 0
-        first = system_wait(kind="stack", target=name, until="converged", timeout_seconds=120, poll_interval=1.0)
-        assert first["met"] is True
+        first = wait_until("stack", name, "converged", 120)
+        assert first.met is True
 
         write('["sleep", "301"]')
         assert stack_deploy(name, compose_files=[str(compose_file)])["returncode"] == 0
-        second = system_wait(kind="stack", target=name, until="converged", timeout_seconds=180, poll_interval=1.0)
-        assert (second["met"], second["timed_out"]) == (True, False)
+        second = wait_until("stack", name, "converged", 180)
+        assert (second.met, second.timed_out) == (True, False)
         # Every running task is on the redeployed spec, whether or not swarm has recorded the update yet.
-        [service] = second["detail"]["services"]
+        [service] = second.found["services"]
         assert (service["current_tasks"], service["desired_tasks"]) == (3, 3)
         assert service["update_state"] in (None, "completed")
     finally:

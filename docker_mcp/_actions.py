@@ -27,6 +27,7 @@ from typing import Annotated, Any, Literal, Union, get_args, get_origin, get_typ
 from pydantic import BaseModel, Field, ValidationError
 
 from docker_mcp import _hosts
+from docker_mcp._jobs import Job
 from docker_mcp._operations import OPERATIONS, Effect
 from docker_mcp.exceptions import ToolInputError
 
@@ -36,12 +37,13 @@ HOST = "host"
 # The parameters shared code handles for every action that returns rows, so none declares them.  Explained once in
 # the server's instructions, hence the few words here.  An action whose reading depends on one also takes it.
 Match = Annotated[str | None, Field(description="Only rows or lines containing this, ignoring case")]
+Regex = Annotated[bool, Field(description="Read `match` as a regular expression")]
 CONTEXT = "context"
 ROW_PARAMETERS: dict[str, inspect.Parameter] = {
     name: inspect.Parameter(name, inspect.Parameter.KEYWORD_ONLY, default=default, annotation=annotation)
     for name, default, annotation in (
         ("match", None, Match),
-        ("regex", False, Annotated[bool, Field(description="Read `match` as a regular expression")]),
+        ("regex", False, Regex),
         ("limit", None, Annotated[int | None, Field(ge=1, description="Most rows or lines to return")]),
         ("cursor", None, Annotated[str | None, Field(description="`next_cursor` of the previous page")]),
         (CONTEXT, 0, Annotated[int, Field(ge=0, description="Lines to show either side of each match")]),
@@ -69,6 +71,8 @@ class Action:
         text: the rows are lines from the start of a file, so `context` applies to them too.
         largest_first: what to put the rows in order of, largest first, once those of every host are together.
         none_matched: what else to give, from all the rows, when `match` finds none of them.
+        waits: it can take long but only waits for something, so changes nothing and is not worth a reference.
+        follows: the parameter holding the reference of the job it waits for, whose outcome it then gives.
     """
 
     run: Callable[..., Any]
@@ -77,11 +81,25 @@ class Action:
     text: bool = False
     largest_first: Callable[[dict[str, Any]], float] | None = None
     none_matched: Callable[[list[Any]], dict[str, Any]] | None = None
+    waits: bool = False
+    follows: str | None = None
+
+    @cached_property
+    def _parameters(self) -> dict[str, inspect.Parameter]:
+        return dict(inspect.signature(self.run).parameters)
+
+    @cached_property
+    def takes_job(self) -> str | None:  # noqa: DOC201 - an attribute
+        """The parameter that is its own `Job`, which one that can take long has, or None."""
+        found = (
+            name for name, each in self._parameters.items() if Job in (each.annotation, *get_args(each.annotation))
+        )
+        return next(found, None)
 
     @cached_property
     def takes(self) -> dict[str, inspect.Parameter]:  # noqa: DOC201 - an attribute
-        """What the function takes, by name."""
-        return dict(inspect.signature(self.run).parameters)
+        """What the function takes, by name, without its `Job`, which no client gives."""
+        return {name: parameter for name, parameter in self._parameters.items() if name != self.takes_job}
 
     @cached_property
     def needs(self) -> frozenset[str]:  # noqa: DOC201 - an attribute
@@ -117,8 +135,13 @@ def action(
     text: bool = False,
     largest_first: Callable[[dict[str, Any]], float] | None = None,
     none_matched: Callable[[list[Any]], dict[str, Any]] | None = None,
+    waits: bool = False,
+    follows: str | None = None,
 ) -> Callable[[Callable[..., Any]], Action]:
     """Make a function an action of a tool.
+
+    One that takes a `Job` can take long: if it does, its call gives a task or a reference instead of holding the
+    client up.  It says what it is doing with `Job.about`, and ends when `Job.stopping` is set.
 
     Args:
         rows: the result's key holding its rows, for one that returns a list of things
@@ -126,11 +149,13 @@ def action(
         text: its rows are the lines of a file, in order
         largest_first: gives the figure in a row that puts the rows in order, largest first
         none_matched: gives what else the result has when `match` finds none of the rows
+        waits: it takes a `Job` but only waits for something
+        follows: the parameter holding the reference of a job it waits for
 
     Returns:
         Callable: a decorator turning the function into an `Action`
     """
-    return lambda run: Action(run, rows, in_time_order, text, largest_first, none_matched)
+    return lambda run: Action(run, rows, in_time_order, text, largest_first, none_matched, waits, follows)
 
 
 def _optional(parameter: inspect.Parameter) -> inspect.Parameter:
@@ -221,8 +246,9 @@ class Tool:
 
     @cached_property
     def several_hosts(self) -> bool:  # noqa: DOC201 - an attribute
-        """Whether one call can cover several hosts, which only one that changes nothing may."""
-        return self.takes_host and self.effect is Effect.READ_ONLY
+        """Whether one call can cover several hosts, which only one that changes nothing and takes no time may."""
+        quick = all(action.takes_job is None for action in self.actions.values())
+        return self.takes_host and quick and self.effect is Effect.READ_ONLY
 
     def joins(self, name: str) -> bool:
         """Whether an action's rows from several hosts make one list, as those about no one object do.
@@ -411,9 +437,11 @@ def _refuse_for_action(tool: Tool, model: type[BaseModel], arguments: Mapping[st
         raise ToolInputError(f'action "{name}" needs `{key}`. Nothing was run.')
 
 
-def _refuse_hosts(tool: Tool, host: str | list[str] | None) -> None:
+def _refuse_hosts(tool: Tool, name: str, host: str | list[str] | None) -> None:
     if host is None:
         return
+    if tool.takes_host and HOST not in tool.actions[name].takes:
+        raise ToolInputError(f'action "{name}" covers every host, so leave out `{HOST}`. Nothing was run.')
     if not _hosts.is_multi():
         raise ToolInputError("Only one host is configured, so omit `host`. Nothing was run.")
     asked = host if isinstance(host, list) else [host]
@@ -512,4 +540,4 @@ def check_arguments(  # noqa: DOC502 - raised by the helpers
     _refuse_unknown(tool.name, given, accepted)
     _refuse_invalid(tool.name, model, arguments)
     _refuse_for_action(tool, model, arguments)
-    _refuse_hosts(tool, arguments.get(HOST))
+    _refuse_hosts(tool, arguments["action"], arguments.get(HOST))

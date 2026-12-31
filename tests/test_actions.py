@@ -128,8 +128,8 @@ def test_a_tool_that_changes_things_acts_on_one_host_at_a_time(configure_hosts):
     tool = Tool("container_write", "", "", {"stop": acts})
     for host in ("*", ["dev", "prod"]):
         with pytest.raises(ToolInputError, match="one host at a time"):
-            _actions._refuse_hosts(tool, host)
-    _actions._refuse_hosts(tool, ["dev"])
+            _actions._refuse_hosts(tool, "stop", host)
+    _actions._refuse_hosts(tool, "stop", ["dev"])
 
 
 # --- what a tool is made of --------------------------------------------------------------------------

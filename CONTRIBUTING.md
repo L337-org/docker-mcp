@@ -24,12 +24,14 @@ The practical mental model for finding your way around:
 │   ├── _call.py           # the one route every call takes, top to bottom (private)
 │   ├── _failures.py       # library failures given a project type, and what to do about each (private)
 │   ├── _fields.py         # `fields` and `full`: which parts of an object a result carries (private)
+│   ├── _jobs.py           # the operations that outlast their call, until their outcome is collected (private)
 │   ├── _list.py           # what every `list` does: filters, counting, more fields for each row (private)
 │   ├── _logs.py           # how every tool shows log lines (private)
 │   ├── _operations.py     # what each operation does to state, and the hosts that refuse it (private)
 │   ├── _output.py         # what a result looks like and how it is published (private)
 │   ├── _plans.py          # removing what a prune found, and the plan a dry run gives (private)
 │   ├── _rows.py           # the rows of a result: joined over hosts, searched and paged (private)
+│   ├── _tasks.py          # the protocol's tasks extension: such an operation as a client that supports it sees it (private)
 │   ├── _together.py       # calls made at the same time, with a limit for each host (private)
 │   ├── _words.py          # how every tool writes sizes, times, ages, IDs and labels (private)
 │   ├── _env.py            # environment-variable lookup with alias support (private)
@@ -66,11 +68,13 @@ The practical mental model for finding your way around:
 │   │   ├── buildx.py      # `docker buildx` CLI plugin (shells out via _cli.py)
 │   │   ├── scout.py       # `docker scout` CLI plugin (shells out via _cli.py)
 │   │   ├── docs.py        # Docker's reference documentation pages, over HTTPS (no daemon)
+│   │   ├── waits.py       # waiting for any of these to be as it is wanted
 │   │   └── registry.py    # OCI v2 registries + Docker Hub HTTPS APIs (no daemon)
 │   ├── objects/           # what a client is shown of each kind of Docker object, one module for each
 │   └── tools/             # what the server offers to clients, built on `backend/`
 │       ├── containers.py  # the `container` and `container_write` tools
-│       └── files.py       # the `file` and `file_write` tools
+│       ├── files.py       # the `file` and `file_write` tools
+│       └── jobs.py        # the `job` and `job_write` tools
 ├── tests/                 # pytest suite, mirrors `docker_mcp/backend/` and `docker_mcp/tools/`
 │   └── integration/       # tests that hit a real Docker daemon or docker.io
 ├── assets/                # bundle assets (e.g. the .mcpb icon) packed into the Desktop Extension

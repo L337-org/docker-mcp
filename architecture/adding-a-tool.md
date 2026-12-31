@@ -72,6 +72,10 @@ of that works, change the shared module, once.
      take must be the same in each, so give it a name of its own above them.  Where only some of them need it, the
      others take `<its name> | None = None`;
    - `host: str | None` says it reaches Docker.  It is called once for each host;
+   - `job: Job` says that it can take long.  It then waits for as long as its work does, and its call gives a task or a
+     reference if that is not quick.  It says what it is doing with `job.about`, and looks at `job.stopping`: when that
+     is set it stops the work and raises `OperationCancelledError`, saying what state that left, or says with
+     `job.cannot_stop` why it could not;
    - its return annotation is the shape;
    - its docstring is the line a client reads about it: what comes back, for one that reads, and what it does, for one
      that changes something.  One whose name says it all, such as `start`, has none.  The names of its parameters are
@@ -140,6 +144,8 @@ Look here before writing a helper in a tool.  What two tools need goes in one of
 | `docker_mcp/_words.py` | Sizes, times, ages, short IDs, and what an object's labels say it belongs to |
 | `docker_mcp/_plans.py` | For a `prune`: removing what it found one by one, and the plan a dry run gives for a later call to carry out |
 | `docker_mcp/_together.py` | Several calls to one host at the same time |
+| `docker_mcp/_jobs.py` | An operation that can outlast its call, for its action to follow and stop |
+| `docker_mcp/backend/waits.py` | Waiting for an object to be as it is wanted |
 
 ## What the shared code does with a result
 

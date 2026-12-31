@@ -18,7 +18,7 @@ from docker_mcp.backend import _cli
 from docker_mcp.backend.buildx import buildx_bake, buildx_build
 from docker_mcp.backend.compose import compose_down, compose_exec, compose_run, compose_up
 from docker_mcp.backend.containers import container_logs, container_remove
-from docker_mcp.backend.system import system_wait
+from docker_mcp.backend.waits import wait_until
 
 # Newlines, quotes, expansions and backslashes: what a shell or a `KEY=VALUE` token could mangle.
 _SECRET = "s3 cret\nline2 \"q\" 'q' $(nope) `nope` \\ end"
@@ -69,7 +69,7 @@ def test_compose_run_delivers_vars_and_env_without_a_command_line(tmp_path: Path
         )
         assert result["returncode"] == 0, result["stderr"]
         container = result["stdout"].strip()
-        system_wait(kind="container", target=container, until="not-running", timeout_seconds=60)
+        wait_until("container", container, "exited", 60)
         logs = "\n".join(line["text"] for line in container_logs(container)["lines"])
         assert logs == f"{_SECRET}|{env_value}", logs
         container_remove(container, force=True)

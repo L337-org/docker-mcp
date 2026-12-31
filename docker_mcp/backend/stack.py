@@ -13,6 +13,7 @@
 # dict and never raises on a non-zero exit. With no local `docker` binary and an ssh:// target it runs
 # on the far host via the remote-exec fallback in `_cli.py`, staging its working directory.
 
+import threading
 import time
 from typing import Literal, get_args
 
@@ -27,6 +28,7 @@ from docker_mcp.backend._cli import (
     safe_positional,
     should_remote_exec,
 )
+from docker_mcp.backend._utils import pause
 from docker_mcp.backend.services import (
     _UPDATE_DONE,
     _UPDATE_STUCK,
@@ -106,7 +108,7 @@ def stack_deploy(  # noqa: DOC101,DOC103,DOC501,DOC503
 
     Requires the target daemon to be a swarm manager. Re-running with the same `name` updates the
     stack in place. Returns once the service specs are submitted, never waiting for the rollout: wait
-    for it with `system_wait(kind="stack", target=name, until="converged")`, or see its state without
+    for it with `job_wait(stack=name, condition="converged")`, or see its state without
     waiting with `stack_services` / `stack_ps`. The swarm analogue of `compose_up`.
     Does not raise on a non-zero CLI exit - inspect `returncode`/`stderr`.
 
@@ -137,7 +139,7 @@ def stack_deploy(  # noqa: DOC101,DOC103,DOC501,DOC503
         args.append("--prune")
     if resolve_image is not None:
         args.append(f"--resolve-image={resolve_image}")
-    # Always detached: a foreground deploy blocks until the rollout converges, which `system_wait` does
+    # Always detached: a foreground deploy blocks until the rollout converges, which `job_wait` does
     # with a timeout and a result.
     args.append("--detach=true")
     args.append(safe_positional(name, "stack name"))
@@ -174,7 +176,7 @@ def stack_list(host: str | None = None) -> list:  # noqa: DOC101,DOC103
     List the stacks deployed to the swarm, with how many services each has.
 
     Requires a swarm manager. `compose_list` is the non-swarm equivalent; drill into one stack with
-    `stack_services`, or wait for one with `system_wait(kind="stack")`.
+    `stack_services`, or wait for one with `job_wait`.
 
     Returns:
         list: One {"name", "services"} per stack, sorted by name
@@ -192,7 +194,7 @@ def stack_services(name: str, filters: dict | None = None, host: str | None = No
     List the services of a stack, with how many of their tasks are running against how many are wanted.
 
     Service-level rollup; use `stack_ps` for the individual tasks, `service_inspect` for one service's
-    full spec, and `system_wait(kind="stack", until="converged")` to wait for the stack to settle.
+    full spec, and `job_wait` to wait for the stack to settle.
     Requires a swarm manager.
 
     Args:
@@ -238,7 +240,7 @@ def stack_remove(names: list[str], host: str | None = None) -> list:  # noqa: DO
 
     Destructive: this deletes every service in the named stack(s) - the reverse of `stack_deploy` and the
     swarm analogue of `compose_down`. Returns once removal is requested, never waiting for teardown:
-    `system_wait(kind="stack", target=<name>, until="removed")` waits for it. A part that cannot be
+    `job_wait(stack=<name>, condition="removed")` waits for it. A part that cannot be
     removed is reported under `failed` and the rest still go, as `docker stack rm` does.
 
     Args:
@@ -295,8 +297,9 @@ def _wait_stack(
     timeout_seconds: float,
     poll_interval: float,
     host: str | None = None,
+    stop: threading.Event | None = None,
 ) -> dict:
-    """Wait for a swarm stack to converge or be removed; `system_wait(kind="stack")` calls this.
+    """Wait for a swarm stack to converge or be removed.
 
     Never raises on timeout. Finds the stack's services and tasks by the label `docker stack deploy`
     stamps, through the Engine API. "converged" is met when every service in the stack has its
@@ -312,6 +315,7 @@ def _wait_stack(
         timeout_seconds: seconds to wait before returning with timed_out=true
         poll_interval: seconds between re-checks, capped by the time left
         host: the host label to target, or None for the default
+        stop: set to end the wait early
 
     Returns:
         dict: {"stack", "until", "met", "timed_out", "services", "active_tasks", "waited_seconds"}, where
@@ -396,4 +400,4 @@ def _wait_stack(
                 "waited_seconds": round(time.monotonic() - start, 2),
             }
         # Bound the sleep by the time left so a large poll_interval can't push past the timeout.
-        time.sleep(min(poll_interval, remaining))
+        pause(min(poll_interval, remaining), stop)

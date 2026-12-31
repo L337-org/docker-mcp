@@ -118,7 +118,7 @@ def _start(cleanup, name: str, *extra: str) -> None:
 def test_wait_healthy_reports_running_without_a_healthcheck_as_not_met(cleanup, wait_healthy_snippet):
     """No HEALTHCHECK means health can never be observed, so the wait is not met - promptly, not by timeout.
 
-    The server's `system_wait(until="healthy")` answers the same way, and the two are kept in step.
+    The server's `wait` of `job` for `healthy` answers the same way, and the two are kept in step.
     """
     _start(cleanup, "sktest-nohc")
     result = _run_shell(f"{wait_healthy_snippet}\nwait_healthy sktest-nohc 20")

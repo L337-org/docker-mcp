@@ -77,11 +77,43 @@ class StateUnreadError(RemoteFailureError):
 
 
 class CommandFailedError(DockerMcpError):
-    """A command run in a container finished with an exit code other than 0.
+    """A command finished with an exit code other than 0.
 
     Apart from `RemoteFailureError` because nothing went wrong in running it: what to do next is in its
     output, and trying again or telling the user is no better a guess than any other.
     """
+
+    def __init__(self, message: str, lines: list[str] | None = None) -> None:
+        """Say how it ended.
+
+        Args:
+            message: how, without its output
+            lines: its whole output, redacted, of which the client is given the end; None if it could not be read
+        """
+        super().__init__(message)
+        self.lines = lines
+
+
+class ConditionLostError(DockerMcpError):
+    """What was waited for can no longer happen, such as a container being healthy once it has exited."""
+
+
+class JobFailedError(DockerMcpError):
+    """The operation a call waited for had failed.  The message is the one that operation's own call would give."""
+
+
+class OperationCancelledError(DockerMcpError):
+    """An operation ended early because it was cancelled.  The message says what state that left."""
+
+    def __init__(self, message: str, lines: list[str] | None = None) -> None:
+        """Say what it left.
+
+        Args:
+            message: what state things are in now
+            lines: what a command had written, redacted, or None for something other than a command
+        """
+        super().__init__(message)
+        self.lines = lines
 
 
 class CapabilityError(DockerMcpError):

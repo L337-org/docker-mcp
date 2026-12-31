@@ -25,12 +25,14 @@ from docker.utils import convert_volume_binds, parse_bytes
 
 from docker_mcp import _hosts
 from docker_mcp._failures import ANTICIPATED, reason
+from docker_mcp._jobs import Job
 from docker_mcp._words import moment
 from docker_mcp.backend import _uploads, files
 from docker_mcp.backend._archives import Member, Text, TimeUpError, contents_arriving, is_contents, text_arriving
 from docker_mcp.backend._labels import with_provenance
 from docker_mcp.backend._log_lines import LogReading, Stream, arrived_lines, read_lines, to_ask_for
 from docker_mcp.backend._record import Done, done_to, note, recorded
+from docker_mcp.backend._results import hits
 from docker_mcp.backend._storage import Stored
 from docker_mcp.backend._utils import (
     MAX_PAYLOAD_BYTES,
@@ -38,9 +40,17 @@ from docker_mcp.backend._utils import (
     close_stream_quietly,
     drop_none,
     join_bounded,
+    pause,
 )
 from docker_mcp.backend.system import _event_time, _get_client, guard_not_self, system_events
-from docker_mcp.exceptions import RemoteFailureError, StateUnreadError, ToolInputError
+from docker_mcp.exceptions import (
+    CapabilityError,
+    DockerMcpError,
+    OperationCancelledError,
+    RemoteFailureError,
+    StateUnreadError,
+    ToolInputError,
+)
 from docker_mcp.redaction import settings
 from docker_mcp.redaction.wire import redact_arrival, refuse_markers
 
@@ -711,18 +721,15 @@ def container_commit(
     return redact_arrival(image.attrs, host)
 
 
-def container_wait(id_or_name: str, timeout_seconds: float, host: str | None = None) -> bool:
-    """Wait for a container to stop.
+def container_wait(id_or_name: str, stop: threading.Event, host: str | None = None) -> None:
+    """Wait for a container to stop, however long that takes.
 
     Args:
         id_or_name: the container
-        timeout_seconds: how long to wait for
+        stop: set to end the wait early, which then raises `OperationCancelledError`
         host: the host label to target, or None for the default
-
-    Returns:
-        bool: whether it stopped in that time
     """
-    return _wait_container(id_or_name, "not-running", timeout_seconds, poll_interval=1.0, host=host)["met"]
+    _wait_container(id_or_name, "not-running", math.inf, poll_interval=1.0, host=host, stop=stop)
 
 
 # What Docker's own prune takes: a container in any other state is running, or already being removed.
@@ -795,18 +802,125 @@ class Execution(LogReading):
     Attributes:
         id: the container's whole ID
         name: the container's name
-        exit_code: its exit code, or None when it was still running when reading stopped
-        cut: whether output past the most that is read was dropped
+        exit_code: its exit code, or None when the container was removed while it ran
+        cut: which of its output is missing, or None when all of it is there
     """
 
     id: str
     name: str
     exit_code: int | None
-    cut: bool
+    cut: str | None
 
 
-# DOC503: what reading the output raised is raised again here, and pydoclint cannot name it.
-def container_exec(  # noqa: DOC503
+# What a command and everything it starts inherit, so that they can be found in the container again.  Docker cannot
+# stop one, and the process ID it gives is the host's, which means nothing in the container.
+JOB_VARIABLE = "DOCKER_MCP_SERVER_JOB"
+# Every process with the mark, given as `$1`, except those of this script, which has it only as an argument.  They are
+# signalled in one call: one at a time, a shell would go on to its next command when the first had gone.  Prints them.
+_SIGNAL_MARKED = """
+found=
+for each in /proc/[0-9]*; do
+  if tr '\\0' '\\n' < "$each/environ" 2>/dev/null | grep -qxF "$1"; then found="$found ${each#/proc/}"; fi
+done 2>/dev/null
+[ -z "$found" ] && exit 0
+[ -n "$2" ] && kill "-$2" $found 2>/dev/null
+echo "$found"
+"""
+# As `docker stop` gives a container.
+_STOP_SECONDS = 10.0
+# How often to look at a command that has written nothing, as a connection can be lost without a sign.
+_LOOK_SECONDS = 10.0
+# How long the last of its output may take to come once a command has ended.
+_LAST_OUTPUT_SECONDS = 5.0
+
+
+class _Reader:
+    """Reads what a command writes, in a thread of its own, so that no transport can hold up whoever waits for it."""
+
+    def __init__(self, stream: Iterable[Any], *, tty: bool, name: str) -> None:
+        """Begin reading.
+
+        Args:
+            stream: pairs of stdout and stderr, as docker-py gives them with `demux`
+            tty: it has a terminal, so nothing comes from stderr
+            name: what to call the thread
+        """
+        self._stream = stream
+        self._names: tuple[Stream, Stream] = ("stdout", "stderr")
+        self._chunks: list[tuple[Stream, bytes]] = []
+        # Each stream has its own cap, so one that floods stdout cannot crowd out the stderr that says why it failed.
+        self._room = dict.fromkeys(self._names, MAX_PAYLOAD_BYTES)
+        self._lock = threading.Lock()
+        self._abandoned = False
+        self.cut = False
+        # It ended before the command did, which Docker never has it do.
+        self.lost = False
+        self.error: Exception | None = None
+        self._thread = threading.Thread(target=self._read, name=name, daemon=True)
+        self._thread.start()
+
+    def _read(self) -> None:
+        try:
+            for pair in self._stream:
+                with self._lock:
+                    # On ssh:// the stream cannot be closed, so without this one nobody waits for would be read on.
+                    if self._abandoned:
+                        return
+                    for name, data in zip(self._names, pair, strict=True):
+                        # What does not fit is read and dropped, as a command nobody reads from stops in its tracks.
+                        if data and self._room[name]:
+                            self._chunks.append((name, data[: self._room[name]]))
+                        self.cut = self.cut or len(data or b"") > self._room[name]
+                        self._room[name] -= min(len(data or b""), self._room[name])
+        except Exception as exc:  # noqa: BLE001 - for whoever waits, unless closing the stream caused it
+            self.error = exc
+
+    def ended(self, seconds: float) -> bool:
+        """Wait for the end of the output.
+
+        Args:
+            seconds: how long
+
+        Returns:
+            bool: whether it has ended
+        """
+        self._thread.join(seconds)
+        return not self._thread.is_alive()
+
+    def leave(self) -> None:
+        """Stop reading, whatever is still to come."""
+        with self._lock:
+            self._abandoned = True
+        close_stream_quietly(self._stream)
+
+    def output(self) -> list[tuple[Stream, bytes]]:
+        """What has been read so far.
+
+        Returns:
+            list: each piece with its stream, in the order they came
+        """
+        with self._lock:
+            return list(self._chunks)
+
+
+def _written_so_far(reader: _Reader, most: int, host: str | None) -> list[str]:
+    # Only what is sure to be whole, as part of a credential would not be recognised as one: no line without its end,
+    # and nothing from the start of a key on that has not ended yet.
+    pieces: dict[Stream, bytes] = {}
+    for stream, data in reader.output():
+        pieces[stream] = pieces.get(stream, b"") + data
+    whole: list[tuple[Stream, bytes]] = []
+    for stream, data in pieces.items():
+        data = data[: data.rfind(b"\n") + 1]
+        begins = data.rfind(b"-----BEGIN")
+        if begins >= 0 and b"-----END" not in data[begins:]:
+            data = data[:begins]
+        whole.append((stream, data))
+    lines = arrived_lines(whole, host)["lines"]
+    return [line["text"] for line in lines[-most:]]
+
+
+def container_exec(
     id_or_name: str,
     command: str | list[str],
     user: str | None = None,
@@ -814,10 +928,10 @@ def container_exec(  # noqa: DOC503
     working_dir: str | None = None,
     privileged: bool = False,
     tty: bool = False,
-    timeout_seconds: float = 50,
+    job: Job | None = None,
     host: str | None = None,
 ) -> Execution:
-    """Run a command in a running container, and wait a bounded time for it to finish.
+    """Run a command in a running container, and wait for it to end, however long that takes.
 
     Args:
         id_or_name: the container
@@ -827,88 +941,167 @@ def container_exec(  # noqa: DOC503
         working_dir: where to run it, or None for the container's own
         privileged: give it extended privileges
         tty: give it a terminal, which puts all its output in stdout
-        timeout_seconds: how long to wait.  A command still running then runs on: the Engine cannot stop one
+        job: the operation it is part of, by which it can be cancelled and followed
         host: the host label to target, or None for the default
 
     Returns:
-        Execution: its output so far, in the order it arrived, and its exit code if it finished
+        Execution: its output, in the order it arrived, and its exit code
 
     Raises:
-        ToolInputError: the time to wait is not one that can be waited for
+        OperationCancelledError: it was cancelled, and has been stopped
+        StateUnreadError: it was started, but cannot be followed any more
     """
-    # Refused before anything runs, as the wait below would refuse it only once the command had started.
-    if not (math.isfinite(timeout_seconds) and 0 < timeout_seconds <= threading.TIMEOUT_MAX):
-        raise ToolInputError(f"`timeout_seconds` must be a number above 0, not {timeout_seconds}.")
     client = _get_client(host)
     container = client.containers.get(id_or_name)
+    full_id = cast(str, container.id)
+    if job is None:
+        job = Job("", "", "")
+    name = redact_arrival(container.name or "", host)
+    mark = f"{JOB_VARIABLE}={job.ref}"
+    given = [f"{key}={value}" for key, value in environment.items()] if isinstance(environment, dict) else environment
     # Not Container.exec_run: it has no timeout, and its non-blocking mode discards the exec id and returns
-    # neither output nor exit code. The documented APIClient calls give a stream this can bound.
+    # neither output nor exit code. The documented APIClient calls give a stream this can leave.
     exec_id = client.api.exec_create(
-        container.id,
+        full_id,
         command,
         tty=tty,
         privileged=privileged,
         user=user or "",
-        environment=environment,
+        environment=[*(given or []), *([mark] if job.ref else [])] or None,
         workdir=working_dir,
     )["Id"]
+    if job.stopping.is_set():
+        raise OperationCancelledError("the command was not started.")
     # With `stream` and `demux`, exec_start returns a CancellableStream of (stdout, stderr) pairs.
     stream = cast(Iterable[Any], client.api.exec_start(exec_id, tty=tty, stream=True, demux=True))
-    names: tuple[Stream, Stream] = ("stdout", "stderr")
-    chunks: list[tuple[Stream, bytes]] = []
-    room = dict.fromkeys(names, MAX_PAYLOAD_BYTES)
-    # Under a TTY nothing comes from stderr, so it must not be waited for once stdout is full.
-    full: set[Stream] = {"stderr"} if tty else set()
-    lock = threading.Lock()
-    state: dict[str, Any] = {"cut": False, "error": None, "abandoned": False}
+    reader = _Reader(stream, tty=tty, name=f"container_exec {exec_id[:12]}")
+    job.follow(lambda: _written_so_far(reader, 200, host))
 
-    def read() -> None:
-        try:
-            for pair in stream:
-                with lock:
-                    # The call has returned without this thread. On ssh:// the stream cannot be closed, so
-                    # without this a command still flooding the stream would keep being read and thrown away.
-                    if state["abandoned"]:
-                        return
-                    for name, data in zip(names, pair, strict=True):
-                        if not data or name in full:
-                            continue
-                        # Each stream has its own cap, so one that floods stdout cannot crowd out the stderr that
-                        # says why it failed.
-                        chunks.append((name, data[: room[name]]))
-                        if len(data) > room[name]:
-                            state["cut"] = True
-                            full.add(name)
-                        room[name] -= min(len(data), room[name])
-                    # Nothing more would be kept, so stop rather than wait for the command to finish.
-                    if len(full) == len(names):
-                        return
-        except Exception as exc:  # noqa: BLE001 - handed to the caller below, unless the close caused it
-            state["error"] = exc
+    def stop_it() -> DockerMcpError | None:
+        return _stop_marked(client, full_id, mark, user or "", privileged)
 
-    # The read runs in a thread the call waits on for at most `timeout_seconds`, so the bound holds on every
-    # transport: closing the stream ends the read on a local or TCP daemon, but docker-py cannot close an
-    # ssh:// stream, where the thread instead ends at its next chunk, or stays blocked waiting for one until
-    # the command ends or the connection drops.
-    reader = threading.Thread(target=read, name=f"container_exec {exec_id[:12]}", daemon=True)
-    reader.start()
-    reader.join(timeout_seconds)
-    timed_out = reader.is_alive()
-    with lock:
-        state["abandoned"] = True
-    close_stream_quietly(stream)
-    error = state["error"]
-    if error is not None and not timed_out:
-        raise error
-    # Null while it runs, which after a cut it still may.
-    exit_code = None if timed_out else client.api.exec_inspect(exec_id).get("ExitCode")
-    return {
-        **arrived_lines(chunks, host),
-        "id": container.id or "",
-        "name": redact_arrival(container.name or "", host),
-        "exit_code": exit_code,
-        "cut": state["cut"],
-    }
+    lost = None
+    try:
+        exit_code, cancelled = _to_the_end(client, exec_id, reader, job, stop_it)
+        # Before it is left, as closing the stream can be an error too.
+        lost = reader.error
+    except ANTICIPATED as exc:
+        raise StateUnreadError(
+            f"the command was started in {name!r}, but following it failed: {reason(exc)} It may still be running."
+        ) from exc
+    finally:
+        reader.leave()
+    reading = arrived_lines(reader.output(), host)
+    if cancelled:
+        texts = [line["text"] for line in reading["lines"]]
+        raise OperationCancelledError(f"the command and all it started in {name!r} were stopped.", texts)
+    cut = f"anything after the first {MAX_PAYLOAD_BYTES // 1024**2} MiB" if reader.cut else None
+    if reader.lost:
+        cut = "anything after the connection to Docker was lost"
+    if lost is not None:
+        cut = f"anything after reading it failed: {redact_arrival(reason(lost), host)}"
+    return {**reading, "id": full_id, "name": name, "exit_code": exit_code, "cut": cut}
+
+
+def _to_the_end(
+    client: Any, exec_id: str, reader: _Reader, job: Job, stop_it: Callable[[], DockerMcpError | None]
+) -> tuple[int | None, bool]:
+    """Wait for a command to end, or to be cancelled.
+
+    Args:
+        client: the Docker client
+        exec_id: Docker's ID for the command
+        reader: what reads its output
+        job: the operation it is part of
+        stop_it: stops it, and gives the reason if it could not
+
+    Returns:
+        tuple: its exit code, and whether it ended because it was cancelled
+    """
+    looked_at, looked_again = time.monotonic(), False
+    while True:
+        output_ended = reader.ended(0.25)
+        cancelled = job.stopping.is_set()
+        if not (output_ended or cancelled) and time.monotonic() - looked_at < _LOOK_SECONDS:
+            continue
+        looked_at = time.monotonic()
+        # One that has just ended by itself was not stopped.
+        running, exit_code = _how_it_is(client, exec_id)
+        if running and cancelled:
+            why_not = stop_it()
+            if why_not is None:
+                reader.ended(_LAST_OUTPUT_SECONDS)
+            running, exit_code = _how_it_is(client, exec_id)
+            if running:
+                not_found = RemoteFailureError("none of its processes could be found in the container to stop.")
+                job.cannot_stop(why_not or not_found)
+            else:
+                return exit_code, True
+        if not running:
+            reader.ended(_LAST_OUTPUT_SECONDS)
+            return exit_code, False
+        if output_ended:
+            # Its output ends with it even where it closed that itself.  So one that runs on, and is not just about to
+            # end, lost its connection, which docker-py takes for the end and says nothing of.
+            reader.lost = looked_again
+            looked_again = True
+            job.stopping.wait(1.0)
+
+
+def _how_it_is(client: Any, exec_id: str) -> tuple[bool, int | None]:
+    # Whether a command is running, and its exit code.
+    try:
+        found = client.api.exec_inspect(exec_id)
+    except docker.errors.NotFound:
+        # Its container was removed, which ended it.
+        return False, None
+    return found["Running"], found.get("ExitCode")
+
+
+def _stop_marked(client: Any, full_id: str, mark: str, user: str, privileged: bool) -> DockerMcpError | None:
+    """Stop a command and all it started: ask each to end, and kill what has not in time.
+
+    Args:
+        client: the Docker client
+        full_id: the container's ID
+        mark: the variable that they have, with its value
+        user: who the command runs as.  Another user may not be allowed to signal it
+        privileged: whether it has extended privileges
+
+    Returns:
+        DockerMcpError or None: why it could not be stopped, or None once nothing of it is left
+    """
+
+    def signal(name: str) -> tuple[int, str]:
+        ask = ["sh", "-c", _SIGNAL_MARKED, "sh", mark, name]
+        exec_id = client.api.exec_create(full_id, ask, user=user, privileged=privileged)["Id"]
+        found = client.api.exec_start(exec_id)
+        return client.api.exec_inspect(exec_id)["ExitCode"], found.decode("utf-8", "replace").strip()
+
+    try:
+        code, left = signal("TERM")
+        deadline = time.monotonic() + _STOP_SECONDS
+        while code == 0 and left and time.monotonic() < deadline:
+            time.sleep(0.5)
+            code, left = signal("")
+        if code == 0 and left:
+            signal("KILL")
+            time.sleep(0.2)
+            code, left = signal("")
+    except docker.errors.NotFound:
+        # The container has gone, and the command with it.
+        return None
+    except docker.errors.APIError as exc:
+        if exc.status_code == 409 and "not running" in str(exc):
+            return None
+        return RemoteFailureError(f"the command could not be stopped: {reason(exc)}")
+    if code != 0:
+        return CapabilityError(
+            "only a shell in the container could stop the command, and its image has none that works."
+        )
+    if left:
+        return RemoteFailureError(f"what it runs could not be killed: process {left} in the container.")
+    return None
 
 
 def _wait_result(
@@ -959,6 +1152,39 @@ def _wait_result(
 _LOG_MATCH_TAIL_LINES = 1000
 
 
+# How long one wait of the daemon's lasts, which is how late a cancelled one can be.
+_SLICE_SECONDS = 5
+
+
+def _daemon_wait(container: Container, until: str, seconds: int) -> dict[str, Any] | None:
+    """Have the daemon wait for a container, for a few seconds.
+
+    Args:
+        container: the container
+        until: "not-running" or "removed"
+        seconds: how long, in whole seconds
+
+    Returns:
+        dict or None: what it said, or None when that did not happen in time
+
+    Raises:
+        requests.exceptions.ConnectionError: the connection failed for a reason other than that time being up
+    """
+    condition = cast(Literal["not-running", "removed"], until)
+    try:
+        return cast(dict, container.wait(timeout=seconds, condition=condition))
+    except requests.exceptions.ReadTimeout:
+        return None
+    except requests.exceptions.ConnectionError as exc:
+        # The Engine sends the wait's response headers at once and the body only when the condition is met, so the
+        # bound usually expires mid-body. requests reports that as its generic ConnectionError wrapping urllib3's
+        # ReadTimeoutError, not as ReadTimeout (requests/models.py, iter_content). Only that cause is a timeout; any
+        # other connection failure is real and propagates.
+        if not (exc.args and isinstance(exc.args[0], urllib3.exceptions.ReadTimeoutError)):
+            raise
+        return None
+
+
 def _wait_container(
     id_or_name: str,
     until: str,
@@ -967,24 +1193,26 @@ def _wait_container(
     pattern: str | None = None,
     regex: bool = False,
     host: str | None = None,
+    stop: threading.Event | None = None,
 ) -> dict:
-    """Wait for a container condition; `system_wait(kind="container")` is the tool that calls this.
+    """Wait for a container condition.
 
     Never raises on timeout: the result always carries `met` and `timed_out`. The stop conditions
-    ("not-running"/"next-exit"/"removed") use the daemon's blocking wait and fill `status_code`/`error`;
+    ("not-running"/"removed") use the daemon's blocking wait, a few seconds at a time so that `stop` is
+    seen, and fill `status_code`/`error`;
     "healthy" polls the HEALTHCHECK and fills `health`/`status`, returning promptly with `health: null`
-    and `met: false` when no HEALTHCHECK is defined; "log-match" polls recent logs for `pattern`, as a
-    plain substring unless `regex` is set, since a hostile regex run over attacker-influenced logs can
-    exhaust CPU. A container that exits before the condition holds returns promptly with `met: false`.
+    and `met: false` when no HEALTHCHECK is defined; "log-match" polls recent logs for `pattern`,
+    ignoring case. A container that exits before the condition holds returns promptly with `met: false`.
 
     Args:
         id_or_name: the container to wait on
-        until: "not-running", "next-exit", "removed", "healthy" or "log-match"
+        until: "not-running", "removed", "healthy" or "log-match"
         timeout_seconds: seconds to wait before returning with timed_out=true
         poll_interval: seconds between re-checks for "healthy"/"log-match", capped by the time left
         pattern: "log-match" only: the substring, or with `regex` the regular expression, to look for
         regex: "log-match" only: treat `pattern` as a regular expression
         host: the host label to target, or None for the default
+        stop: set to end the wait early
 
     Returns:
         dict: {"container", "until", "met", "timed_out", "status_code", "error", "health", "status",
@@ -992,8 +1220,6 @@ def _wait_container(
 
     Raises:
         ToolInputError: a negative timeout, a non-positive poll interval, or "log-match" without a pattern
-        requests.exceptions.ConnectionError: the daemon connection failed for a reason other than the wait's
-            own read timeout
     """
     if timeout_seconds < 0:
         raise ToolInputError(f"timeout_seconds must be >= 0, got {timeout_seconds}.")
@@ -1003,10 +1229,10 @@ def _wait_container(
         raise ToolInputError("`pattern` is required when until='log-match'.")
     container = _get_client(host).containers.get(id_or_name)
     start = time.monotonic()
-    if until not in ("healthy", "log-match") and math.ceil(timeout_seconds) == 0:
+    if until not in ("healthy", "log-match") and timeout_seconds == 0:
         # A zero timeout means check once, as for every other kind. The daemon's wait cannot express it:
-        # requests refuses a zero timeout with a builtin ValueError. A next exit has not happened yet, and
-        # a container just fetched has not been removed, so only "not-running" can already be met.
+        # requests refuses a zero timeout with a builtin ValueError. A container just fetched has not been
+        # removed, so only "not-running" can already be met.
         state = container.attrs.get("State") or {}
         if until == "not-running" and not state.get("Running"):
             return _wait_result(
@@ -1019,35 +1245,28 @@ def _wait_container(
             )
         return _wait_result(id_or_name, until, met=False, start=start, timed_out=True)
     if until not in ("healthy", "log-match"):
-        try:
-            # The daemon wait takes whole seconds; round up so a small fractional timeout still
-            # waits (int() would truncate 0.5 to an immediate 0s timeout).
-            result = cast(
-                dict,
-                container.wait(
-                    timeout=math.ceil(timeout_seconds),
-                    condition=cast(Literal["not-running", "next-exit", "removed"], until),
-                ),
-            )
-        except requests.exceptions.ReadTimeout:
-            return _wait_result(id_or_name, until, met=False, start=start, timed_out=True)
-        except requests.exceptions.ConnectionError as exc:
-            # The Engine sends the wait's response headers at once and the body only when the condition
-            # is met, so the bound usually expires mid-body. requests reports that as its generic
-            # ConnectionError wrapping urllib3's ReadTimeoutError, not as ReadTimeout (requests/models.py,
-            # iter_content). Only that cause is a timeout; any other connection failure is real and
-            # propagates.
-            if not (exc.args and isinstance(exc.args[0], urllib3.exceptions.ReadTimeoutError)):
-                raise
-            return _wait_result(id_or_name, until, met=False, start=start, timed_out=True)
-        return _wait_result(
-            id_or_name,
-            until,
-            met=True,
-            start=start,
-            status_code=result.get("StatusCode"),
-            error=(result.get("Error") or {}).get("Message") if isinstance(result.get("Error"), dict) else None,
-        )
+        while True:
+            left = timeout_seconds - (time.monotonic() - start)
+            if left <= 0:
+                return _wait_result(id_or_name, until, met=False, start=start, timed_out=True)
+            # The daemon wait takes whole seconds; round up so a small fractional timeout still waits.
+            slice_seconds = math.ceil(min(left, _SLICE_SECONDS))
+            try:
+                result = _daemon_wait(container, until, slice_seconds)
+            except docker.errors.NotFound:
+                # Gone between two looks: it has stopped, and Docker has forgotten its exit code.
+                return _wait_result(id_or_name, until, met=True, start=start, status="removed")
+            if result is not None:
+                error = result.get("Error")
+                return _wait_result(
+                    id_or_name,
+                    until,
+                    met=True,
+                    start=start,
+                    status_code=result.get("StatusCode"),
+                    error=error.get("Message") if isinstance(error, dict) else None,
+                )
+            pause(0, stop)
     deadline = start + timeout_seconds
     if until == "healthy":
         while True:
@@ -1073,25 +1292,30 @@ def _wait_container(
                     id_or_name, until, met=False, start=start, timed_out=True, health=health, status=status
                 )
             # Bound the sleep by the time left so a large poll_interval can't push past the timeout.
-            time.sleep(min(poll_interval, remaining))
+            pause(min(poll_interval, remaining), stop)
     # "log-match"
-    matcher = (lambda line: re.search(cast(str, pattern), line)) if regex else (lambda line: pattern in line)
+    ended, status = False, None
     while True:
-        output = container.logs(stdout=True, stderr=True, stream=False, tail=_LOG_MATCH_TAIL_LINES)
-        text = output.decode("utf-8", errors="replace") if isinstance(output, bytes) else str(output)
-        for line in reversed(text.splitlines()):
-            if matcher(line):
-                return _wait_result(id_or_name, until, met=True, start=start, matched_line=line)
+        # Not what it logged before it last started, which would be found at once after a restart.
+        since = (container.attrs.get("State") or {}).get("StartedAt") or None
+        texts = [
+            line["text"] for line in container_logs(id_or_name, _LOG_MATCH_TAIL_LINES, since=since, host=host)["lines"]
+        ]
+        if found := hits(texts, cast(str, pattern), regex):
+            return _wait_result(id_or_name, until, met=True, start=start, matched_line=texts[found[-1]])
+        if ended:
+            return _wait_result(id_or_name, until, met=False, start=start, status=status)
         container.reload()
         status = (container.attrs.get("State", {}) or {}).get("Status")
         if status in ("exited", "dead"):
-            # Stopped without ever matching - no further logs will arrive, don't poll to the timeout.
-            return _wait_result(id_or_name, until, met=False, start=start, status=status)
+            # No more will be logged, but the last of it may have been since it was read.
+            ended = True
+            continue
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             return _wait_result(id_or_name, until, met=False, start=start, timed_out=True, status=status)
         # Bound the sleep by the time left so a large poll_interval can't push past the timeout.
-        time.sleep(min(poll_interval, remaining))
+        pause(min(poll_interval, remaining), stop)
 
 
 # What the Engine says of a path that is not in a container, whose error is otherwise the one for no such container.

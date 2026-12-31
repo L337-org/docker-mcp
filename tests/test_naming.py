@@ -18,6 +18,7 @@ _APPROVED_PREFIXES = (
     "network",
     "volume",
     "file",
+    "job",
     "config",
     "secret",
     "service",

@@ -2,6 +2,7 @@
 
 # library of mcp tools relating to swarm service management
 
+import threading
 import time
 from typing import Literal, cast
 
@@ -15,11 +16,12 @@ from docker_mcp.backend._utils import (
     close_stream_quietly,
     drop_none,
     join_bounded,
+    pause,
 )
 from docker_mcp.backend.system import _get_client
 from docker_mcp.exceptions import CapabilityError, RemoteFailureError, ToolInputError
 
-# --- shared read helpers, also used by the service and stack waits behind system_wait ---
+# --- shared read helpers, also used by the service and stack waits behind job_wait ---
 
 _FAILING_TASK_STATES = frozenset({"failed", "rejected"})
 # `UpdateStatus.State` values after which a rolling update is over, and those where it stopped on a failure
@@ -657,110 +659,58 @@ def service_rollback(id_or_name: str, host: str | None = None) -> dict:  # noqa:
     )
 
 
-def _service_wait_result(
-    id_or_name: str,
-    until: str,
-    *,
-    met: bool,
-    start: float,
-    timed_out: bool = False,
-    running_tasks: int | None = None,
-    desired_tasks: int | None = None,
-    failed_tasks: list | None = None,
-    update_state: str | None = None,
-) -> dict:
-    """Build the unified service wait result snapshot - the same shape for every `until` mode.
-
-    Args:
-        id_or_name: the object waited on
-        until: which wait mode was used
-        met: whether the condition was satisfied
-        start: when the wait began, for the elapsed time
-        timed_out: whether the wait hit its deadline
-        running_tasks: how many tasks are running, where known
-        desired_tasks: how many the service wants, where known
-        failed_tasks: the tasks that failed, where any did
-        update_state: the rollout state, where known
-
-    Returns:
-        dict: the unified snapshot - the same shape for every ``until`` mode
-    """
-    return {
-        "service": id_or_name,
-        "until": until,
-        "met": met,
-        "timed_out": timed_out,
-        "running_tasks": running_tasks,
-        "desired_tasks": desired_tasks,
-        "failed_tasks": failed_tasks if failed_tasks is not None else [],
-        "update_state": update_state,
-        "waited_seconds": round(time.monotonic() - start, 2),
-    }
-
-
 def _wait_service(
     id_or_name: str,
-    until: str,
     timeout_seconds: float,
     poll_interval: float,
-    replicas: int | None = None,
     host: str | None = None,
+    stop: threading.Event | None = None,
 ) -> dict:
-    """Wait for a swarm service to converge; `system_wait(kind="service")` is the tool that calls this.
+    """Wait for a swarm service to have converged: every task it wants runs, and no update is under way.
 
-    Never raises on timeout. Both modes count only tasks made from the current spec:
-    straight after an update is requested swarm clears `UpdateStatus`
-    and only later sets it to `updating`, while the old tasks still run, so counting every running task
-    would report a rollout that has not started as finished. "running" polls until current-spec tasks
-    reach the desired count, or run on every node a global service wants once it has any.
-    "update-converged" is met on `completed` or `rollback_completed`, or with no `UpdateStatus` at all
-    once current-spec tasks reach the desired count; it polls through `updating`, and returns promptly
-    with `met: false` on an update paused on a failure, which will not move again without someone acting.
+    Never raises on timeout. Counts only tasks made from the current spec: straight after an update is requested swarm
+    clears `UpdateStatus` and only later sets it to `updating`, while the old tasks still run, so counting every
+    running task would report a rollout that has not started as finished. A global service must have a task first.
+    Returns promptly with `met: false` on an update paused on a failure, which will not move again without someone
+    acting.
 
     Args:
         id_or_name: the service to wait on
-        until: "running" or "update-converged"
         timeout_seconds: seconds to wait before returning with timed_out=true
         poll_interval: seconds between re-checks, capped by the time left
-        replicas: "running" only: the desired count to wait for, overriding the service's own
         host: the host label to target, or None for the default
+        stop: set to end the wait early
 
     Returns:
-        dict: {"service", "until", "met", "timed_out", "running_tasks", "desired_tasks", "failed_tasks",
-            "update_state", "waited_seconds"}
+        dict: {"service", "met", "timed_out", "running_tasks", "desired_tasks", "failed_tasks", "update_state",
+            "waited_seconds"}
 
     Raises:
-        ToolInputError: a negative timeout or replica count, or a non-positive poll interval
+        ToolInputError: a negative timeout or a non-positive poll interval
     """
     if timeout_seconds < 0:
         raise ToolInputError(f"timeout_seconds must be >= 0, got {timeout_seconds}.")
     if poll_interval <= 0:
         raise ToolInputError(f"poll_interval must be > 0, got {poll_interval}.")
-    if replicas is not None and replicas < 0:
-        raise ToolInputError(f"replicas must be >= 0, got {replicas}.")
     start = time.monotonic()
     deadline = start + timeout_seconds
     while True:
         summary = _read_service_task_summary(id_or_name, host=host)
-        desired = replicas if (replicas is not None and until == "running") else summary["desired_tasks"]
-        common = {
-            "running_tasks": summary["running_tasks"],
-            "desired_tasks": desired,
-            "failed_tasks": summary["failed_tasks"],
-            "update_state": summary["update_state"],
-        }
-        rolled_out = summary["current_tasks"] >= desired and not (replicas is None and _awaiting_global_tasks(summary))
-        if until == "running":
-            if rolled_out:
-                return _service_wait_result(id_or_name, until, met=True, start=start, **common)
-        else:  # "update-converged"
-            update_state = summary["update_state"]
-            if update_state in _UPDATE_STUCK:
-                return _service_wait_result(id_or_name, until, met=False, start=start, **common)
-            if update_state in _UPDATE_DONE or (update_state is None and rolled_out):
-                return _service_wait_result(id_or_name, until, met=True, start=start, **common)
+        state = summary["update_state"]
+        rolled_out = summary["current_tasks"] >= summary["desired_tasks"] and not _awaiting_global_tasks(summary)
+        # Both, as a finished update says nothing of a task that has ended since.
+        met = rolled_out and state in (None, *_UPDATE_DONE)
         remaining = deadline - time.monotonic()
-        if remaining <= 0:
-            return _service_wait_result(id_or_name, until, met=False, start=start, timed_out=True, **common)
+        if met or state in _UPDATE_STUCK or remaining <= 0:
+            return {
+                "service": id_or_name,
+                "met": met,
+                "timed_out": not met and state not in _UPDATE_STUCK,
+                "running_tasks": summary["running_tasks"],
+                "desired_tasks": summary["desired_tasks"],
+                "failed_tasks": summary["failed_tasks"],
+                "update_state": state,
+                "waited_seconds": round(time.monotonic() - start, 2),
+            }
         # Bound the sleep by the time left so a large poll_interval can't block past the timeout.
-        time.sleep(min(poll_interval, remaining))
+        pause(min(poll_interval, remaining), stop)

@@ -3,16 +3,12 @@
 Rows are redacted before they get here, so a search cannot find out whether a hidden value is there.
 """
 
-import json
-import subprocess
 from collections.abc import Mapping
 from typing import Any
 
 from docker_mcp._actions import CONTEXT, Action
 from docker_mcp._logs import as_written
-from docker_mcp.backend._cli import run_python
-from docker_mcp.backend._results import PAGE_BUDGET_CHARS, first_rows
-from docker_mcp.exceptions import ToolInputError
+from docker_mcp.backend._results import PAGE_BUDGET_CHARS, first_rows, hits
 
 # Between lines of text in a search's context that were not next to each other, as grep prints it.
 _GAP = "--"
@@ -24,41 +20,6 @@ def _text_of(row: Any) -> str:
     if isinstance(row, list):
         return " ".join(map(_text_of, row))
     return str(row)
-
-
-# Matching holds Python's one lock and cannot be interrupted, so a pattern that backtracks without end would stop
-# every other call too.  In a process of its own it can be stopped.
-_MATCH_SECONDS = 10.0
-_MATCHER = """
-import json, re, sys
-pattern, texts = json.load(sys.stdin.buffer)
-try:
-    found = re.compile(pattern, re.IGNORECASE).search
-except (re.error, OverflowError, RecursionError) as exc:
-    answer = str(exc)
-else:
-    answer = [index for index, text in enumerate(texts) if found(text)]
-json.dump(answer, sys.stdout)
-"""
-
-
-def _hits(texts: list[str], match: str, regex: bool) -> list[int]:
-    if not regex:
-        folded = match.casefold()
-        return [index for index, text in enumerate(texts) if folded in text.casefold()]
-    try:
-        answer = json.loads(run_python(_MATCHER, json.dumps([match, texts]).encode(), timeout=_MATCH_SECONDS))
-    except subprocess.TimeoutExpired:
-        raise ToolInputError(
-            f"`match` was stopped after {_MATCH_SECONDS:.0f} seconds as a regular expression: simplify it, as a "
-            "repeat inside a repeat such as `(a+)+` can take for ever, or leave out `regex`."
-        ) from None
-    if isinstance(answer, str):
-        raise ToolInputError(
-            f"`match` is not a valid regular expression ({answer}): correct it, or leave out `regex` to search for it "
-            "as text."
-        )
-    return answer
 
 
 def _search(rows: list[Any], match: str, regex: bool, context: int) -> tuple[list[Any], int]:
@@ -75,16 +36,16 @@ def _search(rows: list[Any], match: str, regex: bool, context: int) -> tuple[lis
     Returns:
         tuple: the rows to return, and how many matched
     """
-    hits = _hits([as_written(row) if isinstance(row, str) else _text_of(row) for row in rows], match, regex)
+    found = hits([as_written(row) if isinstance(row, str) else _text_of(row) for row in rows], match, regex)
     if not context:
-        return [rows[index] for index in hits], len(hits)
-    keep = sorted({near for hit in hits for near in range(max(hit - context, 0), min(hit + context + 1, len(rows)))})
+        return [rows[index] for index in found], len(found)
+    keep = sorted({near for hit in found for near in range(max(hit - context, 0), min(hit + context + 1, len(rows)))})
     shown: list[Any] = []
     for position, index in enumerate(keep):
         if position and index != keep[position - 1] + 1 and isinstance(rows[index], str):
             shown.append(_GAP)
         shown.append(rows[index])
-    return shown, len(hits)
+    return shown, len(found)
 
 
 def joined(answers: Mapping[str, dict[str, Any]]) -> dict[str, Any]:

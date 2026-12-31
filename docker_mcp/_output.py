@@ -12,7 +12,7 @@ from mcp.server.mcpserver.exceptions import ToolError
 from mcp.types import CallToolResult, TextContent
 from pydantic import ConfigDict, Field, RootModel, TypeAdapter, ValidationError, with_config
 
-from docker_mcp._actions import Tool
+from docker_mcp._actions import Action, Tool
 from docker_mcp._json_text import compact_json
 
 logger = logging.getLogger(__name__)
@@ -41,6 +41,21 @@ class Rows(Result):  # noqa: DOC601,DOC603
     next_cursor: NotRequired[Annotated[str, Field(description="Pass as `cursor` for the next page")]]
     searched: NotRequired[Annotated[int, Field(description="How many `match` was tried on")]]
     matched: NotRequired[Annotated[int, Field(description="How many matched")]]
+
+
+class Output(Rows):  # noqa: DOC601,DOC603
+    """What a command wrote."""
+
+    lines: NotRequired[list[str]]
+    log: NotRequired[Annotated[str, Field(description="Present when some is left out here: the `file` with it all")]]
+
+
+class StillRunning(Result):  # noqa: DOC601,DOC603
+    """What any action that is taking long gives instead of its outcome."""
+
+    job: Annotated[str, Field(description="Its reference")]
+    status: str
+    lines: NotRequired[Annotated[list[str], Field(description="The last it has written")]]
 
 
 def as_result(data: dict[str, Any]) -> CallToolResult:
@@ -87,6 +102,11 @@ def _checked(shape: Any) -> TypeAdapter[Any]:
     return TypeAdapter(shape)
 
 
+def _shape_of(action: Action) -> Any:
+    # One that only waits says itself what it gives when that is not over.
+    return action.result | StillRunning if action.takes_job and not action.waits else action.result
+
+
 def _any_of(shapes: tuple[Any, ...]) -> Any:
     return Union[shapes]  # noqa: UP007  # pyright: ignore - a tuple known only at run time
 
@@ -123,7 +143,7 @@ def published(tool: Tool) -> Any:
     """
     if not PUBLISH_SCHEMAS:
         return CallToolResult
-    shapes: tuple[Any, ...] = tuple(dict.fromkeys(action.result for action in tool.actions.values()))
+    shapes: tuple[Any, ...] = tuple(dict.fromkeys(map(_shape_of, tool.actions.values())))
     if tool.several_hosts:
         shapes += (_on_several_hosts(tool),)
     # Without `type: object` at its root the SDK wraps a union in {"result": ...}, and the structured content would
@@ -170,7 +190,7 @@ class Shapes:
             tool: the tool
         """
         self._tool = tool.name
-        self._of_action = {name: _checked(action.result) for name, action in tool.actions.items()}
+        self._of_action = {name: _checked(_shape_of(action)) for name, action in tool.actions.items()}
         self._of_several = _checked(_on_several_hosts(tool)) if tool.several_hosts else None
 
     def finish(self, action: str | None, payload: dict[str, Any]) -> CallToolResult:

@@ -12,6 +12,7 @@ import os
 import re
 import subprocess
 import sys
+import threading
 import typing
 import uuid
 from pathlib import Path
@@ -26,6 +27,7 @@ from mcp.types import CallToolResult
 import docker_mcp
 from docker_mcp import _fields, _hosts, _list, server
 from docker_mcp._actions import ROW_PARAMETERS, Tool
+from docker_mcp._jobs import JOBS
 from docker_mcp._operations import Effect
 from docker_mcp.backend import _storage
 from docker_mcp.exceptions import RemoteFailureError
@@ -78,6 +80,13 @@ EXAMPLES: dict[str, dict[str, dict]] = {
         "contents": {"file": STORED},
         "read": {"file": STORED, "path": "etc/app.conf"},
     },
+    "job": {
+        "wait": {"container": "web", "condition": "exited"},
+        "list": {},
+    },
+    "job_write": {
+        "cancel": {"job": "{job}"},
+    },
     "file_write": {
         "expand": {"file": STORED, "dest_dir": "{new}"},
         "keep": {"file": STORED, "dest_dir": "{new}"},
@@ -92,15 +101,40 @@ CALLS += [
     ("container_write", "run", {"image": "app:1", "wait": True}),
     ("container_write", "prune", {"dry_run": True}),
     ("container_write", "download", {"container": "web", "path": "/etc", "extract": True, "dest_dir": "{new}"}),
+    ("job", "wait", {"job": "{ended}"}),
 ]
 # Those that ask a host for something.
-ASKING = [call for call in CALLS if "host" in OFFERED[call[0]].actions[call[1]].takes]
+ASKING = [call for call in CALLS if "host" in OFFERED[call[0]].actions[call[1]].takes and call[2] != {"job": "{ended}"}]
+
+
+def a_job(ended):
+    """The reference of an operation, which has ended or runs until it is cancelled."""
+    job = JOBS.new("container_write", "exec", "default")
+    job.about("web", "in web: ls")
+
+    def work():
+        if ended:
+            job.answer = {"name": "web", "id": "776562000000", "state": "running", "exit_code": 0, "lines": ["ready"]}
+        elif job.stopping.wait(30):
+            job.was_cancelled("the command and all it started in 'web' were stopped.")
+
+    job.start(work, lambda: None)
+    assert not ended or job.wait(5, threading.Event())
+    return job.ref
 
 
 def with_new_places(arguments, folder):
-    """A call's arguments with a path that is not there yet for each `{new}`, as nothing is written over."""
+    """A call's arguments with something of its own for each placeholder.
+
+    `{new}` is a path that is not there yet, as nothing is written over; `{job}` runs, and `{ended}` has ended.
+    """
+    made_for = {
+        "{new}": lambda: str(folder / f"new-{uuid.uuid4().hex[:8]}"),
+        "{job}": lambda: a_job(ended=False),
+        "{ended}": lambda: a_job(ended=True),
+    }
     return {
-        name: str(folder / f"new-{uuid.uuid4().hex[:8]}") if value == "{new}" else value
+        name: made_for[value]() if isinstance(value, str) and value in made_for else value
         for name, value in arguments.items()
     }
 
@@ -529,11 +563,20 @@ def _what_is_in_a_stored_archive(docker_client, monkeypatch):
     return [sent]
 
 
+def _what_a_wait_reads(docker_client, monkeypatch):
+    """What `wait` of `job` says of a container, looked at once."""
+    web = docker_client.found["web"]
+    web.wait.return_value = {"StatusCode": 0, "Error": {"Message": "none"}}
+    return [web.attrs, web.wait.return_value]
+
+
 SENT = {
     "container": _what_docker_sends_the_container_tool,
     "container_write": _what_docker_sends_container_write,
     "file": _what_is_in_a_stored_archive,
     "file_write": _what_is_in_a_stored_archive,
+    "job": _what_a_wait_reads,
+    "job_write": lambda *_: [],
 }
 # The forms of a result that show more than its default does.
 MORE = [{}, {"full": True}, {"timestamps": True}, {"fields": ["Config", "State", "Args"]}]
@@ -571,7 +614,8 @@ def test_a_secret_is_replaced_as_it_arrives_wherever_docker_sends_it(
                 shown += "[REDACTED:" in text
         holder[key] = kept
     # A deletion says only the reference, which is the server's own.
-    silent = (tool, action) == ("file_write", "delete")
+    # And what is said of a job was redacted as it was learnt, by the action that it is of.
+    silent = tool in ("job", "job_write") or (tool, action) == ("file_write", "delete")
     assert shown or silent, "nothing planted reached a result, so this showed nothing"
 
 
@@ -706,7 +750,7 @@ def test_with_several_hosts_the_schema_names_them_and_only_a_reading_tool_takes_
     )
     for name, host in json.loads(_child(code, DOCKER_MCP_SERVER_HOSTS="a=ssh://a, b=ssh://b")).items():
         if host is None:
-            assert OFFERED[name].target == "file"
+            assert not OFFERED[name].takes_host
             continue
         if not OFFERED[name].several_hosts:
             assert "anyOf" not in host

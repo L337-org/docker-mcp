@@ -7,7 +7,7 @@ from docker_mcp.exceptions import ToolInputError
 
 
 def wait_node(id_or_name, until="ready", timeout_seconds=600.0, poll_interval=2.0):
-    """The node helper with the defaults `system_wait` supplies, so these cases read as they did."""
+    """The node helper with defaults, so that a case says only what it is about."""
     return _wait_node(id_or_name, until, timeout_seconds, poll_interval)
 
 

@@ -7,7 +7,7 @@ import pytest
 import requests
 
 from docker_mcp.backend.containers import container_diff, container_inspect, container_remove
-from docker_mcp.backend.system import system_wait
+from docker_mcp.backend.waits import wait_until
 from docker_mcp.objects import containers as model
 from docker_mcp.server import _tool_registry
 from tests.integration.conftest import SSH_HOST, start_container
@@ -24,7 +24,7 @@ def running(host):
     check = {"test": ["CMD-SHELL", "echo refused; exit 1"], "interval": 1_000_000_000, "retries": 1}
     options = {"environment": {"LEVEL": "debug"}, "healthcheck": check, "mem_limit": "64m"}
     start_container(name, ["sh", "-c", _SCRIPT], host, **options)
-    system_wait(kind="container", target=name, until="healthy", timeout_seconds=20, poll_interval=0.5, host=host)
+    wait_until("container", name, "healthy", 20, host=host)
     yield name
     container_remove(name, force=True, host=host)
 
