@@ -63,6 +63,8 @@ class _Candidate:
     end: int
     known: Entry | None
     form_id: int
+    # What it follows leaves no doubt it is a credential, so even an ordinary word is looked for everywhere.
+    certain: bool = False
 
 
 class _State:
@@ -257,7 +259,7 @@ class Redactor:
         # After a credential-named flag in an exec-form command, or under a credential-named label or driver option:
         # the whole string is the value.
         known = state.store.get_for(text, index)
-        return self._render(state, text, index, [_Candidate(0, len(text), known, forms.RAW)])
+        return self._render(state, text, index, [_Candidate(0, len(text), known, forms.RAW, certain=True)])
 
     def _redact_text(self, state: _State, text: str, index: int, *, shape_rules: bool) -> str:
         return self._replaced(state, text, index, self._candidates(state, text, shape_rules=shape_rules))
@@ -299,7 +301,11 @@ class Redactor:
                 entry = state.store.add(entry.secret.reveal(), index, entry.tier, host_label=self._host_label(index))
             value_id = entry.value_id if entry is not None else UNSTORED_VALUE_ID
             return state.codec.issue(value_id, candidate.form_id, index)
-        entry = state.store.add(found, index, Tier.DISCOVERED, host_label=self._host_label(index))
+        label = self._host_label(index)
+        if rules.is_plain_words(found) and not candidate.certain:
+            entry = state.store.hold(found, index, host_label=label)
+        else:
+            entry = state.store.add(found, index, Tier.DISCOVERED, host_label=label)
         return state.codec.issue(entry.value_id if entry is not None else UNSTORED_VALUE_ID, forms.RAW, index)
 
     # --- reading markers back ---------------------------------------------------------------------

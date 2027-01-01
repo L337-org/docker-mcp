@@ -40,6 +40,35 @@ def test_a_discovered_value_later_harvested_becomes_harvested():
     assert store.report(0)["harvested_values"] == 1
 
 
+def test_a_held_value_is_kept_for_its_marker_but_never_given_to_the_matcher():
+    indexed = []
+    store = ValueStore(on_add=lambda entry, value_forms: indexed.append(entry.value_id))
+    held = store.hold("via", 0)
+    assert held is not None and store.get(held.value_id) is held
+    assert store.hold("via", 0) is held
+    assert indexed == []
+    assert store.report(0)["discovered_values"] == 1
+
+
+def test_a_held_value_that_turns_out_to_be_a_credential_is_stored_and_indexed_as_if_new():
+    indexed = []
+    store = ValueStore(on_add=lambda entry, value_forms: indexed.append(entry.value_id))
+    held = store.hold("letmein", 0)
+    added = store.add("letmein", 0, Tier.HARVESTED)
+    assert held is not None and added is not None
+    assert indexed == [added.value_id]
+    # Markers issued for either still swap back.
+    assert store.get(held.value_id) is held and store.get(added.value_id) is added
+    assert store.hold("letmein", 0) is added
+
+
+def test_a_held_value_counts_against_the_discovered_limits(monkeypatch):
+    monkeypatch.setattr(store_module, "MAX_DISCOVERED_VALUES", 1)
+    store = ValueStore()
+    assert store.hold("via", 0) is not None
+    assert store.hold("flag", 0) is None
+
+
 def test_an_empty_value_is_not_stored():
     assert ValueStore().add("", 0, Tier.HARVESTED) is None
 

@@ -13,7 +13,7 @@ deliberately not settings.  `architecture/redaction.md` describes what happens a
 import enum
 import logging
 import threading
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 
 from docker_mcp.exceptions import RedactionBudgetError
@@ -171,6 +171,7 @@ class ValueStore:
         self._lock = threading.RLock()
         self._by_key: dict[tuple[int, str], Entry] = {}
         self._by_id: dict[int, Entry] = {}
+        self._held: dict[tuple[int, str], Entry] = {}
         self._next_id = 0
         self._usage = {Tier.HARVESTED: _Usage(), Tier.DISCOVERED: _Usage()}
         self._host_usage: dict[int, dict[Tier, _Usage]] = {}
@@ -256,13 +257,50 @@ class ValueStore:
             indexed.set()
         return entry
 
+    def hold(self, value: str, host_index: int, *, host_label: str = "") -> Entry | None:  # noqa: DOC502
+        """Keep a value so its marker can be swapped back, without looking for it anywhere else.
+
+        It is kept apart from the values `add` stores and never given to the matcher, so one that turns out to be a
+        credential is still stored and indexed by `add` as if new.  It counts against the discovered limits.
+
+        Args:
+            value: the value
+            host_index: the host it is kept for
+            host_label: the host's label, for the log line only
+
+        Returns:
+            Entry | None: the entry, or None when it was not kept
+
+        Raises:
+            RedactionBudgetError: the overall budget is reached
+            IdentifiersExhaustedError: every identifier has been issued
+        """
+        key = (host_index, value)
+        with self._lock:
+            entry = self._by_key.get(key) or self._held.get(key)
+            if entry is None and (entry := self._new_entry(value, [value], host_index, Tier.DISCOVERED, host_label)):
+                self._held[key] = entry
+            return entry
+
     def _store_new(
         self, key: tuple[int, str], value: str, host_index: int, tier: Tier, host_label: str
     ) -> tuple[Entry, dict[str, int], threading.Event] | None:
         # Called with the lock held.  None for a discovered value past its limits.
+        value_forms = forms.forms_of(value)
+        entry = self._new_entry(value, value_forms, host_index, tier, host_label)
+        if entry is None:
+            return None
+        self._by_key[key] = entry
+        indexed = threading.Event()
+        self._indexing[key] = indexed
+        return entry, value_forms, indexed
+
+    def _new_entry(
+        self, value: str, value_forms: Iterable[str], host_index: int, tier: Tier, host_label: str
+    ) -> Entry | None:
+        # Called with the lock held.  None for a discovered value past its limits.
         if self._budget_reached:
             raise RedactionBudgetError(BUDGET_MESSAGE)
-        value_forms = forms.forms_of(value)
         cost = sum(len(text.encode("utf-8", errors="surrogateescape")) for text in value_forms)
         total = self._usage[Tier.HARVESTED].bytes + self._usage[Tier.DISCOVERED].bytes
         if tier is Tier.DISCOVERED:
@@ -291,12 +329,9 @@ class ValueStore:
             raise IdentifiersExhaustedError
         entry = Entry(self._next_id, host_index, tier, Secret(value), cost)
         self._next_id += 1
-        self._by_key[key] = entry
         self._by_id[entry.value_id] = entry
         self._account(entry, +1)
-        indexed = threading.Event()
-        self._indexing[key] = indexed
-        return entry, value_forms, indexed
+        return entry
 
     def _promote(self, entry: Entry) -> Entry:
         promoted = Entry(entry.value_id, entry.host_index, Tier.HARVESTED, entry.secret, entry.cost)

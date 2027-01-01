@@ -132,7 +132,8 @@ Two things are replaced, wherever they appear in a redacted host's output, dict 
   base64-encoded inside a larger blob, can be missed there: the part of its encoding that does not
   depend on its neighbours is too short to match safely.
 - **Values found by their shape or context**: PEM private keys, GitHub, Stripe and Slack tokens, AWS
-  access key IDs and JWTs; `Authorization`, `Proxy-Authorization`, cookie and API-key header values;
+  access key IDs and JWTs; `Authorization`, `Proxy-Authorization`, cookie and API-key header values, in
+  JSON as well as written as a header;
   passwords in a URL's user info or a connection string; the value assigned to a credential name, when
   it is 8 or more characters and looks random; the value after a credential-named command-line flag,
   such as `--password`, whatever it looks like, including where Docker reports a command as a list; the
@@ -143,7 +144,9 @@ Two things are replaced, wherever they appear in a redacted host's output, dict 
   these overlap, the whole of both is replaced as one.  Hex alone is never treated as a credential by
   these rules, nor is a run longer than 16 KB, and lines wrapped by a base64 encoder count as one run.
   A value found this way is remembered, so from then on it and its encoded forms are replaced wherever
-  they appear on that host, even where no rule would find them.
+  they appear on that host, even where no rule would find them.  The exception is one found in a piece of
+  text that is only ordinary words, such as `via` in `Using --password via the CLI is insecure`: it is
+  replaced there and not looked for elsewhere, since it may well be part of a sentence.
 
 Each replacement is a marker, `[REDACTED:<token>]`, where the token is 22 characters.  Every marker is
 different, even for the same credential in the same result, so nothing in the output shows that two
@@ -183,12 +186,27 @@ and `system_events`), and a Swarm service's environment.
   not listed above.  Hashes are not matched at all;
 - a word-like password in labels Docker gives as one line of text, `name=value,name=value`, as `docker
   compose ps` does, until it has been seen in the label itself;
+- a password that is only ordinary words, away from what gave it away: after `--password letmein` in a line of
+  text, `letmein` is replaced there but not in another line that has it alone.  It is replaced everywhere if
+  the server also reads it under a credential name, or as an item of its own in a command given as a list;
+- an `Authorization` header with no type, whose value is an ordinary word with more text after it on the
+  line, since `authorization: server message` is how a build words an error;
+- the credential after a type of `Authorization` the rules do not know (`_AUTH_TOKEN_TYPES` and
+  `_AUTH_PARAMETER_TYPES` in `docker_mcp/redaction/rules.py` are the ones they do), unless the type has a capital in
+  it and no digit, a colon comes before it, and what follows is `name=value` or is 8 or more characters with a digit
+  or a change of case in it.  Where they do find it, the type is replaced too;
+- the second and later values of a header that JSON gives as a list, and a header printed some other way, such as Go's
+  `map[Authorization:[Bearer ...]]` or Python's `(b'authorization', b'Bearer ...')`;
+- one value out of a cookie, or out of an `Authorization` header with parameters, where it appears without the rest:
+  what such a header holds is remembered as one;
 - a value under a name the patterns do not reach.  `PASS` is matched only as a whole word, on its own or
   after an underscore, so `DBPASS` or `SMTPPASS` is not a credential name; add such a name to
   `DOCKER_MCP_SERVER_REDACT_NAMES`.
 
 **Replaced by mistake:**
 
+- a word in a sentence that reads like a flag or a header, such as `flag` in `the --token flag is
+  required`, in that sentence only;
 - a value under a name the patterns match that is not a credential, such as a sort key in `SORT_KEY`.
   `!SORT_KEY` in `DOCKER_MCP_SERVER_REDACT_NAMES` excludes a name like that;
 - a label or driver option that is not a credential but whose name says it is, such as

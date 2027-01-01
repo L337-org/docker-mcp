@@ -26,6 +26,10 @@ module per concern:
 - **`store.py`** - `ValueStore`, every value redacted, once per host, with its tier (harvested or
   discovered), and **every limit as a named constant at the top**, each with its reason.  Values are held
   in `Secret`, whose text form is a placeholder and which refuses to be pickled.  Nothing is evicted.
+  `hold` keeps a value only so that its marker swaps back: ordinary words a rule found in text
+  (`rules.is_plain_words`), which may be prose.  They never reach the matcher, not even to be skipped in its
+  hits, because a form is indexed for the first value that has it, and a credential with the same text would
+  then be skipped too.
 - **`forms.py`** - the encoded forms of a value the matcher looks for, each with a one-byte identifier
   a marker records, and `render(value, form_id)` to restore exactly the replaced text.
 - **`markers.py`** - `MarkerCodec`: one AES block per marker under a per-process key, holding value
