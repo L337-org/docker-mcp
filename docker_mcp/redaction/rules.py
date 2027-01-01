@@ -204,6 +204,7 @@ def _authorization(text: str) -> Iterator[Span]:
         # the rest of it scanned again.
         at = header.end() if value is None else value.end()
         if value is not None:
+            # Every named group in these patterns is something to replace.
             for group, found in value.groupdict().items():
                 if found:
                     yield Span(value.start(group), value.end(group))
