@@ -62,7 +62,7 @@ def entropy(text: str) -> float:
     return -sum(n / length * math.log2(n / length) for n in counts.values())
 
 
-def _group_spans(pattern: re.Pattern[str], group: int = 1) -> Callable[[str], Iterator[Span]]:
+def _group_spans(pattern: re.Pattern[str], group: int | str = 1) -> Callable[[str], Iterator[Span]]:
     def find(text: str) -> Iterator[Span]:
         for match in pattern.finditer(text):
             if match.group(group):
@@ -126,15 +126,38 @@ def is_plain_words(text: str) -> bool:
 
 # --- context: headers, URLs, connection strings ---------------------------------------------------
 
-_AUTH_HEADER = re.compile(r"(?i)\b(?:proxy-)?authorization\s*(?P<separator>[:=])\s*[\"']?")
+# A quote as JSON or Python prints one, with the backslashes it has where that is itself inside a string.
+_QUOTE = r"\\*[\"']"
+
+
+def _header(name: str) -> str:
+    """A pattern for a header up to its value: as sent, as an assignment, or as an entry in JSON.
+
+    Args:
+        name: a pattern for its name
+
+    Returns:
+        str: the pattern; its `separator` group is the colon or the equals sign
+    """
+    # In JSON the value has to be quoted too, or `"authorization": null` would give a credential of `null`.
+    return (
+        rf"(?i)\b{name}(?P<quoted>{_QUOTE})?\s*(?P<separator>[:=])\s*"
+        rf"(?(quoted)(?:\[\s*)?{_QUOTE}|[\"']?)"
+    )
+
+
+_AUTH_HEADER = re.compile(_header("(?:proxy-)?authorization"))
 # A second header on the line is not part of the value of the first.
 _NOT_AUTH_HEADER = r"(?!(?i:(?:proxy-)?authorization)\b)"
-# A single quote is part of it unless it closes the string the header is in.
-_AUTH_CHARACTER = r"(?:[^\s\"',;]|'(?![\s\",;)\]}]|$))"
-_AUTH_TOKEN = rf"{_AUTH_CHARACTER}+"
+# A single quote is part of a value unless it closes the string the value is in, and a backslash unless it is there for
+# the quote after it.
+_CLOSING_QUOTE = r"(?:\"|'(?=[\s\",;)\]}]|$))"
+_HEADER_CHARACTER = rf"(?:[^\s\"',;\\]|\\++(?!{_CLOSING_QUOTE})|(?!{_CLOSING_QUOTE})')"
+_HEADER_TOKEN = rf"{_HEADER_CHARACTER}+"
 # `name=value, name="value"`, taken whole, since which of them is the secret differs from type to type.  A closing
 # quote has to end its value, so that one round the whole header is not read as opening a value after base64's `=`.
-_AUTH_PARAMETER = rf"{_NOT_AUTH_HEADER}[\w-]++=(?:\"[^\"\r\n]*+\"(?=[\s,]|$)|{_AUTH_CHARACTER}*+)"
+_AUTH_QUOTED = r"(?:\"[^\"\r\n]*+\"(?=[\s,]|$)|\\++\"[^\"\r\n]*+\"(?=[\s,]|$|\\*\"))"
+_AUTH_PARAMETER = rf"{_NOT_AUTH_HEADER}[\w-]++=(?:{_AUTH_QUOTED}|{_HEADER_CHARACTER}*+)"
 _AUTH_PARAMETERS = rf"{_AUTH_PARAMETER}(?:[ \t]*+,[ \t]*+{_AUTH_PARAMETER})*+"
 # The types in use, by what follows each: one token, or parameters.  A type that is not here still has what follows it
 # replaced where that looks like a credential, but so is the type, since it may be the credential itself.
@@ -147,16 +170,16 @@ _AUTH_PARAMETER_TYPES = (
     r"scram-[\w-]++",
 )  # fmt: skip
 _AUTH_KNOWN_TYPE = re.compile(
-    rf"(?i)(?:(?:{'|'.join(_AUTH_TOKEN_TYPES)})\s+(?P<token>{_AUTH_TOKEN})"
-    rf"|(?:{'|'.join(_AUTH_PARAMETER_TYPES)})\s+(?P<parameters>{_AUTH_PARAMETERS}|{_AUTH_TOKEN}))"
+    rf"(?i)(?:(?:{'|'.join(_AUTH_TOKEN_TYPES)})\s+(?P<token>{_HEADER_TOKEN})"
+    rf"|(?:{'|'.join(_AUTH_PARAMETER_TYPES)})\s+(?P<parameters>{_AUTH_PARAMETERS}|{_HEADER_TOKEN}))"
 )
 # Letters and hyphens with a capital among them, then parameters or something of a key's length that has a digit or
 # changes case part way through.
 _AUTH_OTHER_TYPE = re.compile(
     rf"(?P<type>(?=[A-Za-z-]*[A-Z])[A-Za-z][A-Za-z-]*+)[ \t]+"
-    rf"(?P<value>{_AUTH_PARAMETERS}|{_NOT_AUTH_HEADER}(?=[^\s\"',;]*(?:\d|[a-z][A-Z])){_AUTH_CHARACTER}{{8,}})"
+    rf"(?P<value>{_AUTH_PARAMETERS}|{_NOT_AUTH_HEADER}(?=[^\s\"',;]*(?:\d|[a-z][A-Z])){_HEADER_CHARACTER}{{8,}})"
 )
-_AUTH_NO_TYPE = re.compile(rf"(?P<value>{_AUTH_TOKEN})")
+_AUTH_NO_TYPE = re.compile(rf"(?P<value>{_HEADER_TOKEN})")
 _PROSE = re.compile(rf"{_PLAIN_WORD}[.,:;]?[ \t]+\S")
 
 
@@ -186,8 +209,13 @@ def _authorization(text: str) -> Iterator[Span]:
                     yield Span(value.start(group), value.end(group))
 
 
-_API_KEY_HEADER = re.compile(r"(?i)\bx-(?:api|auth|access)-(?:key|token)\s*[:=]\s*\"?([^\s\",;]+)")
+_API_KEY_HEADER = re.compile(rf"{_header('x-(?:api|auth|access)-(?:key|token)')}(?P<value>{_HEADER_TOKEN})")
 _COOKIE = re.compile(r"(?i)\b(?:set-)?cookie\s*[:=]\s*\"?([^\r\n\"]+)")
+# In JSON the value ends at its quote, and has to have a `=`: `"cookie": "connect.sid"` only names one.
+_JSON_COOKIE = re.compile(
+    rf"(?i)\b(?:set-)?cookie{_QUOTE}\s*:\s*(?:\[\s*)?\\*(?P<quote>[\"'])"
+    r"(?=[^\"'\r\n]*=)(?P<value>(?:[^\"'\r\n\\]|\\++(?![\"'])|(?!(?P=quote))[\"'])+)"
+)
 # A pattern that opens with a repeated class must neither start inside a run of that class nor backtrack
 # out of it, or a long run of base64 or hex is scanned again from every position: quadratic in its length.
 # So each starts only where the run begins (the look-behind) and repeats possessively (`*+`), which finds
@@ -428,8 +456,9 @@ _RULES: dict[str, Callable[[str], Iterator[Span]]] = {
     "aws_key_id": _group_spans(_AWS_KEY_ID),
     "jwt": _jwt,
     "authorization": _authorization,
-    "api_key_header": _group_spans(_API_KEY_HEADER),
+    "api_key_header": _group_spans(_API_KEY_HEADER, "value"),
     "cookie": _group_spans(_COOKIE),
+    "json_cookie": _group_spans(_JSON_COOKIE, "value"),
     "url_userinfo": _group_spans(_URL_USERINFO),
     "connection_password": _group_spans(_CONNECTION_PASSWORD),
     "assignment": _assignments,

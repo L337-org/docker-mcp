@@ -132,7 +132,8 @@ Two things are replaced, wherever they appear in a redacted host's output, dict 
   base64-encoded inside a larger blob, can be missed there: the part of its encoding that does not
   depend on its neighbours is too short to match safely.
 - **Values found by their shape or context**: PEM private keys, GitHub, Stripe and Slack tokens, AWS
-  access key IDs and JWTs; `Authorization`, `Proxy-Authorization`, cookie and API-key header values;
+  access key IDs and JWTs; `Authorization`, `Proxy-Authorization`, cookie and API-key header values, in
+  JSON as well as written as a header;
   passwords in a URL's user info or a connection string; the value assigned to a credential name, when
   it is 8 or more characters and looks random; the value after a credential-named command-line flag,
   such as `--password`, whatever it looks like, including where Docker reports a command as a list; the
@@ -194,6 +195,10 @@ and `system_events`), and a Swarm service's environment.
   `_AUTH_PARAMETER_TYPES` in `docker_mcp/redaction/rules.py` are the ones they do), unless the type has a capital in
   it and no digit, a colon comes before it, and what follows is `name=value` or is 8 or more characters with a digit
   or a change of case in it.  Where they do find it, the type is replaced too;
+- the second and later values of a header that JSON gives as a list, and a header printed some other way, such as Go's
+  `map[Authorization:[Bearer ...]]` or Python's `(b'authorization', b'Bearer ...')`;
+- one value out of a cookie, or out of an `Authorization` header with parameters, where it appears without the rest:
+  what such a header holds is remembered as one;
 - a value under a name the patterns do not reach.  `PASS` is matched only as a whole word, on its own or
   after an underscore, so `DBPASS` or `SMTPPASS` is not a credential name; add such a name to
   `DOCKER_MCP_SERVER_REDACT_NAMES`.
