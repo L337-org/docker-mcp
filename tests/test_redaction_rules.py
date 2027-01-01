@@ -65,6 +65,10 @@ _RANDOM_40 = "".join(
         ("Authorization: hunter", "hunter"),  # no type, and nothing after it
         ("authorization=hunter method=GET", "hunter"),  # a log's `name=value`, not a sentence
         ("authorization:hunter GET /", "hunter"),
+        ("authorization=Abc123XYZtoken status=200", "Abc123XYZtoken"),  # not a type with its parameters
+        ("authorization=AbcDefToken status=200", "AbcDefToken"),
+        ("Authorization: Qm9iOnBhc3N3b3Jk path=/v2", "Qm9iOnBhc3N3b3Jk"),
+        ("Authorization: Abc123XYZtoken abcdEFGH1 x", "Abc123XYZtoken"),
         ("Authorization: 'hunter'", "hunter"),
         ("Authorization: Bearer\n  abc.def-ghi", "abc.def-ghi"),
         ("curl -H 'Authorization: Bearer abc.def-ghi' http://x", "abc.def-ghi"),  # without the closing quote
@@ -93,11 +97,31 @@ def test_each_rule_finds_its_credential(text, secret):
         ("Token token=k3yvalue", "token=k3yvalue"),
         ('Digest username="bob", realm="a b", response="6629fae4"', 'username="bob", realm="a b", response="6629fae4"'),
         ("AWS4-HMAC-SHA256 Credential=ID/eu, Signature=ab12", "Credential=ID/eu, Signature=ab12"),
+        ("Splunk abcdefabcdef", "abcdefabcdef"),
+        ("sso-key ABCdef123:xyz789", "ABCdef123:xyz789"),
+        ("hmac 1a2b3c4d5e6f7a8b", "1a2b3c4d5e6f7a8b"),
     ],
 )
-def test_the_credential_after_any_type_of_authorization_is_found_and_not_the_type(header, secret):
+def test_the_credential_after_a_known_type_of_authorization_is_found_and_not_the_type(header, secret):
     # Taking the type for the credential would leave the credential itself in clear.
     assert _found(f"Authorization: {header}") == [secret]
+
+
+@pytest.mark.parametrize(
+    ("first", "second"),
+    [("Acme", "k3yvalue99"), ("AcmeKey", "abcdEFGH"), ("X-Acme", "id=ab, sig=cd"), ("AbcDefGhiJkl", "path=/v2")],
+)
+def test_an_unknown_type_is_replaced_with_what_follows_it_since_either_may_be_the_credential(first, second):
+    assert _found(f"Authorization: {first} {second}") == sorted([first, second])
+
+
+def test_every_header_in_a_text_is_looked_at():
+    text = "Authorization: Bearer one1\nauthorization: denied by policy\nAuthorization: Basic two2"
+    assert _found(text) == ["one1", "two2"]
+    # Each on one line, where the second could be read as parameters of the first, or as its credential.
+    assert "two2" in _found("Authorization: One Proxy-Authorization=Basic two2")
+    assert "two2" in _found("Authorization: Digest a=one1, authorization=Basic two2")
+    assert "two2" in _found("Authorization: One Proxy-Authorization:BasicAuth two2 Authorization: Basic two2")
 
 
 @pytest.mark.parametrize(
@@ -116,7 +140,7 @@ def test_a_sentence_about_authorization_is_left_alone(text):
 
 
 @pytest.mark.parametrize("text", ["via", "expired.", "name is empty", "Name is EMPTY, sorry", "hunter"])
-def test_ordinary_words_are_told_from(text):
+def test_ordinary_words_are_recognised(text):
     assert rules.is_plain_words(text)
 
 
@@ -257,6 +281,10 @@ def test_a_real_path_with_a_random_looking_segment_is_left_alone():
         pytest.param(secrets.token_hex, id="hex"),
         pytest.param(lambda n: "a.b-c_d" * n, id="dotted"),
         pytest.param(lambda n: "authorization: " * n, id="headers"),
+        pytest.param(lambda n: "x " + "authorization:-" * n, id="headers in a value"),
+        pytest.param(lambda n: "a=authorization:" * n, id="headers in an assignment"),
+        pytest.param(lambda n: "authorization: server " * n, id="headers in sentences"),
+        pytest.param(lambda n: "Authorization: X a=" + '"authorization:X a=' * n, id="headers in quotes"),
         pytest.param(lambda n: "Authorization: X " + "a=b, " * n, id="parameters"),
         pytest.param(lambda n: "Authorization: X" + " " * n, id="spaces"),
         pytest.param(lambda n: "Authorization: Bearer " + "'" * n, id="quotes"),

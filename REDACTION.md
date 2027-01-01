@@ -190,6 +190,10 @@ and `system_events`), and a Swarm service's environment.
   the server also reads it under a credential name, or as an item of its own in a command given as a list;
 - an `Authorization` header with no type, whose value is an ordinary word with more text after it on the
   line, since `authorization: server message` is how a build words an error;
+- the credential after a type of `Authorization` the rules do not know (`_AUTH_TOKEN_TYPES` and
+  `_AUTH_PARAMETER_TYPES` in `docker_mcp/redaction/rules.py` are the ones they do), unless the type has a capital in
+  it and no digit, a colon comes before it, and what follows is `name=value` or is 8 or more characters with a digit
+  or a change of case in it.  Where they do find it, the type is replaced too;
 - a value under a name the patterns do not reach.  `PASS` is matched only as a whole word, on its own or
   after an underscore, so `DBPASS` or `SMTPPASS` is not a credential name; add such a name to
   `DOCKER_MCP_SERVER_REDACT_NAMES`.

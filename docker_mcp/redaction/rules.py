@@ -118,7 +118,8 @@ def is_plain_words(text: str) -> bool:
         text: what was found
 
     Returns:
-        bool: True for words of letters alone, with or without punctuation after them
+        bool: True when every word is at most 20 letters, all of one case or with only the first a capital; each may
+            have punctuation after it
     """
     return _PLAIN_WORDS.fullmatch(text) is not None
 
@@ -126,40 +127,63 @@ def is_plain_words(text: str) -> bool:
 # --- context: headers, URLs, connection strings ---------------------------------------------------
 
 _AUTH_HEADER = re.compile(r"(?i)\b(?:proxy-)?authorization\s*(?P<separator>[:=])\s*[\"']?")
+# A second header on the line is not part of the value of the first.
+_NOT_AUTH_HEADER = r"(?!(?i:(?:proxy-)?authorization)\b)"
 # A single quote is part of it unless it closes the string the header is in.
 _AUTH_CHARACTER = r"(?:[^\s\"',;]|'(?![\s\",;)\]}]|$))"
 _AUTH_TOKEN = rf"{_AUTH_CHARACTER}+"
 # `name=value, name="value"`, taken whole, since which of them is the secret differs from type to type.  A closing
 # quote has to end its value, so that one round the whole header is not read as opening a value after base64's `=`.
-_AUTH_PARAMETER = rf"[\w-]++=(?:\"[^\"\r\n]*+\"(?=[\s,]|$)|{_AUTH_CHARACTER}*+)"
+_AUTH_PARAMETER = rf"{_NOT_AUTH_HEADER}[\w-]++=(?:\"[^\"\r\n]*+\"(?=[\s,]|$)|{_AUTH_CHARACTER}*+)"
 _AUTH_PARAMETERS = rf"{_AUTH_PARAMETER}(?:[ \t]*+,[ \t]*+{_AUTH_PARAMETER})*+"
-_AUTH_KNOWN_TYPE = re.compile(rf"(?i)(?:basic|bearer|negotiate|api-?key)\s+({_AUTH_TOKEN})")
-_AUTH_KNOWN_TYPE_WITH_PARAMETERS = re.compile(rf"(?i)(?:digest|token)\s+({_AUTH_PARAMETERS}|{_AUTH_TOKEN})")
-# Any other type is told from the first word of a sentence by a capital in it and what follows it: parameters, or
-# something of a key's length that has a digit or changes case part way through.
-_AUTH_OTHER_TYPE = re.compile(
-    rf"(?=[\w-]*[A-Z])[A-Za-z][\w-]*+[ \t]+"
-    rf"({_AUTH_PARAMETERS}|(?=[^\s\"',;]*(?:\d|[a-z][A-Z])){_AUTH_CHARACTER}{{8,}})"
+# The types in use, by what follows each: one token, or parameters.  A type that is not here still has what follows it
+# replaced where that looks like a credential, but so is the type, since it may be the credential itself.
+_AUTH_TOKEN_TYPES = (
+    "basic", "bearer", "negotiate", "ntlm", "dpop", "gnap", "api-?key", "privatetoken", "aws", "sharedkey(?:lite)?",
+    "sso-key", "geniekey", "splunk", "ssws",
+)  # fmt: skip
+_AUTH_PARAMETER_TYPES = (
+    "digest", "token", "oauth", "hawk", "hmac", "hoba", "signature", "vapid", "googlelogin", r"aws4-[\w-]++",
+    r"scram-[\w-]++",
+)  # fmt: skip
+_AUTH_KNOWN_TYPE = re.compile(
+    rf"(?i)(?:(?:{'|'.join(_AUTH_TOKEN_TYPES)})\s+(?P<token>{_AUTH_TOKEN})"
+    rf"|(?:{'|'.join(_AUTH_PARAMETER_TYPES)})\s+(?P<parameters>{_AUTH_PARAMETERS}|{_AUTH_TOKEN}))"
 )
-_AUTH_NO_TYPE = re.compile(rf"({_AUTH_TOKEN})")
+# Letters and hyphens with a capital among them, then parameters or something of a key's length that has a digit or
+# changes case part way through.
+_AUTH_OTHER_TYPE = re.compile(
+    rf"(?P<type>(?=[A-Za-z-]*[A-Z])[A-Za-z][A-Za-z-]*+)[ \t]+"
+    rf"(?P<value>{_AUTH_PARAMETERS}|{_NOT_AUTH_HEADER}(?=[^\s\"',;]*(?:\d|[a-z][A-Z])){_AUTH_CHARACTER}{{8,}})"
+)
+_AUTH_NO_TYPE = re.compile(rf"(?P<value>{_AUTH_TOKEN})")
 _PROSE = re.compile(rf"{_PLAIN_WORD}[.,:;]?[ \t]+\S")
 
 
+def _authorization_value(text: str, header: re.Match[str]) -> re.Match[str] | None:
+    at = header.end()
+    if known := _AUTH_KNOWN_TYPE.match(text, at):
+        return known
+    if header.group("separator") == ":":
+        if other := _AUTH_OTHER_TYPE.match(text, at):
+            return other
+        # BuildKit says `... or may require authorization: server message: insufficient_scope`.
+        if text[at - 1].isspace() and _PROSE.match(text, at):
+            return None
+    return _AUTH_NO_TYPE.match(text, at)
+
+
 def _authorization(text: str) -> Iterator[Span]:
-    for header in _AUTH_HEADER.finditer(text):
-        at = header.end()
-        value = (
-            _AUTH_KNOWN_TYPE.match(text, at)
-            or _AUTH_KNOWN_TYPE_WITH_PARAMETERS.match(text, at)
-            or _AUTH_OTHER_TYPE.match(text, at)
-        )
-        if value is None:
-            # BuildKit says `... or may require authorization: server message: insufficient_scope`.
-            if header.group("separator") == ":" and text[at - 1].isspace() and _PROSE.match(text, at):
-                continue
-            value = _AUTH_NO_TYPE.match(text, at)
+    at = 0
+    while header := _AUTH_HEADER.search(text, at):
+        value = _authorization_value(text, header)
+        # On from the end of the value, not of the header: a value can be full of more headers, and each would have
+        # the rest of it scanned again.
+        at = header.end() if value is None else value.end()
         if value is not None:
-            yield Span(value.start(1), value.end(1))
+            for group, found in value.groupdict().items():
+                if found:
+                    yield Span(value.start(group), value.end(group))
 
 
 _API_KEY_HEADER = re.compile(r"(?i)\bx-(?:api|auth|access)-(?:key|token)\s*[:=]\s*\"?([^\s\",;]+)")
